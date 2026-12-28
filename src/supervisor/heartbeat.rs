@@ -209,6 +209,7 @@ impl Negotiation {
         // removing anything. Later positions would otherwise move underneath us.
         let mut parts = Vec::new();
         let mut capacity = false;
+        let mut list_refusal = false;
         for item in refusal.detail.split(';').map(str::trim) {
             let path = item.split([':', ' ']).next().unwrap_or_default();
             let path = path.strip_prefix("body.").unwrap_or(path);
@@ -218,11 +219,17 @@ impl Negotiation {
                 "capacity" => capacity = true,
                 "capabilities" => {
                     let caps = &body["capabilities"];
-                    let name = if let Some(index) = keys.next() {
-                        index.parse::<usize>().ok().and_then(|i| caps.get(i))
-                    } else {
-                        caps.as_array().and_then(|v| v.last())
+                    let name = match keys.next() {
+                        Some(index)
+                            if index.bytes().all(|b| b.is_ascii_digit())
+                                && keys.next().is_none() =>
+                        {
+                            index.parse::<usize>().ok().and_then(|i| caps.get(i))
+                        }
+                        None => None,
+                        _ => continue,
                     };
+                    list_refusal |= name.is_none();
                     if let Some(name) = name.and_then(Value::as_str) {
                         parts.push(Part::Capability(name.into()));
                     }
@@ -279,11 +286,25 @@ impl Negotiation {
         if changed {
             return true;
         }
-        for part in parts
-            .iter()
-            .filter(|p| matches!(p, Part::Worktree(_) | Part::Profile(_) | Part::Root(_)))
+        for field in ["weekly", "record_updated", "backed_up", "backup_error"] {
+            for part in &parts {
+                if matches!(part, Part::Worktree(f) | Part::Profile(f) if *f == field)
+                    && self.hold(body, part.clone())
+                {
+                    return true;
+                }
+            }
+        }
+        if list_refusal
+            && let Some(name) = super::offers::newest(&body["capabilities"])
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            && self.hold(body, Part::Capability(name))
         {
-            if self.hold(body, part.clone()) {
+            return true;
+        }
+        for part in &parts {
+            if matches!(part, Part::Root(_) | Part::Profile(_)) && self.hold(body, part.clone()) {
                 return true;
             }
         }

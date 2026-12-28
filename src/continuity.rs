@@ -20,6 +20,17 @@ fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
+fn flag(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 fn digest(v: Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string()))
 }
@@ -180,7 +191,7 @@ fn database(store: &Store) -> Result<Connection> {
 
 // Observe an explicit Clear before launching anything. A claim from an older
 // hub that lacks one counter must not undo a fence learned from a newer hub.
-fn observe(db: &Connection, scope: &Scope) -> Result<bool> {
+fn observe(db: &Connection, scope: &Scope) -> Result<(bool, bool)> {
     let room = &scope.room;
     let (epoch, fence): (Option<i64>, Option<i64>) = db
         .query_row(
@@ -192,7 +203,8 @@ fn observe(db: &Connection, scope: &Scope) -> Result<bool> {
         .unwrap_or_default();
     let next = scope.epoch.as_ref().map(|(_, n)| *n);
     let clear = next.is_some_and(|n| n != epoch.unwrap_or_default());
-    if clear || scope.fence.is_some_and(|n| n != fence.unwrap_or_default()) {
+    let reset = clear || scope.fence.is_some_and(|n| n != fence.unwrap_or_default());
+    if reset {
         db.execute("DELETE FROM bindings WHERE room=?1", [room])?;
         if let Some(keys) = &scope.legacy {
             keys.consume(db, "")?;
@@ -202,7 +214,7 @@ fn observe(db: &Connection, scope: &Scope) -> Result<bool> {
         "INSERT OR REPLACE INTO rooms VALUES(?1,?2,?3)",
         params![room, next.or(epoch), scope.fence.or(fence)],
     )?;
-    Ok(clear)
+    Ok((clear, reset))
 }
 
 // Old Pi slots hashed the raw effort string (including "" for the default).
@@ -213,6 +225,7 @@ fn pi_slot(
     canonical: String,
     required: &str,
     effort: &str,
+    release: bool,
     old_slot: impl Fn(&str) -> String,
 ) -> Result<String> {
     let thread = |slot: &str| {
@@ -239,7 +252,8 @@ fn pi_slot(
         if !required.is_empty() && saved != required {
             continue;
         }
-        if current.is_some() {
+        if release || current.is_some() {
+            // A release checks for any old history without adopting it.
             // An explicit continuation can still name a different old thread.
             return Ok(old);
         }
@@ -334,16 +348,25 @@ impl Plan {
         let source = &attempt["source_continuation"];
         let side = secondary
             || source.is_object()
-            || (scope.task && attempt["config"]["task_model_fallback"] == true);
+            || (scope.task && flag(&attempt["config"]["task_model_fallback"]));
         let fork = text(&attempt["fork_thread"]);
-        let once = scope.disposable || attempt["fresh_session"] == true || !fork.is_empty();
+        let release = required.is_empty()
+            && !scope.disposable
+            && !side
+            && (!fork.is_empty() || flag(&attempt["fresh_session"]));
         let job = text(&attempt["job_id"]);
         let model = text(&settings["model"]).to_owned();
         let runtime = text(&settings["runtime"]).to_owned();
+        let forked = release
+            && !fork.is_empty()
+            && matches!(runtime.as_str(), "codex" | "claude" | "claude-code");
+        if forked {
+            ensure!(valid_thread(fork), "invalid fork identifier");
+        }
         let harness = settings["harness"].as_str().unwrap_or(&runtime).to_owned();
         let profile = text(&settings["profile"]).to_owned();
         let effort = text(&settings["reasoning_effort"]).to_owned();
-        let descriptor = (side && !job.is_empty() && !once).then(|| {
+        let descriptor = (side && !job.is_empty() && !scope.disposable).then(|| {
             json!({
                 "runtime":runtime,"harness":harness,"model":model,"profile":profile,
                 "reasoning_effort":effort,"epoch":scope.epoch
@@ -381,13 +404,16 @@ impl Plan {
         let job = descriptor.as_ref().map(|_| digest(json!(job)));
         let mut db = database(store)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prior = if !once && !side {
+        let prior = if !scope.disposable && !side {
             legacy::lookup(&tx, store, &scope, settings)?
         } else {
             None
         };
-        let clear = observe(&tx, &scope)?;
-        let persist = !once;
+        let (clear, reset) = observe(&tx, &scope)?;
+        // A release starts independently. Only an empty room can keep its
+        // result. Leave eligible legacy history for the next ordinary turn.
+        let preserve_legacy = release && prior.is_some() && !reset;
+        let mut persist = !scope.disposable && !preserve_legacy;
         let slot = if side {
             // Side sessions never retain a process. A source continuation
             // must still match the job's original effort as well as its id.
@@ -399,7 +425,7 @@ impl Plan {
         } else {
             let slot = slot_for(state::session(&binding, settings));
             if persist && runtime == "pi" {
-                pi_slot(&tx, slot, required, &effort, |level| {
+                pi_slot(&tx, slot, required, &effort, release, |level| {
                     slot_for(state::session_with_effort(
                         &binding,
                         settings,
@@ -412,7 +438,7 @@ impl Plan {
         };
         let mut old = Saved::default();
         let mut key = Uuid::new_v4().to_string();
-        if let Some(prior) = prior {
+        if !release && let Some(prior) = prior {
             prior.install(&tx, &scope, &slot, &key)?;
         }
         if persist {
@@ -425,8 +451,12 @@ impl Plan {
                 }, row.get::<_, Option<String>>(6)?))
             ).optional()?;
             if let Some((nonce, record, owner)) = existing {
-                ensure!(owner.is_none(), "session is still in use");
-                if !chat_side || !required.is_empty() {
+                if release && record.thread.is_some() {
+                    persist = false;
+                } else {
+                    ensure!(owner.is_none(), "session is still in use");
+                }
+                if !release && (!chat_side || !required.is_empty()) {
                     key = nonce;
                     if !restart_hop {
                         old = record;
@@ -467,18 +497,11 @@ impl Plan {
             )?;
         }
         tx.commit()?;
-        let why = if once {
-            if !scope.disposable
-                && !secondary
-                && !fork.is_empty()
-                && matches!(runtime.as_str(), "codex" | "claude" | "claude-code")
-            {
-                ensure!(valid_thread(fork), "invalid fork identifier");
-                settings["fork_from"] = json!(fork);
-                Some("forked")
-            } else {
-                Some("fresh")
-            }
+        let why = if forked {
+            settings["fork_from"] = json!(fork);
+            Some("forked")
+        } else if release || scope.disposable {
+            Some("fresh")
         } else if let Some(reason) = &old.refusal {
             Some(if reason == "not_found" {
                 "not_found"
@@ -552,7 +575,7 @@ impl Plan {
         let pack = !self.clear
             && ((self.side && self.why.is_some())
                 || (self.previous.away && after.is_none())
-                || (self.replay && self.why == Some("none_saved"))
+                || (self.replay && matches!(self.why, Some("none_saved" | "fresh" | "forked")))
                 || (replacement
                     && (after.is_none()
                         || matches!(self.runtime.as_str(), "antigravity" | "agy"))));

@@ -56,6 +56,9 @@ pub fn choices(config: &Value) -> Vec<Value> {
             continue;
         }
         let mut next = json!({"runtime":name, "harness":name,"model":row["model"]});
+        if name == "codex" && row["synthetic_case"] == "busy-after" {
+            next["synthetic_case"] = json!("busy-after");
+        }
         if key == "tico-gateway" && string(&config["gateway_fallback"]).starts_with("tico-") {
             next["model"] = config["gateway_fallback"].clone();
         }

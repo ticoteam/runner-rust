@@ -1,0 +1,146 @@
+# Heartbeat capabilities
+
+The [pinned base list](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lanes.rs#L37-L82)
+has 35 entries. [Heartbeat assembly](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lanes.rs#L165-L181)
+adds five in order, including unconditional plan usage. The [supervisor](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L874-L885)
+appends one more for a managed burst lease. The 41 positions below describe the union across hosts.
+Filtering an unavailable offer closes its position in the transmitted list.
+
+The [previous supervisor at 4a3d4aa](https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/src/supervisor.rs#L373-L385)
+sent positions 1–4, 10–12, 19, 18, 22, 25 and 28, then 6–8 with
+`integrations.profile_logins`. That was 12 or 15 names, zero extras and 26
+names never sent. Login actions came last and allocation preceded threads.
+Those counts compare inventories before platform gates and refusal holds.
+
+The revised [offer table](../src/supervisor/offers.rs) preserves the pin's relative
+order. It sends 19 names on an ordinary host, plus one on Linux, three when
+profile logins are enabled and one after a burst lease is granted. At most
+24 names are offered before refusals. Of the 17 omitted names, 13 belong
+to the base list and four are conditional additions. There are no extra
+names. Receiving a field from the synthetic hub and offering a capability
+are separate decisions.
+
+## Offers and evidence
+
+**Send** means the synthetic runner offers this by default. **Gate** names
+the condition. **Omit** marks a missing offer even when the runner can handle
+part of the work. Each link points to a test of the stated behavior or the
+closest related check where the contract remains open. A test of a helper,
+adapter or partial behavior cannot establish a complete managed turn.
+
+**Send #** is the one-based position in the pin. **Drop #** ranks the same
+name for an [unindexed refusal](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lanes.rs#L120-L163).
+The [lease takes precedence](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lanes.rs#L280-L292).
+The smallest rank present goes first. An indexed refusal uses the zero-based
+position in the actual posted array.
+
+| Send # | Drop # | Capability | Offer | Behavior covered and remaining gap |
+| ---: | ---: | --- | --- | --- |
+| 1 | 41 | `task_lanes_v2` | Send | [Busy lanes and bot fallback](../tests/placement.rs#L160) include an expired refusal. [Managed recovery][lane] releases a lane after worker failure. |
+| 2 | 40 | `session_roots_v1` | Send | [Parent and child placement](../tests/placement.rs#L23) and [shared task history](../tests/continuity.rs#L160) select the parent session. |
+| 3 | 39 | `task_goals_v1` | Send | [Executable goal controls](../tests/native_goals.rs#L427) check one receipt and control handling. Provider-specific behavior is tracked in [native goals](native_goals.md). |
+| 4 | 32 | `capacity_continue_v1` | Send | [Overload after action][capacity] requires the original thread. The desired feature still governs continuation. See [provider evidence](capacity_provider.md). |
+| 5 | 33 | `source_continue_v1` | Send | [Negotiated source identity][source] survives a retry without another prompt. [Managed fallback](../tests/managed_fork.rs) checks job mismatch and an exact resume. |
+| 6 | 36 | `model_sign_out_v1` | Gate on profile logins | [Profile queue][login] signs out before the first heartbeat and prevents the turn. The pin offers this unconditionally. |
+| 7 | 35 | `model_remove_v1` | Gate on profile logins | [Confirmed removal](../tests/profiles.rs#L290) retains other tools and cleans assignments. The pin offers this unconditionally. |
+| 8 | 34 | `model_connect_v1` | Gate on profile logins | [Connect retry](../tests/profiles.rs#L428) uses a fixed marker. The pin offers this unconditionally. Actual provider sign-in is outside the fixture. |
+| 9 | 19 | `claude_login_v1` | Omit | [Filtered identity and usage](../tests/accounts.rs#L141) leave per-turn credential files, leased refresh, distribution and crash recovery unproved. |
+| 10 | 31 | `turns_at_once_v1` | Send | [Concurrent providers][concurrent], [one local slot][serial] and [paused claims][paused] exercise scheduling. Changing limits mid-turn remains unproved. |
+| 11 | 30 | `private_lanes_v1` | Send | [Private placement](../tests/placement.rs#L23) preserves task isolation. The pin keeps this compatibility marker without a separate dispatch branch. |
+| 12 | 29 | `model_subscriptions_v1` | Send | [Revision and capacity fencing](../tests/accounts.rs#L113) and [managed calls](../tests/voice_turns.rs#L224) use synthetic grants. Actual plan homes remain outside scope. |
+| 13 | 5 | `inbox_rewrites_v1` | Omit | [Rewrite budget and refusal](../tests/services.rs#L260) use captured replies. The login poll and isolated CLI worker are missing. |
+| 14 | 4 | `inbox_rewrites_v2` | Omit | [Same fixture](../tests/services.rs#L260) has no distinct v2 dispatch or managed provider execution evidence. |
+| 15 | 12 | `attempt_credentials_v1` | Omit | [Source precedence](../tests/accounts.rs#L87) exercises synthetic account selection. Per-attempt grant delivery and cleanup remain unproved. |
+| 16 | 27 | `model_subscription_activation_v1` | Send | [Selected-hop activation](../tests/subscription_lifecycle.rs#L77) requests only the chosen runtime and frees capacity. The [driver](../src/turn.rs) delegates to the account registry. |
+| 17 | 28 | `browser_exit_v1` | Omit | [Page fixture](../tests/integrations.rs#L195) checks browser actions. There is no browser exit tunnel or routing test. |
+| 18 | 26 | `threads_v1` | Send | [Audience-scoped threads](../tests/continuity.rs#L130) exclude invisible history. [Managed completion][threads] checks direct and nested parents. |
+| 19 | 25 | `harness_allocation_v1` | Send | [Start grants](../tests/placement.rs#L260) report allocation. [Managed allocation](../tests/runner.rs) checks the provider boundary. Host memory enforcement remains unproved. |
+| 20 | 24 | `make_page` | Send | [Provider checkout](../tests/checkout_turn.rs#L179) uses fresh page scratch and cleans up. [Session selection](../tests/continuity.rs#L160) forbids reuse. Page publication is unproved. |
+| 21 | 22 | `fork_session_v1` | Send | [Managed Codex fork and return](../tests/managed_fork.rs) checks distinct IDs and parent reuse. [Claude arguments](../tests/continuity.rs#L63) leave the managed Claude path unproved. |
+| 22 | 21 | `fresh_session_v1` | Send | [Managed session fencing][fresh] starts fresh. [Codex return](../tests/managed_fork.rs) checks carried input and preserves the original binding. |
+| 23 | 18 | `plan_switch_resume_v1` | Omit | [Plan replacements](../tests/subscription_lifecycle.rs#L323) fence stale refreshes. Claude thread reuse across plans lacks a managed test. |
+| 24 | 17 | `voice_sessions_v1` | Send | [Resident children](../tests/voice_turns.rs#L167) replace questions and close during replies. Only text with synthetic subscriptions is exercised. |
+| 25 | 16 | `push_hints_v1` | Send | [Prefetch and promotion](../src/jobs/worktrees/turn/freshness/tests.rs) use disposable repositories. [Event timing gaps](fetch_fresh.md) remain. |
+| 26 | 15 | `voice_session_resume_v1` | Omit | [Resident voice](../tests/voice_turns.rs#L167) keeps one child. [Recovery after loss](voice_turns.md) is missing. |
+| 27 | 14 | `voice_inputs_v1` | Send | [Targeted wakes](../src/turn/voice.rs#L408) check registration and cleanup. [Managed calls](../tests/voice_turns.rs#L142) inject a hint, with polling still available. |
+| 28 | 13 | `relay_hints_v1` | Send | [Importer polling](../tests/jobs.rs#L193) and [notice routing](../tests/delivery_notices.rs#L42) cover hints. The full harness relay and its five-minute backstop remain unproved. |
+| 29 | 11 | `model_exit_v1` | Omit | [Revoking a pending grant](../tests/relay_lifecycle.rs#L156) covers loopback relay lifetime. The exit runner's WebSocket and plan redemption are missing. |
+| 30 | 10 | `antigravity_plan_v1` | Omit | [Managed synthetic turns][concurrent] include Antigravity. Plan Connect, installation and dedicated homes remain unproved. |
+| 31 | 9 | `model_exit_claude_v1` | Omit | [Claude request allowlist](../tests/integrations.rs#L106) uses fixture HTTP. The Claude exit tunnel remains unproved. |
+| 32 | 8 | `model_exit_codex_v1` | Omit | [Codex child](../tests/integrations.rs#L361) reaches a temporary relay during the lease. The Codex exit tunnel remains unproved. |
+| 33 | 7 | `burst_preparation_v1` | Omit | [Lease cutoff][burst] leaves [burst assignment retrieval](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L784-L796), readiness and claim wakeup open. |
+| 34 | 6 | `antigravity_acp_v1` | Omit | [ACP negotiation](../tests/providers.rs#L113) covers turns. The separate Connect check over ACP remains unproved. |
+| 35 | 3 | `compute_jobs_v1` | Gate on Linux | [Paused claims][paused] and [compute recovery][jobs] cover assigned jobs. Only [bounded fixture commands](jobs.md) run. |
+| 36 | 38 | `screen_v1` | Omit | The pin requires screen readiness. [Virtual display policy](../tests/integrations.rs#L325) supplies no native display or streaming evidence. |
+| 37 | 23 | `browser_v1` | Omit | The pin requires a browser able to show a window. [Synthetic browser actions](../tests/browser.rs) use fixture elements. |
+| 38 | 20 | `plan_usage_v1` | Send | [Weekly reports](../tests/subscription_lifecycle.rs#L417) exercise Claude plan usage and retry from a saved reading. Live usage queries remain outside scope. |
+| 39 | 37 | `computer_logins_v1` | Omit | [Profile selection](../tests/accounts.rs#L16) handles a flagged claim. [Server agreement and all prepared candidates](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L1509-L1515) must also agree before projecting computer readiness. |
+| 40 | 2 | `compute_jobs_v2` | Omit | [Probe fixtures](../tests/jobs.rs#L110) cannot establish the [Linux, server and plain-job gates](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/job_probes.rs#L72-L74). The memory slice and Docker exclusion remain unproved. |
+| 41 | 1 | `burst_lease_v1` | Gate on managed burst | [Burst cutoff][burst] exercises a received lease. The [lease clock](../src/drain.rs) records a grant from a heartbeat or claim before this name can appear. |
+
+[lane]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L1480
+[capacity]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L1592
+[source]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L1401
+[login]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L1263
+[concurrent]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L495
+[serial]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L814
+[paused]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L729
+[threads]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L1068
+[fresh]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L560
+[burst]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L853
+[jobs]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L877
+
+### What acceptance changes
+
+The [pinned check-in](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L1240-L1255)
+uses the accepted voice and relay hints to select polling behavior. The
+rewrite receives both kinds of notice. [Voice polling](voice_turns.md)
+still has a 400 ms backup, even on a healthy stream. The [importer](../src/jobs/side/sync.rs)
+reads its `pushed` flag from fixture configuration. A refusal followed by
+restoration of either offer has no demonstrated effect on polling intervals.
+
+The Linux job offer is separate from the desired feature
+`readiness_compute_jobs`. [Maintenance field checks](../tests/runner.rs)
+cover the latter's effect on `readiness.compute` and `compute_running`.
+The simulated plain-job reading does not qualify the host for v2.
+
+## Refusals and verification
+
+Two [managed runner tests](../tests/runner.rs) cover distinct claims.
+`heartbeat_offers_follow_managed_features_in_wire_order` exercises both login
+settings. A grant adds the lease to the second post. Two whole-list refusals
+remove the lease first, then Linux jobs or, elsewhere, relay hints. Plan usage
+survives both. `allocation_is_reported_at_the_provider_boundary` checks the
+second reservation and both start requests. Codex, Pi and Antigravity report
+allocation. Cold Claude waits for admission before launch. The [managed fork tests](../tests/managed_fork.rs) cover
+`fresh_and_forked_claims_carry_input_without_replacing_the_parent` and
+`busy_fallback_reopens_only_for_its_job_while_primary_is_limited`.
+These cases await hosted results.
+
+The [supervisor](../src/supervisor.rs) allows up to 20 posts per check-in.
+[Negotiation](../src/supervisor/heartbeat.rs) remembers refused names for 600 seconds per supervisor.
+`indexed_refusals_keep_the_other_features_until_reprobe` covers multiple
+indices and ignores an unrelated nested field. The [mixed refusal test](worktree_report.md)
+also checks the posted bodies and independent expiry. These tests passed in
+the [earlier x64 run at 693b7c0](https://github.com/ticoteam/runner-rust/actions/runs/52314015804).
+
+The [current schema](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/contracts/runner/requests.json)
+includes both versions of compute jobs and inbox rewrites. The
+[0.6.458 schema](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/contracts/runner/releases/0.6.458/requests.json)
+includes neither pair. A schema enum can also include retired names.
+The [wire checks](../tests/wire_audit.rs) cover these two contracts. The
+older synthetic hub refuses `compute_jobs_v1` at its actual array index
+if present. The audit requires an invalid request for that refusal and
+a valid accepted heartbeat before claiming.
+They cannot establish that every supported server accepts each advertised
+subset or that an accepted capability works.
+
+## Work record
+
+Assignment 73 used one delegated contributor with no nested agents. The first
+clock observation was 2026-12-28 14:29:16 UTC during comparison. The ledger
+was handed off at 14:35 UTC. Exact start
+is unknown. No local build, formatting, lint or test ran. Results for the
+changed offers await coordinated hosted verification. First compile and turn,
+model and wait times, cache reads and writes, uncached input, output and cost
+are unknown for this contribution.

@@ -57,6 +57,8 @@ struct Data {
     login_reports: Vec<Value>,
     performance: bool,
     start_bodies: Vec<Value>,
+    places: Vec<Value>,
+    offer_probe: bool,
     beats: Vec<Value>,
     reject_indices: bool,
     claim_seen: Arc<tokio::sync::Notify>,
@@ -177,6 +179,13 @@ async fn route(
         }
         ["runners", "heartbeat"] => {
             hub.beats.push(body.clone());
+            if hub.offer_probe {
+                return match hub.beats.len() {
+                    1 => Json(json!({"burst_lease":{"confirmed_at_ms":1,"run_seconds":90,"draining":false}})).into_response(),
+                    2 | 3 => bad(StatusCode::UNPROCESSABLE_ENTITY,"body.capabilities: unknown"),
+                    _ => Json(json!({"restart":true})).into_response(),
+                };
+            }
             if hub.reject_indices {
                 let detail = match hub.beats.len() {
                     1 => {
@@ -256,6 +265,7 @@ async fn route(
         }
         ["attempts", id, "start-place"] => {
             assert!(!id.is_empty());
+            hub.places.push(body.clone());
             let reserved = *id != "blocked" || hub.starts.iter().any(|s| s == "ready");
             json!({"reserved":reserved})
         }
@@ -445,7 +455,7 @@ impl Fixture {
                 "/api/v2/runners/me/events",
                 get(|State(h): State<Shared>| async move {
                     let hub=h.lock().unwrap();
-                    if hub.check_background || hub.reject_indices {
+                    if hub.check_background || hub.reject_indices || hub.offer_probe {
                         "event: runner\ndata: {\"kind\":\"kept_sessions\"}\n\n"
                     } else if hub.release {
                         "event: ready\ndata: {\"seq\":1,\"release\":\"next\"}\n\n"
@@ -1691,5 +1701,91 @@ async fn stop_cancels_an_overload_wait_before_a_new_start() -> Result<()> {
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_offers_follow_managed_features_in_wire_order() -> Result<()> {
+    for logins in [false, true] {
+        let f = Fixture::new(vec![]).await?;
+        let mut config = Config::open(&f.root.path().join("runner.json"))?;
+        config.integrations = json!({"profile_logins":logins});
+        config.save()?;
+        f.hub.lock().unwrap().offer_probe = true;
+        let status = timeout(Duration::from_secs(20), f.command().arg("run").status()).await??;
+        assert!(status.success());
+        let hub = f.hub.lock().unwrap();
+        let [first, managed, retry, last] = hub.beats.as_slice() else {
+            anyhow::bail!("expected four heartbeats, got {}", hub.beats.len())
+        };
+        let mut names = vec![
+            "task_lanes_v2",
+            "session_roots_v1",
+            "task_goals_v1",
+            "capacity_continue_v1",
+            "source_continue_v1",
+        ];
+        if logins {
+            names.extend(["model_sign_out_v1", "model_remove_v1", "model_connect_v1"]);
+        }
+        names.extend([
+            "turns_at_once_v1",
+            "private_lanes_v1",
+            "model_subscriptions_v1",
+            "model_subscription_activation_v1",
+            "threads_v1",
+            "harness_allocation_v1",
+            "make_page",
+            "fork_session_v1",
+            "fresh_session_v1",
+            "voice_sessions_v1",
+            "push_hints_v1",
+            "voice_inputs_v1",
+            "relay_hints_v1",
+        ]);
+        if cfg!(target_os = "linux") {
+            names.push("compute_jobs_v1");
+        }
+        names.push("plan_usage_v1");
+        assert_eq!(first["capabilities"], json!(names));
+        names.push("burst_lease_v1");
+        assert_eq!(managed["capabilities"], json!(names));
+        names.pop();
+        assert_eq!(retry["capabilities"], json!(names));
+        // The newer extension goes before plan usage despite wire order.
+        names.remove(names.len() - 2);
+        assert_eq!(last["capabilities"], json!(names));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn allocation_is_reported_at_the_provider_boundary() -> Result<()> {
+    for runtime in ["codex", "claude", "pi", "antigravity"] {
+        let f = Fixture::new(vec![attempt("wait", runtime, "ok")]).await?;
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        assert!(
+            hub.beats[0]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("harness_allocation_v1"))
+        );
+        assert_eq!(hub.start_keys, ["started:wait", "started:wait:1"]);
+        assert_eq!(hub.places.len(), 2, "{runtime}");
+        assert_eq!(hub.places[0], json!({}));
+        assert_eq!(
+            hub.start_bodies[0]["thread_id"],
+            hub.start_bodies[1]["thread_id"]
+        );
+        for request in [&hub.places[1], &hub.start_bodies[0], &hub.start_bodies[1]] {
+            assert_eq!(
+                request.get("harness_allocated"),
+                (runtime != "claude").then_some(&Value::Bool(true)),
+                "{runtime}"
+            );
+        }
+        assert_eq!(hub.saved["complete:wait"]["outcome"], "completed");
+    }
     Ok(())
 }

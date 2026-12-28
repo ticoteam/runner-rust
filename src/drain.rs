@@ -112,6 +112,9 @@ impl Clock {
     pub fn cancel_update(&mut self) {
         self.updating = None;
     }
+    pub fn burst_managed(&self) -> bool {
+        self.burst.is_some()
+    }
     pub fn burst_closed(&self, now: Instant) -> bool {
         self.burst.is_some_and(|b| b.draining || now >= b.cutoff)
     }

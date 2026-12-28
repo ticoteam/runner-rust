@@ -37,8 +37,7 @@ async fn reply(
                 let fresh = case == "orphan-drop";
                 let fixture = if fresh { "orphan-close" } else { case };
                 json!({"id":case,"lane":case,"bot":"demo","lease_seconds":60,
-                    "fresh_session":fresh,
-                    "config":{"runtime":"codex","model":"synthetic","synthetic_case":fixture},
+                    "config":{"stateless":fresh,"runtime":"codex","model":"synthetic","synthetic_case":fixture},
                     "conversation":{"id":"room"},
                     "message":{"id":case,"body":"hello","from_actor":"human:test"}})
             });

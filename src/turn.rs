@@ -86,11 +86,11 @@ impl Worker {
         settings: &Value,
         relay: &crate::integrations::Lease,
         python_pi: bool,
+        mut adapter: Adapter,
     ) -> Result<Self> {
         let root = paths.home.as_path();
         let folder = paths.folder.as_path();
         let runtime = settings["runtime"].as_str().context("runtime missing")?;
-        let mut adapter = Adapter::new(runtime, settings.clone())?;
         let mut fixture = None;
         let mut cmd = if python_pi && runtime == "pi" {
             ensure!(
@@ -882,7 +882,7 @@ impl Engine {
         };
         let mut session = json!({"kind":"new","why":"first"});
         let mut notes = None;
-        let mut fallback = None;
+        let mut fallback = attempt["source_continuation"].get("harness").cloned();
         let mut primary_limited = false;
         let mut first = true;
         let mut acknowledged = false;
@@ -1024,6 +1024,13 @@ impl Engine {
                 None
             };
             let mut reused = false;
+            let call = voice::Call::from_attempt(attempt);
+            let runtime = settings["runtime"].as_str().context("runtime missing")?;
+            let maintenance = call.is_none()
+                && settings["compact_first"] == true
+                && settings["thread_id"].is_string()
+                && attempt["message"]["refs"]["command"].is_null()
+                && matches!(runtime, "codex" | "pi" | "claude" | "claude-code");
             let mut worker = if let Some(w) = warm.as_mut()
                 && w.skills == skill_dir
                 && w.child.try_wait()?.is_none()
@@ -1032,7 +1039,26 @@ impl Engine {
                 reused = true;
                 warm.take().unwrap()
             } else {
-                Worker::launch(&paths, &settings, &relay, self.python_pi)?
+                let adapter = Adapter::new(runtime, settings.clone())?;
+                // Claude already knows its thread ID. Wait for admission before
+                // allocating a cold child unless a maintenance call needs it.
+                if first && !maintenance && matches!(runtime, "claude" | "claude-code") {
+                    let started = json!({"thread_id":adapter.thread_id()});
+                    if !self
+                        .start(id, &started, &mut admission, &mut control)
+                        .await?
+                    {
+                        stream.abort().await;
+                        return self.unstarted(id, &control).await;
+                    }
+                    acknowledged = true;
+                    if *control.borrow() != Control::Run {
+                        report.outcome = "interrupted";
+                        report.error = Value::Null;
+                        break;
+                    }
+                }
+                Worker::launch(&paths, &settings, &relay, self.python_pi, adapter)?
             };
             worker.attach_capture(&capture, &settings);
             admission.start.allocated();
@@ -1041,18 +1067,9 @@ impl Engine {
             }
             flight::mark(&self.store, id, "harness_spawned");
             flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
-            let call = voice::Call::from_attempt(attempt);
             report.meter.begin(&settings);
             let mut compacted = false;
-            if call.is_none()
-                && settings["compact_first"] == true
-                && settings["thread_id"].is_string()
-                && attempt["message"]["refs"]["command"].is_null()
-                && matches!(
-                    settings["runtime"].as_str(),
-                    Some("codex" | "pi" | "claude" | "claude-code")
-                )
-            {
+            if maintenance {
                 let result = tokio::select! {
                     biased;
                     _=control.wait_for(|v|*v!=Control::Run)=>None,
@@ -1083,7 +1100,12 @@ impl Engine {
                         drop(worker);
                         plan.replace_after_compaction();
                         settings.as_object_mut().unwrap().remove("thread_id");
-                        worker = Worker::launch(&paths, &settings, &relay, self.python_pi)?;
+                        let adapter = Adapter::new(
+                            settings["runtime"].as_str().context("runtime missing")?,
+                            settings.clone(),
+                        )?;
+                        worker =
+                            Worker::launch(&paths, &settings, &relay, self.python_pi, adapter)?;
                         worker.attach_capture(&capture, &settings);
                         reused = false;
                     }
@@ -1111,7 +1133,7 @@ impl Engine {
                     return self.unstarted(id, &control).await;
                 }
                 Some(Ok(Ok(effects))) => effects,
-                Some(_) if settings["require_existing_session"] == true => {
+                Some(_) if !acknowledged && settings["require_existing_session"] == true => {
                     acknowledged = self
                         .start(
                             id,
@@ -1132,9 +1154,10 @@ impl Engine {
             };
             if first {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
-                if !self
-                    .start(id, &started, &mut admission, &mut control)
-                    .await?
+                if !acknowledged
+                    && !self
+                        .start(id, &started, &mut admission, &mut control)
+                        .await?
                 {
                     stream.abort().await;
                     return self.unstarted(id, &control).await;

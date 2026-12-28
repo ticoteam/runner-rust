@@ -140,6 +140,7 @@ fn old_binding(store: &Store, effort: &str, thread: &str) -> Result<()> {
     let mut fresh = attempt("setup", "");
     fresh["fresh_session"] = json!(true);
     open(store, &fresh)?;
+    settle(store, "setup", false)?;
     let db = Connection::open(store.0.join("continuity.sqlite"))?;
     let room: String = db.query_row("SELECT room FROM rooms", [], |row| row.get(0))?;
     let digest = |value: Value| format!("{:x}", Sha256::digest(value.to_string()));

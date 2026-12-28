@@ -262,7 +262,16 @@ async fn record(
     let mut server = shared.lock().unwrap();
     let mut status = StatusCode::OK;
     let parts = path.split('/').collect::<Vec<_>>();
+    let unsupported = body["capabilities"]
+        .as_array()
+        .and_then(|values| values.iter().position(|value| value == "compute_jobs_v1"));
     let reply = match parts.as_slice() {
+        ["runners", "heartbeat"] if server.legacy && unsupported.is_some() => {
+            status = StatusCode::UNPROCESSABLE_ENTITY;
+            let position = unsupported.unwrap_or_default();
+            json!({"error":{"code":"validation","retryable":false,
+                "detail":format!("body.capabilities.{position}: unknown")}})
+        }
         ["runners", "heartbeat"]
             if server.legacy
                 && (body.get("compute_running").is_some()

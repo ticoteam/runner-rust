@@ -1,6 +1,7 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
 mod heartbeat;
 mod idle;
+mod offers;
 mod polling;
 mod side;
 use crate::{
@@ -374,15 +375,7 @@ impl Supervisor {
             "platform":std::env::consts::OS,"readiness":readiness,
             "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
             "profiles":profiles,
-            "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
-                "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","harness_allocation_v1","threads_v1","fresh_session_v1","push_hints_v1","relay_hints_v1"]});
-        if logins_enabled {
-            body["capabilities"].as_array_mut().unwrap().extend([
-                json!("model_sign_out_v1"),
-                json!("model_remove_v1"),
-                json!("model_connect_v1"),
-            ]);
-        }
+            "capabilities":offers::advertised(logins_enabled, self.clock.burst_managed())});
         if self.report_compute {
             body["compute_running"] = work["compute_running"].clone();
         }
