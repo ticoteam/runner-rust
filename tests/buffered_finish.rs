@@ -162,6 +162,21 @@ async fn exercise(refuse: &'static str, finish: bool) -> Result<()> {
     assert_eq!(trace.requests.iter().filter(|p| *p == refuse).count(), 1);
     if finish && refuse == "renew" {
         assert!(trace.requests[..offset].iter().any(|p| p == "goal"));
+        let reads = trace.requests[..offset]
+            .iter()
+            .map(String::as_str)
+            .filter(|op| matches!(*op, "goal" | "inputs"))
+            .collect::<Vec<_>>();
+        assert!(reads.starts_with(&["goal", "inputs"]), "{reads:?}");
+    }
+    if refuse == "goal" {
+        // A concurrent POST could otherwise get to the hub before the
+        // refusal and escape the post-refusal check below.
+        assert!(
+            !trace.requests.iter().any(|op| op == "inputs"),
+            "{:?}",
+            trace.requests
+        );
     }
     let late = &trace.requests[offset..];
     assert_eq!(late.last().map(String::as_str), Some("complete"));

@@ -1,5 +1,6 @@
 //! Keep draining the same buffered pipe across turn boundaries. A pending
 //! read belongs to Lines, so cancelling the idle poll preserves a split line.
+use crate::providers::{Adapter, CodexPlan};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -19,7 +20,7 @@ use tokio::{
 const REPLY_WAIT: Duration = Duration::from_secs(5);
 
 enum Activity {
-    Codex(HashSet<String>),
+    Codex(HashSet<String>, CodexPlan),
     Acp(HashSet<String>),
     Claude,
     Pi,
@@ -29,7 +30,7 @@ enum Activity {
 impl Activity {
     fn busy(&self) -> bool {
         match self {
-            Self::Codex(open) | Self::Acp(open) => !open.is_empty(),
+            Self::Codex(open, _) | Self::Acp(open) => !open.is_empty(),
             Self::Claude | Self::Pi | Self::Quiet => false,
         }
     }
@@ -37,7 +38,7 @@ impl Activity {
     fn observe(&mut self, line: &str) {
         // Skip the hot text-delta path. Escaped method names still need JSON decoding.
         let relevant = match self {
-            Self::Codex(_) => line.contains("item/started") || line.contains("item/completed"),
+            Self::Codex(..) => line.contains("item/started") || line.contains("item/completed"),
             Self::Acp(_) => line.contains("tool_call"),
             Self::Claude | Self::Pi | Self::Quiet => return,
         };
@@ -55,7 +56,7 @@ impl Activity {
             return;
         }
         match self {
-            Self::Codex(open) => {
+            Self::Codex(open, _) => {
                 let starting = match frame["method"].as_str() {
                     Some("item/started") => true,
                     Some("item/completed") => false,
@@ -130,6 +131,12 @@ impl Activity {
         }
         let id = &frame["id"];
         if id.is_null() {
+            if let Self::Codex(_, updates) = self
+                && frame["method"] == "account/rateLimits/updated"
+            {
+                updates.observe(&frame["params"]["rateLimits"]);
+                return Action::Ignore;
+            }
             self.track_notification(&frame);
             return Action::Ignore;
         }
@@ -147,15 +154,15 @@ impl Activity {
                 json!({"outcome":{"outcome":"cancelled"}})
             }
             (Self::Acp(_), "elicitation/create" | "session/elicitation")
-            | (Self::Codex(_), "mcpServer/elicitation/request") => json!({"action":"cancel"}),
-            (Self::Codex(_), "item/permissions/requestApproval") => {
+            | (Self::Codex(..), "mcpServer/elicitation/request") => json!({"action":"cancel"}),
+            (Self::Codex(..), "item/permissions/requestApproval") => {
                 json!({"permissions":{},"scope":"turn"})
             }
             (
-                Self::Codex(_),
+                Self::Codex(..),
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
             ) => json!({"decision":"decline"}),
-            (Self::Codex(_), "item/tool/requestUserInput") => json!({"answers":{}}),
+            (Self::Codex(..), "item/tool/requestUserInput") => json!({"answers":{}}),
             _ => {
                 return Action::Reply(json!({"jsonrpc":"2.0","id":id,
                     "error":{"code":-32601,"message":"unsupported client request"}}));
@@ -272,7 +279,7 @@ where
 
     fn from_records(lines: Records<R>, runtime: &str, input: W) -> Self {
         let activity = match runtime {
-            "codex" => Activity::Codex(HashSet::new()),
+            "codex" => Activity::Codex(HashSet::new(), CodexPlan::default()),
             "antigravity" | "agy" => Activity::Acp(HashSet::new()),
             "claude" | "claude-code" => Activity::Claude,
             "pi" => Activity::Pi,
@@ -377,6 +384,17 @@ where
     pub fn resume(&mut self) {
         if let Some(idle) = self.idle.take() {
             self.active = idle.pipe.lock().unwrap().take();
+        }
+    }
+
+    /// Reclaim the reader before merging any parked plan changes. No parked
+    /// reading counts as delivered to the incoming attempt.
+    pub(crate) fn resume_with_adapter(&mut self, adapter: &mut Adapter) {
+        self.resume();
+        if let Some(pipe) = &mut self.active
+            && let Activity::Codex(_, updates) = &mut pipe.activity
+        {
+            adapter.absorb_parked_limits(std::mem::take(updates));
         }
     }
 }

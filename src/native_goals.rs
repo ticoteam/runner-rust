@@ -27,29 +27,25 @@ const CONTROL_WAIT: Duration = Duration::from_secs(2);
 pub struct GoalMonitor {
     hub: Hub,
     path: String,
-    next_read: Instant,
     request: Option<Pin<Box<dyn Future<Output = Result<Value>> + Send>>>,
 }
 
 impl GoalMonitor {
     pub async fn next(&mut self) -> Result<Value> {
-        loop {
-            if self.request.is_none() {
-                sleep_until(self.next_read).await;
-                let hub = self.hub.clone();
-                let path = self.path.clone();
-                self.request = Some(Box::pin(async move { hub.get(&path).await }));
+        // Retry timing belongs to the same scheduler as the subsequent
+        // inputs read. A failed GET closes the entire step.
+        let request = self.request.get_or_insert_with(|| {
+            let hub = self.hub.clone();
+            let path = self.path.clone();
+            Box::pin(async move { hub.get(&path).await })
+        });
+        let result = request.await;
+        self.request = None;
+        match result {
+            Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
+                Err(LeaseLost.into())
             }
-            let result = self.request.as_mut().unwrap().await;
-            self.request = None;
-            self.next_read = Instant::now() + Duration::from_secs(1);
-            match result {
-                Ok(body) => return Ok(body),
-                Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
-                    return Err(LeaseLost.into());
-                }
-                Err(_) => continue,
-            }
+            other => other,
         }
     }
 }
@@ -383,7 +379,6 @@ impl Adapter {
         GoalMonitor {
             hub: hub.clone(),
             path: format!("attempts/{id}/goal"),
-            next_read: Instant::now(),
             request: None,
         }
     }

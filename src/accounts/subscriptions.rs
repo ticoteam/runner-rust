@@ -131,14 +131,17 @@ fn timestamp(time: i64) -> Option<String> {
 
 impl Lease {
     pub(super) fn record_window(&self, reg: &mut Registry, event: &Value, now: i64) {
+        let Some(entry) = reg.entries.get_mut(&self.login).filter(|e| self.matches(e)) else {
+            return;
+        };
+        if let Some(plan) = plan_name(&event["plan_type"]) {
+            entry.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
+        }
         let field = match event["window_minutes"].as_u64() {
             Some(300) => "five_hour",
             Some(10080) => "weekly",
             None if event["scope"] == "model" => "model_weekly",
             _ => return,
-        };
-        let Some(entry) = reg.entries.get_mut(&self.login).filter(|e| self.matches(e)) else {
-            return;
         };
         let Some(mut row) = window(event, self.subscription.as_deref(), now) else {
             return;
@@ -152,9 +155,6 @@ impl Lease {
         }
         entry.state.windows.insert(field.into(), row.clone());
         entry.state.projections.remove(field);
-        if let Some(plan) = plan_name(&event["plan_type"]) {
-            entry.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
-        }
         if let Some(id) = &self.subscription
             && let Some(binding) = reg.profiles.get(&self.profile)
             && let Some(profile) = reg

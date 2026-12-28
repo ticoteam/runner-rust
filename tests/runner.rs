@@ -540,6 +540,46 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn managed_completion_excludes_progress_and_obsolete_tool_preambles() -> Result<()> {
+    let cases = [
+        ("progress-only", ""),
+        ("early-tool", ""),
+        ("nested-tool", "Checking the report."),
+        ("after-tool", "Synthetic reply"),
+    ];
+    let fixture = Fixture::new(
+        cases
+            .iter()
+            .map(|(case, _)| attempt(case, "claude", case))
+            .collect(),
+    )
+    .await?;
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    for (case, expected) in cases {
+        let rows = &hub.events[case];
+        let preamble = rows
+            .iter()
+            .find(|row| {
+                row["kind"] == "message" && row["payload"]["text"] == "Checking the report."
+            })
+            .unwrap();
+        assert_eq!(
+            preamble["payload"]["progress"] == true,
+            case == "progress-only"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["kind"] == "tool" && row["payload"]["status"] == "started")
+        );
+        let result = &hub.saved[&format!("complete:{case}")];
+        assert_eq!(result["outcome"], "completed", "{case}");
+        assert_eq!(result["text"], expected, "{case}");
+    }
+    Ok(())
+}
+
 #[test]
 fn upload_retry_config_defaults_and_rejects_invalid_values() -> Result<()> {
     let mut row = json!({"synthetic":true,"url":"http://127.0.0.1:4000"});

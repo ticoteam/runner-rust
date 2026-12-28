@@ -1,11 +1,15 @@
 use super::*;
 
+mod windows;
+pub(crate) use windows::CodexPlan;
+
 #[derive(Default)]
 pub(super) struct Session {
     children: HashSet<String>,
     pub(super) ended: HashSet<String>,
     tokens: Option<[u64; 3]>,
-    limits: Value,
+    limits: CodexPlan,
+    delivered: Vec<Value>,
     unarchived: bool,
     voice: bool,
     resumed: bool,
@@ -405,6 +409,7 @@ impl Adapter {
                 }
                 self.thread = tid.map(str::to_owned).or_else(|| self.thread.take());
                 self.turn.id = turn.map(str::to_owned);
+                self.codex.delivered.clear();
                 self.goal_started();
                 self.emit("status", json!({"state":"active","tool_events":true}));
                 if !self.confirmed {
@@ -423,7 +428,7 @@ impl Adapter {
                 self.codex_item(&p["item"], method == "item/completed", None)
             }
             "thread/tokenUsage/updated" => self.codex_tokens(&p["tokenUsage"]),
-            "account/rateLimits/updated" => self.codex_limits(&p["rateLimits"]),
+            "account/rateLimits/updated" => self.codex_limits(p),
             "error" if p["willRetry"] == true || turn.is_none() => {
                 self.out
                     .push(event("error", tid, turn, error_fields(&p["error"], false)));
@@ -481,39 +486,6 @@ impl Adapter {
         };
         self.emit("tokens",json!({"input":total["inputTokens"],"output":total["outputTokens"],
             "total":total["totalTokens"],"usage":{"input":added[0],"cached":added[1],"output":added[2]}}));
-    }
-
-    fn codex_limits(&mut self, update: &Value) {
-        if update["limitId"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty() && s != "codex")
-        {
-            return;
-        }
-        let snapshot = &mut self.codex.limits;
-        let old = snapshot.clone();
-        for field in ["planType", "primary", "secondary"] {
-            if let Some(value) = update.get(field).filter(|v| !v.is_null()) {
-                if let (Some(prev), Some(new)) =
-                    (snapshot[field].as_object_mut(), value.as_object())
-                {
-                    prev.extend(new.clone());
-                } else {
-                    snapshot[field] = value.clone();
-                }
-            }
-        }
-        for key in ["primary", "secondary"] {
-            let window = &snapshot[key];
-            if window.is_object()
-                && (window != &old[key] || snapshot["planType"] != old["planType"])
-            {
-                self.out.push(event("rate_limits",None,None,json!({
-                    "used_percent":window["usedPercent"],"window_minutes":window["windowDurationMins"],
-                    "resets_at":iso(&window["resetsAt"]),"plan_type":snapshot["planType"]
-                })));
-            }
-        }
     }
 
     fn codex_item(&mut self, item: &Value, done: bool, parent: Option<&str>) {

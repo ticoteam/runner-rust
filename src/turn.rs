@@ -88,7 +88,7 @@ impl KeptSession for Worker {
         self.output.park();
     }
     fn resume_output(&mut self) {
-        self.output.resume();
+        self.output.resume_with_adapter(&mut self.adapter);
         self.stderr.new_turn();
     }
 }
@@ -366,7 +366,12 @@ impl Worker {
                         "rate_limits" => continue,
                         "message" => {
                             report.spoke = true;
-                            if let Some(text) = event["text"].as_str() {
+                            // Once a complete block arrives its streamed prefix must
+                            // never reappear in the completion, even for narration.
+                            report.partial.clear();
+                            if event["progress"] != true
+                                && let Some(text) = event["text"].as_str()
+                            {
                                 report.text = text.into();
                             }
                         }
@@ -378,7 +383,13 @@ impl Worker {
                                 .partial
                                 .push_str(event["text"].as_str().unwrap_or_default());
                         }
-                        "tool" => report.used_tool = true,
+                        "tool" => {
+                            report.used_tool = true;
+                            if starts_top_level_tool(&event) {
+                                report.text.clear();
+                                report.partial.clear();
+                            }
+                        }
                         "steer_refused" => {
                             report.refused = true;
                             continue;
@@ -390,6 +401,17 @@ impl Worker {
             }
         }
         Ok(())
+    }
+}
+
+// Nested tools and late background results may arrive after the final answer.
+fn starts_top_level_tool(event: &Value) -> bool {
+    if event["parent_id"].as_str().is_some_and(|id| !id.is_empty()) {
+        return false;
+    }
+    match event["phase"].as_str() {
+        Some(phase) => phase == "tool_execution_start",
+        None => matches!(event["status"].as_str(), None | Some("started")),
     }
 }
 
@@ -1794,7 +1816,17 @@ impl Engine {
                             authority.signal.send_replace(Control::Lost);
                             Vec::new()
                         }
-                        result => worker.adapter.check_goal(&result?),
+                        Ok(latest) => {
+                            let effects = worker.adapter.check_goal(&latest);
+                            if can_poll && !worker.adapter.goal_controlled() {
+                                inputs.push(self.read_inputs(id));
+                            }
+                            effects
+                        }
+                        Err(_) => {
+                            poll.failed();
+                            Vec::new()
+                        }
                     }
                 },
                 _=control.changed(),if grace.is_none()=>Vec::new(),
@@ -1805,10 +1837,10 @@ impl Engine {
                 _=sleep_until(poll.next),if (can_poll || watching) && inputs.is_empty() && !checking_goal=>{
                     if poll.tick(self.integrations.turn_stream_live(),wake) {
                         checking_goal=watching;
-                        if can_poll {
-                            inputs.push(async {
-                                self.hub.post(&format!("attempts/{id}/inputs"), &json!({}), "").await
-                            });
+                        // A stale goal or a lost lease must end this step
+                        // before any message can be handed over.
+                        if can_poll && !watching {
+                            inputs.push(self.read_inputs(id));
                         }
                     }
                     Vec::new()

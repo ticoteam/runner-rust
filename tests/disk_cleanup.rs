@@ -176,6 +176,116 @@ fn task_links_require_consensus_and_clean_checkout_and_retry_only_requested_link
 }
 
 #[test]
+fn active_parent_subtask_reviewer_and_main_lane_protect_their_folders() {
+    use runner_rust::placement::Lane;
+
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut data = reading(json!({}));
+    for (task, bot) in [
+        ("parent", "dev"),
+        ("child", "dev"),
+        ("review", "dev"),
+        ("other", "dev"),
+        ("main-task", "ops"),
+        ("removed-link", "ops"),
+    ] {
+        data.files.insert(
+            format!("workspace/tasks/{task}/node_modules/x").into(),
+            "bytes".into(),
+        );
+        data.worktrees.push(json!({
+            "owner":format!("bot:{bot}"), "task_id":task, "task_status":"done",
+            "path":format!("tasks/{task}/repo")
+        }));
+    }
+    let dev = Lane::of(&json!({
+        "bot":"bot:dev", "lane":"task:parent", "task":{"id":"child"}
+    }))
+    .unwrap();
+    data.protect_lanes([&dev]);
+    let reviewer = Lane::of(&json!({
+        "bot":"bot:qa", "lane":"task:unrelated", "task":{"id":"review"}
+    }))
+    .unwrap();
+    let main = Lane::of(&json!({"bot":"bot:ops","lane":"main"})).unwrap();
+    disk.check_with_refresh(&data, |live| {
+        live.protect_lanes([&reviewer, &main]);
+        live.worktrees.pop();
+    })
+    .unwrap();
+    for task in ["parent", "child", "review", "main-task", "removed-link"] {
+        let path = format!("workspace/tasks/{task}/node_modules/x");
+        assert!(exists(&disk, &path), "{task}");
+    }
+    assert!(!exists(&disk, "workspace/tasks/other/node_modules/x"));
+    let report = disk.report().unwrap();
+    let blocked = report["blocked"].as_array().unwrap();
+    assert!(blocked.iter().any(|r| r["cause"] == "changed"));
+    assert!(
+        blocked
+            .iter()
+            .any(|r| r["cause"] == "in_use" && r["count"] == 2)
+    );
+}
+
+#[test]
+fn cli_lock_on_a_sibling_blocks_removal_until_released() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let mut disk = DiskCleanup::new()?;
+    let mut data = reading(json!({}));
+    let locks = disk.root().join("workspace/tasks/.locks");
+    fs::create_dir_all(&locks)?;
+    let key = |path: &str| Sha256::digest(path.as_bytes())[0];
+    let mut links = ["tasks/shared/app", "tasks/shared/lib"];
+    links.sort_by_key(|path| key(path));
+    let [first, second] = links;
+    for (path, owner) in [(first, "bot:a"), (second, "bot:a"), (first, "bot:b")] {
+        data.worktrees.push(json!({
+            "owner":owner,"task_id":"a","task_status":"done","path":path
+        }));
+    }
+    let cache = format!("workspace/{first}/node_modules");
+    data.files.insert(format!("{cache}/x").into(), "out".into());
+    let busy = locks.join(format!("{:02x}", key(second)));
+    let other = locks.join(format!("{:02x}", key(first)));
+    let cli = fs::File::create_new(busy)?;
+    cli.try_lock()?;
+    disk.check(&data)?;
+    assert!(exists(&disk, &cache));
+    assert_eq!(disk.report().unwrap()["blocked"][0]["cause"], "in_use");
+    if key(first) != key(second) {
+        let available = fs::File::options().write(true).open(other)?;
+        available.try_lock()?;
+    }
+    drop(cli);
+    data.now += 1800;
+    disk.check(&data)?;
+    assert!(!exists(&disk, &cache));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_cli_locks_keep_caches_and_do_not_create_external_files() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let mut disk = DiskCleanup::new()?;
+    let data = reading(json!({
+        "files":{"workspace/tasks/one/node_modules/lib":"keep"},
+        "worktrees":[{"owner":"bot:a","path":"tasks/one/r","task_status":"done"}]
+    }));
+    let tasks = disk.root().join("workspace/tasks");
+    fs::create_dir(&tasks)?;
+    let outside = tempfile::tempdir()?;
+    symlink(outside.path(), tasks.join(".locks"))?;
+    disk.check(&data)?;
+    assert!(exists(&disk, "workspace/tasks/one/node_modules/lib"));
+    assert!(outside.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn newly_held_reassigned_and_unverified_repositories_survive() {
     let mut disk = DiskCleanup::new().unwrap();
     let data = reading(json!({"files":{

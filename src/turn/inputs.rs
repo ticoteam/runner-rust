@@ -6,6 +6,14 @@ use serde_json::Value;
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
+impl Engine {
+    pub(super) async fn read_inputs(&self, id: &str) -> Result<Value> {
+        self.hub
+            .post(&format!("attempts/{id}/inputs"), &serde_json::json!({}), "")
+            .await
+    }
+}
+
 struct Message {
     id: String,
     text: String,

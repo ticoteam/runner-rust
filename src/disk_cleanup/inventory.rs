@@ -1,4 +1,4 @@
-use super::{DAY, Ledger, Request, Session, Snapshot, Sweep, safety::*};
+use super::{DAY, Ledger, Request, Session, Snapshot, Sweep, folders, safety::*};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -102,14 +102,14 @@ pub(super) fn managed(root: &Path, base: &Path, live: &Snapshot) -> bool {
             .any(|set| overlaps(base, set))
 }
 
-fn detail(row: &Value) -> Value {
+pub(super) fn detail(row: &Value) -> Value {
     match &row["detail_json"] {
         Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
         metadata => metadata.clone(),
     }
 }
 
-fn flag(v: &Value) -> bool {
+pub(super) fn flag(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -120,7 +120,7 @@ fn flag(v: &Value) -> bool {
     }
 }
 
-fn closed(row: &Value, detail: &Value) -> bool {
+pub(super) fn closed(row: &Value, detail: &Value) -> bool {
     matches!(
         row["task_status"].as_str(),
         Some("closed" | "done" | "declined")
@@ -129,41 +129,7 @@ fn closed(row: &Value, detail: &Value) -> bool {
         || flag(&detail["left_behind"])
 }
 
-fn eligible_folder(snap: &Snapshot, dir: &Path) -> bool {
-    let mut found = false;
-    for row in &snap.worktrees {
-        let Some(path) = row["path"].as_str().map(Path::new).filter(|p| relative(p)) else {
-            continue;
-        };
-        let path = Path::new("workspace").join(path);
-        if !path.starts_with(dir) {
-            continue;
-        }
-        let Some(bot) = row["owner"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("bot:"))
-            .filter(|s| !s.is_empty())
-        else {
-            return false;
-        };
-        let detail = detail(row);
-        if !closed(row, &detail)
-            || flag(&detail["cleanup_gave_up"])
-            || flag(&detail["error"])
-            || snap.busy_bots.contains(bot)
-            || snap
-                .busy_tasks
-                .contains(row["task_id"].as_str().unwrap_or(""))
-            || overlaps(&path, &snap.locked)
-        {
-            return false;
-        }
-        found = true;
-    }
-    found
-}
-
-fn rebuildable(path: &Path) -> bool {
+pub(crate) fn rebuildable(path: &Path) -> bool {
     let folder = name(path).to_lowercase();
     folder == "node_modules"
         || folder.starts_with("pytest-of-")
@@ -198,7 +164,7 @@ fn departed(path: &Path, snap: &Snapshot) -> bool {
         return false;
     };
     !bot.is_empty()
-        && !snap.busy_bots.contains(bot)
+        && !snap.busy(bot, "")
         && snap.assigned.as_ref().is_some_and(|a| !a.contains(stem))
         && snap.held.as_ref().is_some_and(|h| !overlaps(path, h))
         && !overlaps(path, &snap.locked)
@@ -279,10 +245,7 @@ impl Candidate {
                 }
             }
             Policy::Task(folder) => {
-                if !eligible_folder(snap, folder)
-                    || !directory(root, &self.rel)
-                    || !rebuildable(&path)
-                {
+                if !directory(root, &self.rel) || !rebuildable(&path) {
                     return Err("in_use");
                 }
                 if overlaps(&self.rel, &snap.tracked)
@@ -338,8 +301,7 @@ impl Candidate {
                         && s.task == *task
                         && s.closed == *closed
                         && s.idle_seconds == *idle
-                }) || snap.busy_bots.contains(bot)
-                    || snap.busy_tasks.contains(task)
+                }) || snap.busy(bot, task)
                     || !directory(root, &self.rel)
                 {
                     return Err("in_use");
@@ -360,9 +322,14 @@ impl Candidate {
     pub(super) fn remove(
         &self,
         root: &Path,
+        planned: &Snapshot,
         snap: &Snapshot,
         sweep: Sweep,
     ) -> Result<u64, &'static str> {
+        let _locks = match &self.policy {
+            Policy::Task(folder) => Some(folders::hold(root, folder, planned, snap)?),
+            _ => None,
+        };
         let checked = inspect(root, &self.rel, self.kind, snap);
         self.eligible(root, snap, sweep, &checked)?;
         if (checked.newest, checked.bytes) != (self.newest, self.bytes) {
@@ -497,7 +464,7 @@ impl Planner<'_> {
             }
         }
         for folder in children(self.root, Path::new("workspace/tasks")) {
-            if !name(&folder).starts_with('.') && eligible_folder(self.snap, &folder) {
+            if !name(&folder).starts_with('.') && folders::eligible(self.snap, &folder) {
                 self.caches(&folder, false);
             }
         }

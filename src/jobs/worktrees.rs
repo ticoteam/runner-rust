@@ -15,6 +15,7 @@ use std::{
 
 mod backlog;
 mod catalog;
+mod kept;
 #[cfg(test)]
 mod late;
 mod lifecycle;
@@ -27,7 +28,9 @@ pub(crate) use turn::{Checkout, Checkouts};
 pub fn safe_path(workspace: &Path, relative: &str) -> Result<PathBuf> {
     let first = relative.split('/').next().unwrap_or("");
     ensure!(
-        !first.eq_ignore_ascii_case("repos") && !first.starts_with('.'),
+        !first.eq_ignore_ascii_case("repos")
+            && !first.starts_with('.')
+            && !relative.split('/').any(kept::reserved),
         "reserved workspace path"
     );
     let result = inside(workspace, relative)?;
@@ -647,23 +650,11 @@ impl Tree {
         self.transition("ready")
     }
 
-    fn kept_slot(&mut self) -> Result<PathBuf> {
-        let holder = directory(&self.repo.workspace, ".left-behind")?;
-        let name = format!("{}-{}", self.marker.link_id, uuid::Uuid::new_v4());
-        let slot = inside(&holder, &name)?;
-        ensure!(!slot.try_exists()?, "occupied preservation slot");
-        self.marker
-            .kept_folders
-            .push(format!(".left-behind/{name}"));
-        save(&self.file, &self.marker)?;
-        Ok(slot)
-    }
-
     fn move_aside(&mut self) -> Result<()> {
         plain_folder(&self.dir)?;
         let slot = self.kept_slot()?;
-        fs::rename(&self.dir, slot)?;
-        Ok(())
+        fs::rename(&self.dir, &slot)?;
+        self.record_slot(&slot)
     }
 
     async fn ignored(&self) -> Result<Vec<String>> {
@@ -685,6 +676,7 @@ impl Tree {
     fn keep_ignored(&mut self, names: &[String]) -> Result<()> {
         let slot = self.kept_slot()?;
         fs::create_dir(&slot)?;
+        self.record_slot(&slot)?;
         for name in names {
             let from = inside(&self.dir, name)?;
             let to = inside(&slot, name)?;
@@ -943,6 +935,7 @@ impl Jobs {
             );
         }
         let stamped = tree.marker.report.stamp(input);
+        let previous_slots = tree.marker.kept_folders.len();
         match operation {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
@@ -983,7 +976,12 @@ impl Jobs {
             }
             _ => bail!("unknown local worktree operation"),
         }
-        let result = tree.inspect().await;
+        let mut result = tree.inspect().await;
+        if (operation == "restore" || tree.marker.kept_folders.len() > previous_slots)
+            && let Ok(answer) = &mut result
+        {
+            kept::annotate(&tree.dir, input, answer);
+        }
         if tree.known {
             tree.record_inspection(result.as_ref().ok(), stamped)?;
         }

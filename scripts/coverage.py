@@ -1268,6 +1268,76 @@ supplement("disk_clean", "tests/disk_cleanup", "temporary_wheel_membership_canno
            installed)
 
 
+relate("drive", "tests/runner", "managed_completion_excludes_progress_and_obsolete_tool_preambles",
+       "a_progress_line_is_shown_but_never_becomes_the_turns_reply",
+       "a_tool_call_discards_the_candidate_and_only_the_latest_text_can_be_the_reply")
+relate("drive", "tests/turn_poll", "live_stream_scopes_work_coalesces_a_burst_and_retries_a_failed_read",
+       "an_idle_turn_with_the_stream_up_asks_once_then_only_on_a_notice_for_its_own_bot",
+       "a_burst_of_notices_for_the_bot_costs_at_most_one_ask_a_second",
+       "an_ask_the_hub_failed_is_asked_again_at_the_next_step")
+relate("drive", "src/turn/inputs", "notices_coalesce_but_failures_and_disconnects_retry_next_step",
+       "an_idle_turn_with_the_stream_down_asks_every_second_as_before",
+       "a_missed_notice_is_caught_by_the_recovery_check")
+
+acp_selection = "tests/acp_selection"
+acp_recover = "recovery_requires_provider_evidence_for_both_choices_and_stops_on_drift"
+acp_unconfirmed = "a_resumed_conversation_whose_effort_agy_does_not_confirm_is_never_prompted"
+acp_refused = "a_refused_model_on_a_conversation_resumed_without_options_ends_its_process"
+relate("hosts/antigravity", acp_selection, acp_recover, acp_unconfirmed)
+relate("hosts/antigravity", acp_selection,
+       "refused_selection_preserves_failure_details_and_reopens_on_the_saved_id", acp_refused)
+supplement("hosts/antigravity", acp_selection, acp_recover,
+           "a_model_agy_takes_without_naming_its_options_does_not_run_on_a_guessed_effort")
+supplement("hosts/antigravity", acp_selection,
+           "managed_selection_failure_retires_the_worker_and_preserves_the_binding",
+           acp_refused, acp_unconfirmed)
+for selection_case in ("an_untyped_resume_cannot_skip_discovery_and_legacy_model_can_confirm_both",
+                       "a_bare_model_change_is_usable_only_when_the_resume_listed_its_choices"):
+    supplement("hosts/antigravity", acp_selection, selection_case,
+               "a_conversation_resumed_without_its_options_still_runs_on_the_bots_model_and_effort")
+
+kept_tests = "src/jobs/worktrees/kept/tests"
+relate("worktrees", kept_tests, "only_ascii_timestamp_directories_count",
+       "a_kept_folder_named_with_non_ascii_digits_is_skipped_without_a_panic")
+relate("worktrees", kept_tests, "long_names_keep_distinct_paths_and_the_note_fits",
+       "two_long_checkout_names_that_share_their_start_never_share_kept_folders")
+relate("worktrees", kept_tests, "literal_hash_lookalike_cannot_claim_an_encoded_folder",
+       "a_short_checkout_named_like_a_long_ones_kept_name_never_shares_its_kept_folders")
+relate("worktrees", kept_tests, "health_delimiters_and_unicode_are_encoded",
+       "a_kept_name_never_holds_the_separator_health_reads_the_note_by")
+relate("worktrees", "tests/kept_names", "rebuildable_ancestor_blocks_restore_before_any_move",
+       "a_checkout_inside_a_rebuildable_folder_is_not_moved_aside")
+
+
+window_cases = "tests/codex_windows"
+model_limit = "model_exhaustion_and_incomplete_readings_leave_login_windows_intact"
+relate("hosts/codex", window_cases, model_limit,
+       "a_per_model_codex_limit_does_not_hold_the_plan",
+       "a_partial_codex_update_keeps_the_other_windows_figure")
+relate("hosts/codex_limits", window_cases, model_limit,
+       "a_model_snapshot_leaves_the_plans_as_it_was")
+relate("hosts/codex", "src/providers/codex/windows",
+       "parked_pipe_merges_updates_without_marking_them_delivered",
+       "a_reading_that_came_while_parked_is_delivered_when_it_repeats")
+relate("hosts/codex", window_cases,
+       "first_notification_after_turn_start_replays_even_a_dropped_reading_once",
+       "each_turn_gets_the_plans_windows_again_after_a_consumer_dropped_them")
+supplement("hosts/codex_limits", window_cases,
+           "omitted_positions_survive_and_explicit_nulls_clear_the_snapshot",
+           "a_partial_snapshot_keeps_each_field_it_leaves_out")
+relate("hosts/codex_limits", window_cases,
+       "only_changes_to_projected_windows_count_as_new_readings",
+       "a_window_with_no_length_takes_its_positions")
+
+relate("disk_clean", "src/disk_cleanup/folders", "strongest_retention_reason_wins_in_any_row_order",
+       "folder_states_rank_running_over_kept_over_open_over_closed")
+relate("disk_clean", "tests/disk_cleanup",
+       "active_parent_subtask_reviewer_and_main_lane_protect_their_folders",
+       "a_subtask_turn_running_in_its_parents_lane_keeps_the_subtasks_folder")
+relate("disk_clean", "tests/disk_cleanup", "cli_lock_on_a_sibling_blocks_removal_until_released",
+       "a_hub_cli_step_on_any_link_in_the_folder_keeps_it")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

@@ -61,12 +61,13 @@ impl Lane {
         format!("{}|{}", self.bot, self.name)
     }
 
+    pub(crate) fn on_task(&self, task: &str) -> bool {
+        self.child.as_deref() == Some(task) || self.name.strip_prefix("task:") == Some(task)
+    }
+
     pub fn blocks(&self, bot: &str, task: &str) -> bool {
         bot.trim_start_matches("bot:") == self.bot
-            && (task.is_empty()
-                || self.name == "main"
-                || self.child.as_deref() == Some(task)
-                || self.name.strip_prefix("task:") == Some(task))
+            && (task.is_empty() || self.name == "main" || self.on_task(task))
     }
 }
 

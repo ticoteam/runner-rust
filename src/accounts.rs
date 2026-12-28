@@ -254,7 +254,7 @@ fn plan_name(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| {
         matches!(
             *s,
-            "free" | "plus" | "pro" | "team" | "enterprise" | "business" | "max" | "edu"
+            "free" | "go" | "plus" | "pro" | "team" | "enterprise" | "business" | "max" | "edu"
         )
     })
 }

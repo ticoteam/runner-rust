@@ -605,6 +605,11 @@ impl Adapter {
         let name = string(&block["name"]);
         let first = self.turn.seen.insert(key.to_owned());
         let was_background = if first {
+            // A streamed tool can be the last frame before a result. Do not
+            // re-emit the preceding candidate when settling that result.
+            if parent.is_none() {
+                self.turn.reply.clear();
+            }
             if let Some(Progress {
                 message,
                 line: Some(line),

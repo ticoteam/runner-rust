@@ -13,6 +13,7 @@ mod pi;
 mod routing;
 mod tools;
 
+pub(crate) use codex::CodexPlan;
 pub use failure::{failure, is_limit};
 pub use models::listed_models;
 pub use routing::{Cooldowns, choices, history};

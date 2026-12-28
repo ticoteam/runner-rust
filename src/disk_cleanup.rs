@@ -1,10 +1,13 @@
 //! Synthetic disk-pressure lifecycle. The only filesystem authority is a new private
 //! TempDir. Capacity, assignments, process holds and provider results are inputs.
+mod folders;
 mod inventory;
 mod safety;
 
+use crate::placement::Lane;
 use chrono::{DateTime, Utc};
 use inventory::Kind;
+pub(crate) use inventory::rebuildable;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -51,6 +54,8 @@ pub struct Snapshot {
     pub queued_links: BTreeSet<String>,
     pub busy_bots: BTreeSet<String>,
     pub busy_tasks: BTreeSet<String>,
+    #[serde(skip)]
+    pub active_lanes: Vec<Lane>,
     pub locked: BTreeSet<PathBuf>,
     /// Fake Git confirms a clean checkout, with all work preserved at origin.
     pub published: BTreeSet<PathBuf>,
@@ -87,6 +92,20 @@ pub struct Volume {
 }
 
 impl Snapshot {
+    /// Add the supervisor's live turns without replacing fixture exclusions.
+    pub fn protect_lanes<'a>(&mut self, lanes: impl IntoIterator<Item = &'a Lane>) {
+        self.active_lanes.extend(lanes.into_iter().cloned());
+    }
+
+    fn busy(&self, bot: &str, task: &str) -> bool {
+        self.busy_bots.contains(bot)
+            || self.busy_tasks.contains(task)
+            || self
+                .active_lanes
+                .iter()
+                .any(|lane| lane.blocks(bot, task) || (!task.is_empty() && lane.on_task(task)))
+    }
+
     pub fn from_fixture(value: &Value) -> io::Result<Self> {
         let mut snapshot: Self = serde_json::from_value(value.clone())?;
         if value.get("now").is_none() {
@@ -330,7 +349,7 @@ impl DiskCleanup {
                 self.woke();
                 continue;
             }
-            match candidate.remove(self.root(), &live, sweep) {
+            match candidate.remove(self.root(), reading, &live, sweep) {
                 Ok(bytes) => {
                     if candidate.kind == Kind::MigratedCache && bytes > 0 {
                         batch += 1;

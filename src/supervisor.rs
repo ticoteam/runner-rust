@@ -378,7 +378,8 @@ impl Supervisor {
             readiness["harnesses"] = manager.report(&readiness["runtimes"], now);
         }
         if let Some(fixture) = local.integrations.get("disk").filter(|v| v.is_object()) {
-            let reading = crate::disk_cleanup::Snapshot::from_fixture(fixture)?;
+            let mut reading = crate::disk_cleanup::Snapshot::from_fixture(fixture)?;
+            reading.protect_lanes(self.active.values().map(|active| &active.lane));
             let owner = self.disk.take();
             let (owner, report) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                 let mut owner = match owner {
