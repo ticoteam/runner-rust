@@ -64,8 +64,17 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 197 | Amended branch | 19:53:44 | 19:54:22 | 39 |
 | 198 | Refused saves | 19:53:44 | 19:54:27 | 44 |
 | 199 | ARM package cache | 19:53:44 | 19:54:22 | 38 |
+| 200 | Gateway expiry tests | 20:03:20 | 20:04:10 | 51 |
+| 201 | Pi latency review | 20:03:20 | 20:04:07 | 48 |
+| 202 | Authority race review | 20:03:20 | 20:04:13 | 54 |
+| 203 | Directory replacement test | 20:10:45 | 20:11:30 | 45 |
+| 204 | Directory identity | 20:10:45 | 20:11:43 | 59 |
+| 205 | Codex schedule audit | 20:10:45 | 20:11:34 | 49 |
+| 206 | Replacement wait tests | 20:18:28 | 20:20:06 | 99 |
+| 207 | Prune wait tests | 20:18:28 | 20:19:58 | 90 |
+| 208 | Keeper integration review | 20:18:28 | 20:19:51 | 83 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 199 there were 60 Opus assignments. The 56 with both timestamps sum to 17,126 worker seconds (about 4.76 worker hours) across 8,831 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 208 there were 69 Opus assignments. The 65 with both timestamps sum to 17,704 worker seconds (about 4.92 worker hours) across 10,371 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
 The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Assignments 193–196 returned inline reviews without a separate completion receipt. I could retrieve only the opening portion of each response. From 197 on I supplied excerpts and allowed the handoff alone. I integrated the resulting changes myself. Testing is centralized and reported separately.
 

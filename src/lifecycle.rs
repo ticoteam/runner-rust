@@ -1,5 +1,7 @@
 //! Ownership of idle children is transferred, never shared with a turn.
 mod output;
+mod stopping;
+use tokio::sync::watch;
 
 pub use output::SessionOutput;
 use std::collections::HashMap;
@@ -31,6 +33,7 @@ pub struct Keeper<T> {
     serial: u64,
     limit: usize,
     entries: HashMap<String, Entry<T>>,
+    stops: HashMap<String, Vec<watch::Receiver<bool>>>,
 }
 
 impl<T> Default for Keeper<T> {
@@ -45,6 +48,7 @@ impl<T> Keeper<T> {
             serial: 0,
             limit: capacity.max(8),
             entries: HashMap::new(),
+            stops: HashMap::new(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -96,10 +100,6 @@ impl<T> Keeper<T> {
     pub fn peek(&self, lane: &str) -> Option<&T> {
         self.entries.get(lane).map(|e| &e.child)
     }
-    pub fn reap(&mut self, ttl: Duration, keep: impl Fn(&T) -> bool) {
-        self.entries
-            .retain(|_, entry| entry.parked.elapsed() < ttl && keep(&entry.child));
-    }
 }
 
 /// The process owner provides nonblocking probes. The keeper performs no
@@ -113,6 +113,15 @@ pub trait KeptSession {
     fn busy(&self) -> bool;
     fn park_output(&mut self);
     fn resume_output(&mut self);
+
+    /// Begin cleanup synchronously. Only owners with no outstanding work
+    /// after drop may return None.
+    fn stop(self) -> Option<watch::Receiver<bool>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 impl<T: KeptSession> Entry<T> {
@@ -145,7 +154,7 @@ impl<T: KeptSession> Keeper<T> {
         if lost || phase != Phase::Ended || !child.alive() {
             return Err(child);
         }
-        self.entries.remove(lane);
+        self.discard(lane);
         self.prune();
         if self.entries.len() >= self.limit
             && let Some(oldest) = self
@@ -154,7 +163,7 @@ impl<T: KeptSession> Keeper<T> {
                 .min_by_key(|(_, entry)| (entry.parked, entry.generation))
                 .map(|(lane, _)| lane.clone())
         {
-            self.entries.remove(&oldest);
+            self.discard(&oldest);
         }
         child.park_output();
         self.park(lane, child, phase, lost)
@@ -163,7 +172,11 @@ impl<T: KeptSession> Keeper<T> {
     /// Check the deadline here too, including while heartbeat delivery stalls.
     pub(crate) fn take_usable(&mut self, lane: &str) -> Option<T> {
         let mut entry = self.entries.remove(lane)?;
-        entry.usable(Instant::now()).then_some(entry.child)
+        if entry.usable(Instant::now()) {
+            return Some(entry.child);
+        }
+        self.retire(lane, entry.child);
+        None
     }
 
     pub fn resume(&mut self, lane: &str) -> Option<T> {
@@ -171,12 +184,20 @@ impl<T: KeptSession> Keeper<T> {
         child.resume_output();
         // The idle reader may have retired the session or borrowed stdin
         // for a reply since the first probe. Only hand off an intact pair.
-        child.alive().then_some(child)
+        if child.alive() {
+            return Some(child);
+        }
+        self.retire(lane, child);
+        None
     }
 
     pub fn prune(&mut self) {
         let now = Instant::now();
-        self.entries.retain(|_, entry| entry.usable(now));
+        self.discard_where(|entry| !entry.usable(now));
+        self.stops.retain(|_, stops| {
+            stops.retain(|stop| !*stop.borrow());
+            !stops.is_empty()
+        });
     }
 
     pub fn working(&mut self) -> Vec<String> {
@@ -195,12 +216,10 @@ impl<T: KeptSession> Keeper<T> {
 
     /// A delayed reply names an attempt, never a lane or a provider thread.
     pub fn end_kept(&mut self, attempts: &[String]) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| {
+        self.discard_where(|entry| {
             let id = entry.child.last_attempt();
-            id.is_empty() || !attempts.iter().any(|attempt| attempt == id)
-        });
-        before - self.entries.len()
+            !id.is_empty() && attempts.iter().any(|attempt| attempt == id)
+        })
     }
 }
 

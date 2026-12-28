@@ -413,9 +413,11 @@ impl Worker {
             .map(|line| self.line(store, id, &line)))
     }
 
-    /// End a Codex process that will not be parked. If it is not reaped in
-    /// time, return the diagnostic and leave the rest to the reaper task.
-    pub(super) async fn retire(self, control: ReaperControl) -> Option<Value> {
+    pub(super) fn stop_kept(self) -> tokio::sync::watch::Receiver<bool> {
+        self.begin_retirement(ReaperControl::Success).reaped
+    }
+
+    fn begin_retirement(self, control: ReaperControl) -> reaper::Watch {
         let Self {
             scope,
             child,
@@ -427,8 +429,20 @@ impl Worker {
         } = self;
         // Closes stdin and stops reading, as dropping the worker would.
         drop((output, stderr));
-        child
-            .watch(control, (scope, plan_home, script))
+        child.watch(control, (scope, plan_home, script))
+    }
+
+    /// Record the stop before waiting, including when a diagnostic timeout
+    /// will return control to the next turn.
+    pub(super) async fn retire(
+        self,
+        control: ReaperControl,
+        pool: &Mutex<crate::lifecycle::Keeper<Self>>,
+        lane: &str,
+    ) -> Option<Value> {
+        let cleanup = self.begin_retirement(control);
+        pool.lock().unwrap().track(lane, cleanup.reaped.clone());
+        cleanup
             .finish()
             .await
             .err()

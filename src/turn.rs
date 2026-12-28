@@ -144,6 +144,9 @@ struct Worker {
     adapter: Adapter,
 }
 impl KeptSession for Worker {
+    fn stop(self) -> Option<watch::Receiver<bool>> {
+        Some(self.stop_kept())
+    }
     fn idle_limit(&self) -> Duration {
         self.adapter.idle_limit()
     }
@@ -755,13 +758,17 @@ impl Engine {
         )
     }
     pub(crate) fn has_kept(&self) -> bool {
-        !self.keeper.lock().unwrap().is_empty()
+        let pool = self.keeper.lock().unwrap();
+        !pool.is_empty() || pool.outstanding().any(|stop| stop.has_changed().is_ok())
     }
     pub fn reap(&self, end: &[String]) -> usize {
         self.keeper.lock().unwrap().end_kept(end)
     }
     pub(crate) async fn close_kept(&self) -> Result<()> {
-        let mut children = self.keeper.lock().unwrap().take_all();
+        let (mut children, pending) = {
+            let mut pool = self.keeper.lock().unwrap();
+            (pool.take_all(), pool.outstanding().collect::<Vec<_>>())
+        };
         // Send EOF to the whole pool together. A slow exit consumes only
         // the remaining portion of the pool's shared grace period.
         for worker in &mut children {
@@ -774,6 +781,14 @@ impl Engine {
             } else {
                 worker.child.kill().await?;
             }
+        }
+        // A closed watch has already ended, including when a wait failed.
+        // Do not repeat its turn diagnostic as a failure at shutdown.
+        let until = Instant::now() + Duration::from_secs(6);
+        for mut stop in pending {
+            let _ = tokio::time::timeout_at(until, stop.wait_for(|done| *done))
+                .await
+                .context("timed out shutting down provider sessions")?;
         }
         Ok(())
     }
@@ -1453,10 +1468,29 @@ impl Engine {
             let folder = paths.folder.as_path();
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
             let codex = runtime == "codex";
-            let mut warm = if !keep {
-                None
-            } else if codex {
-                let candidate = self.keeper.lock().unwrap().take_usable(&key);
+            if !keep {
+                self.keeper.lock().unwrap().discard(&key);
+            }
+            let acquired = tokio::select! {
+                biased;
+                _ = control.wait_for(|state| *state != Control::Run) => None,
+                result = tokio::time::timeout(Duration::from_secs(6), Keeper::acquire(&self.keeper, &key, !codex)) => Some(result),
+            };
+            let candidate = match acquired {
+                Some(Ok(Ok(child))) => child,
+                None => {
+                    if first && !acknowledged {
+                        stream.abort().await;
+                        return self.unstarted(id, &control, held.is_some()).await;
+                    }
+                    break;
+                }
+                _ => {
+                    stream.append("diagnostic",json!({"text":"Previous provider exit unconfirmed. No replacement started."})).await?;
+                    break;
+                }
+            };
+            let mut warm = if codex {
                 if let Some(mut previous) = candidate {
                     let ready = tokio::select! {
                         biased;
@@ -1484,7 +1518,7 @@ impl Engine {
                     None
                 }
             } else {
-                self.keeper.lock().unwrap().resume(&key)
+                candidate
             };
             if let Some(previous) = &mut warm
                 && (!previous.directories.current(&paths)
@@ -1536,10 +1570,7 @@ impl Engine {
             } else {
                 // A changed model can point at the same conversation.
                 // Retire its previous writer before opening it again.
-                if matches!(
-                    runtime,
-                    "antigravity" | "agy" | "codex" | "claude" | "claude-code"
-                ) && let Some(mut previous) = warm.take()
+                if let Some(mut previous) = warm.take()
                     && previous.child.try_wait()?.is_none()
                 {
                     previous.child.kill().await?;
@@ -2036,13 +2067,15 @@ impl Engine {
                 worker.last_attempt = id.to_owned();
                 parked = Some((key, worker));
             } else if codex {
-                let diagnostic = worker.retire(self.codex_reaper).await;
+                let diagnostic = worker.retire(self.codex_reaper, &self.keeper, &key).await;
                 if !lost
                     && *control.borrow() != Control::Lost
                     && let Some(row) = diagnostic
                 {
                     stream.append("diagnostic", row).await?;
                 }
+            } else {
+                self.keeper.lock().unwrap().retire(&key, worker);
             }
             if lost
                 || !held::may_move(attempt, &report, source_continuation.is_some())
@@ -2236,25 +2269,20 @@ impl Engine {
         if can_upload && let Some(trace) = capture {
             trace.upload(&self.hub, id).await;
         }
-        if !self.complete(id, &body).await? {
-            return Ok(());
-        }
+        let accepted = self.complete(id, &body).await;
         if let Some((key, worker)) = parked {
             let phase = worker.adapter.phase();
-            let result = self.keeper.lock().unwrap().keep(
-                &key,
-                worker,
-                phase,
-                *control.borrow() == Control::Lost,
-            );
-            if let Ok(ticket) = result {
-                self.keeper
-                    .lock()
-                    .unwrap()
-                    .resolve(ticket, *control.borrow() == Control::Lost);
+            let mut pool = self.keeper.lock().unwrap();
+            let lost = !matches!(accepted, Ok(true)) || *control.borrow() == Control::Lost;
+            let refused = match pool.keep(&key, worker, phase, lost) {
+                Ok(ticket) => pool.resolve(ticket, *control.borrow() == Control::Lost),
+                Err(child) => Some(child),
+            };
+            if let Some(child) = refused {
+                pool.retire(&key, child);
             }
         }
-        Ok(())
+        accepted.map(|_| ())
     }
 
     async fn drive(

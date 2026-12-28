@@ -2941,6 +2941,15 @@ relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
 relate("hosts/claude", "tests/claude_transcript", "a_managed_claude_whose_folder_was_replaced_at_the_same_path_is_replaced",
        "a_folder_replaced_at_the_same_path_gets_a_new_claude")
 
+relate("keeper", "tests/kept_sessions", "both_replaced_children_must_stop_in_either_order",
+       "a_thread_taken_after_two_replacements_waits_for_both_stops")
+relate("keeper", "tests/kept_sessions", "a_new_stop_during_acquisition_is_also_awaited",
+       "a_stop_set_off_while_a_take_waits_is_waited_for_too")
+relate("keeper", "tests/kept_sessions", "pruned_sessions_block_only_their_own_lanes",
+       "a_thread_waits_only_for_its_own_stops_from_a_prune_that_stops_others_too")
+relate("keeper", "tests/kept_sessions", "failed_resume_and_expiry_cannot_skip_their_own_stop",
+       "a_thread_taken_while_its_session_is_stopped_off_its_path_waits_until_it_has_gone")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

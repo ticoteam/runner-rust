@@ -211,3 +211,197 @@ async fn acp_schedules_and_non_daemon_commands_pin_until_their_own_end() {
         assert_eq!(output.busy(), busy);
     }
 }
+
+mod stopping {
+    use super::*;
+    use std::{pin::pin, sync::Mutex};
+    use tokio::sync::watch;
+
+    #[derive(Debug)]
+    struct Blocked {
+        id: &'static str,
+        stopped: watch::Receiver<bool>,
+        resumed: bool,
+    }
+
+    type Pool = Mutex<Keeper<Blocked>>;
+
+    fn offer(pool: &Pool, lane: &str, id: &'static str) -> watch::Sender<bool> {
+        let (done, stopped) = watch::channel(false);
+        let child = Blocked {
+            id,
+            stopped,
+            resumed: false,
+        };
+        pool.lock()
+            .unwrap()
+            .keep(lane, child, Phase::Ended, false)
+            .unwrap();
+        done
+    }
+
+    impl KeptSession for Blocked {
+        fn last_attempt(&self) -> &str {
+            self.id
+        }
+        fn alive(&mut self) -> bool {
+            !self.resumed || self.id != "died"
+        }
+        fn busy(&self) -> bool {
+            false
+        }
+        fn park_output(&mut self) {}
+        fn resume_output(&mut self) {
+            self.resumed = true;
+        }
+        fn stop(self) -> Option<watch::Receiver<bool>> {
+            Some(self.stopped)
+        }
+    }
+
+    const WAIT: Duration = Duration::from_millis(10);
+
+    #[tokio::test(start_paused = true)]
+    async fn both_replaced_children_must_stop_in_either_order() {
+        for reverse in [false, true] {
+            let pool = Pool::default();
+            let a = offer(&pool, "lane", "a");
+            let b = offer(&pool, "lane", "b");
+            let _c = offer(&pool, "lane", "c");
+            let mut take = pin!(Keeper::acquire(&pool, "lane", true));
+            assert!(timeout(WAIT, &mut take).await.is_err());
+            let (early, late) = if reverse { (b, a) } else { (a, b) };
+            early.send(true).unwrap();
+            assert!(timeout(WAIT, &mut take).await.is_err());
+            late.send(true).unwrap();
+            let child = timeout(WAIT, take).await.unwrap().unwrap().unwrap();
+            assert_eq!(child.id, "c");
+            assert!(child.resumed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_stop_during_acquisition_is_also_awaited() {
+        let pool = Pool::default();
+        let first = offer(&pool, "lane", "first");
+        let second = offer(&pool, "lane", "second");
+        let mut take = pin!(Keeper::acquire(&pool, "lane", false));
+        assert!(timeout(WAIT, &mut take).await.is_err());
+        let _last = offer(&pool, "lane", "last");
+        first.send(true).unwrap();
+        assert!(timeout(WAIT, &mut take).await.is_err());
+        second.send(true).unwrap();
+        let child = timeout(WAIT, take).await.unwrap().unwrap().unwrap();
+        assert_eq!(child.id, "last");
+        assert!(!child.resumed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pruned_sessions_block_only_their_own_lanes() {
+        let pool = Pool::default();
+        let a = offer(&pool, "a", "first");
+        let b = offer(&pool, "b", "second");
+        advance(runner_rust::lifecycle::IDLE).await;
+        pool.lock().unwrap().prune();
+        assert!(pool.lock().unwrap().is_empty());
+        for lane in ["a", "b"] {
+            assert!(
+                timeout(WAIT, Keeper::acquire(&pool, lane, true))
+                    .await
+                    .is_err()
+            );
+        }
+        a.send(true).unwrap();
+        drop(a);
+        assert!(
+            timeout(WAIT, Keeper::acquire(&pool, "a", true))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            timeout(WAIT, Keeper::acquire(&pool, "b", true))
+                .await
+                .is_err()
+        );
+        b.send(true).unwrap();
+        assert!(
+            timeout(WAIT, Keeper::acquire(&pool, "b", true))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_resume_and_expiry_cannot_skip_their_own_stop() {
+        for id in ["died", "expired"] {
+            let pool = Pool::default();
+            let done = offer(&pool, "lane", id);
+            if id == "expired" {
+                advance(runner_rust::lifecycle::IDLE).await;
+            }
+            assert!(
+                timeout(WAIT, Keeper::acquire(&pool, "lane", true))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                timeout(WAIT, Keeper::acquire(&pool, "lane", false))
+                    .await
+                    .is_err()
+            );
+            done.send(true).unwrap();
+            assert!(
+                timeout(WAIT, Keeper::acquire(&pool, "lane", true))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_stop_confirmation_blocks_retries() {
+        let pool = Pool::default();
+        let done = offer(&pool, "lane", "first");
+        assert_eq!(pool.lock().unwrap().end_kept(&["first".into()]), 1);
+        drop(done);
+        for _ in 0..2 {
+            pool.lock().unwrap().prune();
+            assert!(Keeper::acquire(&pool, "lane", true).await.is_err());
+        }
+        assert!(
+            Keeper::acquire(&pool, "other", true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_eviction_tracks_the_evicted_lane() {
+        let pool = Pool::default();
+        let old = offer(&pool, "old", "first");
+        let _others: Vec<_> = (0..8)
+            .map(|n| offer(&pool, &n.to_string(), "other"))
+            .collect();
+        assert!(
+            timeout(WAIT, Keeper::acquire(&pool, "old", true))
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(WAIT, Keeper::acquire(&pool, "7", true))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        old.send(true).unwrap();
+        assert!(Keeper::acquire(&pool, "old", true).await.unwrap().is_none());
+    }
+}
