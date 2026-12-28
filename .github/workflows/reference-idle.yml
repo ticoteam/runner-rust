@@ -1,0 +1,82 @@
+name: Original Rust quiet turn
+on:
+  push:
+    branches: [comparison/reference]
+    paths: [.github/workflows/reference-idle.yml]
+permissions:
+  contents: read
+jobs:
+  quiet:
+    if: github.repository == 'ticoteam/runner-rust' && github.ref == 'refs/heads/comparison/reference' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASELINE: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - name: Compile the idle test with each stream state selectable
+        working-directory: runner-rs
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          rustc -Vv
+          nproc
+          grep MemTotal /proc/meminfo
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/drive.rs")
+          prefix, mark, tail = path.read_text().partition("async fn bench_idle_turn_requests_for_60_s() {")
+          assert mark and tail.lstrip().startswith("for live in [false, true] {")
+          path.write_text(prefix + mark + tail.replace('[false, true]', '[std::env::var("STREAM").unwrap() == "up"]', 1))
+          PY
+          git diff -- src/drive.rs
+          /usr/bin/time -v cargo test --locked --release --bin tico-runner --no-run --message-format=json > "$RUNNER_TEMP/artifacts.jsonl"
+          exe=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="tico-runner" and .profile.test) | .executable | select(.!=null)] | if length==1 then .[0] else error("unexpected executable count") end' "$RUNNER_TEMP/artifacts.jsonl")
+          test -x "$exe"
+          echo "EXE=$exe" >> "$GITHUB_ENV"
+      - name: Measure two quiet synthetic turns with a live stream and two without
+        working-directory: runner-rs
+        shell: python
+        run: |
+          import json, os, re, subprocess, time
+          from pathlib import Path
+          for trial, stream in enumerate(("down", "up", "up", "down"), 1):
+              start = time.monotonic()
+              with open(os.environ["RUNNER_TEMP"] + "/quiet", "w+") as out:
+                  p = subprocess.Popen([os.environ["EXE"], "drive::tests::bench_idle_turn_requests_for_60_s",
+                                        "--exact", "--ignored", "--nocapture", "--test-threads=1"],
+                                       stdout=out, env=dict(os.environ, STREAM=stream))
+                  samples = []
+                  while True:
+                      pid, status, r = os.wait4(p.pid, os.WNOHANG)
+                      if pid:
+                          p.returncode = os.waitstatus_to_exitcode(status)
+                          break
+                      if 5 <= time.monotonic() - start < 55:
+                          stat = Path(f"/proc/{p.pid}/status").read_text()
+                          found = re.search(r"VmRSS:\s+(\d+)", stat)
+                          if found:
+                              samples.append(int(found.group(1)))
+                      time.sleep(0.1)
+                  wall = time.monotonic() - start
+                  out.seek(0)
+                  log = out.read()
+              print(log)
+              cpu = r.ru_utime + r.ru_stime
+              data = dict(trial=trial, stream=stream, exit=p.returncode, elapsed_s=round(wall, 4),
+                          user_s=r.ru_utime, system_s=r.ru_stime, cores=cpu/wall, maxrss_kib=r.ru_maxrss,
+                          samples=len(samples), fs_in=r.ru_inblock, fs_out=r.ru_oublock,
+                          voluntary=r.ru_nvcsw, involuntary=r.ru_nivcsw, major_faults=r.ru_majflt)
+              if samples:
+                  data.update(rss_min_kib=min(samples), rss_max_kib=max(samples),
+                              rss_mean_kib=sum(samples)/len(samples))
+              print("QUIET", json.dumps(data), flush=True)
+              assert p.returncode == 0 and "test result: ok. 1 passed;" in log
+              assert f"event stream {stream}:" in log and len(samples) > 400 and wall >= 60
