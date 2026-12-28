@@ -994,8 +994,9 @@ impl Supervisor {
             }
             self.sync_drain(Instant::now());
             let capacity = self.claims.available(self.active.len(), self.limit);
-            let ask = (allow && capacity && !idle) || self.claims.pending();
-            let next = polls.next(self.claims.pending()).max(retry_after);
+            let pending = self.claims.pending();
+            let ask = polls.can_ask(pending, allow && capacity && !idle, !hints.is_empty());
+            let next = polls.next(pending).max(retry_after);
             tokio::select! {
                 biased;
                 _=async{if let Some(at)=deadline {sleep_until(at).await}},if deadline.is_some()=>(),
@@ -1110,6 +1111,7 @@ impl Supervisor {
                     idle = !got && once && !self.claims.pending();
                 },
                 Some(signal)=hints.recv()=>{
+                    polls.received_notice();
                     let hints = &self.engine.integrations;
                     let hint = match signal {
                         Signal::Dropped => {

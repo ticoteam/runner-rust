@@ -9,6 +9,7 @@ pub(super) const MAINTENANCE: Duration = Duration::from_secs(15);
 
 pub(super) struct Polling {
     pub live: bool,
+    claimed: bool,
     grace: Option<Instant>,
     fallback: Instant,
     backstop: Instant,
@@ -22,6 +23,7 @@ impl Polling {
     pub fn new(now: Instant) -> Self {
         Self {
             live: false,
+            claimed: false,
             grace: None,
             fallback: now,
             backstop: now,
@@ -56,7 +58,19 @@ impl Polling {
         }
     }
 
+    // The supervisor uses a biased select so completions and maintenance
+    // run before claims. Give a queued notice one turn between successful
+    // claims, without letting a stream of notices block admission.
+    pub fn can_ask(&self, pending: bool, available: bool, queued: bool) -> bool {
+        pending || (available && !(self.claimed && queued))
+    }
+
+    pub fn received_notice(&mut self) {
+        self.claimed = false;
+    }
+
     pub fn answered(&mut self, now: Instant, got: bool) {
+        self.claimed = got;
         if got {
             self.delay = Duration::from_millis(250);
             self.wake(now);
@@ -176,6 +190,50 @@ mod tests {
         assert_eq!(polls.next(false), now + BACKUP);
         polls.answered(now, true);
         assert_eq!(polls.next(false), now);
+    }
+
+    #[test]
+    fn queued_notices_and_full_claims_alternate_without_idle_delay() {
+        let start = Instant::now();
+        let mut polls = Polling::new(start);
+        polls.ready();
+        for now in [start, start + Duration::from_secs(1)] {
+            assert!(polls.can_ask(false, true, true));
+            polls.answered(now, true);
+            assert!(!polls.can_ask(false, true, true));
+            assert!(polls.can_ask(false, true, false));
+            assert!(polls.can_ask(true, false, true));
+            polls.received_notice();
+            assert!(!polls.can_ask(false, false, true));
+            assert!(polls.can_ask(false, true, true));
+            assert_eq!(polls.next(false), now);
+        }
+
+        let empty = start + Duration::from_secs(1);
+        polls.answered(empty, false);
+        assert_eq!(polls.next(false), empty + BACKUP);
+        // A completed turn wakes admission even on the live stream.
+        let finished = start + Duration::from_secs(2);
+        polls.wake(finished);
+        assert_eq!(polls.next(false), finished);
+    }
+
+    #[test]
+    fn stable_heartbeat_ignores_clock_and_space_samples_but_keeps_array_order() {
+        let mut body = json!({
+            "server_time":123,
+            "storage":{"free_bytes":45,"total_bytes":90,"at":99},
+            "runtimes":[{"name":"pi","checked_at":10},{"name":"codex","mono":2}],
+            "reported_at":11,
+            "capacity":3,
+        });
+        let normalized = stable(body.clone());
+        assert_eq!(
+            normalized.to_string(),
+            r#"{"capacity":3,"runtimes":[{"name":"pi"},{"name":"codex"}],"storage":{"total_bytes":90}}"#
+        );
+        body["runtimes"].as_array_mut().unwrap().reverse();
+        assert_ne!(stable(body), normalized);
     }
 
     #[test]

@@ -2976,6 +2976,14 @@ supplement("gittests", "tests/managed_restore", "a_changed_destination_keeps_the
 relate("gittests", "tests/managed_restore", "a_queued_link_recovers_the_draft_in_an_independent_workspace",
        "a_left_behind_checkout_saved_on_its_old_computer_comes_back_with_its_loose_file_on_the_new_one")
 
+relate("runner", "tests/heartbeat_capacity", "a_missing_turn_limit_reopens_all_machine_places_after_a_pause",
+       "a_heartbeat_reply_sets_the_turn_limit_and_an_absent_one_returns_it_to_the_machines_capacity")
+relate("runner", "src/supervisor/polling", "stable_heartbeat_ignores_clock_and_space_samples_but_keeps_array_order",
+       "steady_drops_volatile_keys_and_sorts")
+
+relate("runner", "src/supervisor/polling", "queued_notices_and_full_claims_alternate_without_idle_delay",
+       "a_full_queue_yields_to_maintenance_and_completed_lanes_without_idle_backoff")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

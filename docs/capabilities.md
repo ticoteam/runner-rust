@@ -142,3 +142,13 @@ was handed off at 14:35 UTC. Exact start
 is unknown. No local build, formatting, lint or test ran. The initial revision passed hosted verification as recorded above. First compile and turn,
 model and wait times, cache reads and writes, uncached input, output and cost
 are unknown for this contribution.
+
+## Admission during heartbeat changes
+
+Follow-up checks awaiting trusted CI on the development branch
+
+* [The managed capacity fixture](../tests/heartbeat_capacity.rs) exercises the [reference heartbeat sequence](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L2563-L2602). A loopback hub gives a three-place runner one place, pauses admission and omits the limit. It withholds completion receipts and records which heartbeat preceded each claim. The first turn must settle during the pause. Three more must each reach completion before any of their receipts is released. Every heartbeat must still report three places. A final restart request drains the fixture.
+* The [polling tests](../src/supervisor/polling.rs) check that stable bodies omit nested clock and free-space samples, retain array order and serialize keys in order. A separate schedule exercises work availability, a queued hint, a pending claim retry and waking a sleeping poll after a turn finishes.
+* The reference [yields after a second or a completion](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L1589-L1596). Here the supervisor checks completions and due maintenance before every new claim. After a successful claim it also serves one already queued notification before asking again. A pending claim replay retains priority over notifications. No new timer was added.
+
+The managed check uses distinct bots with start reservations disabled. The polling unit test does not measure throughput or prove a wall-clock bound on a busy stream. Earlier workload measurements predate this change.
