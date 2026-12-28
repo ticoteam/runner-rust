@@ -294,11 +294,11 @@ impl Supervisor {
                 .clone_from(&local.default_profile);
             self.config.integrations.clone_from(&local.integrations);
         }
-        let pressure = &local.integrations["memory"];
-        self.engine.pressure.sample(crate::perf::MemoryReading {
-            mem_pct: pressure["mem_pct"].as_f64(),
-            psi_some10: pressure["psi_some10"].as_f64(),
-        });
+        self.engine
+            .pressure
+            .sample(crate::perf::MemoryReading::for_admission(
+                &local.integrations["memory"],
+            ));
         self.departed.observe();
         let refreshed = if full && let Ok(rows) = hub.get("runners/assignments").await {
             self.departed.answer(&rows);

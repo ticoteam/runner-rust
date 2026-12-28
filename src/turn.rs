@@ -1,6 +1,7 @@
 mod authority;
 mod capacity;
 mod capture;
+mod fragments;
 mod grant;
 mod handoff;
 mod inputs;
@@ -289,7 +290,7 @@ impl Worker {
         store: &Store,
         id: &str,
     ) -> Result<()> {
-        for effect in effects {
+        for effect in fragments::joined(effects) {
             match effect {
                 Effect::Write(frame) => self.send(&frame).await?,
                 Effect::Close => {
@@ -1846,7 +1847,7 @@ impl Engine {
                     worker.adapter.exit(-1,"Provider steer response timed out")
                 },
                 result=worker.receive(&self.store,id)=>match result? {
-                    Some(effects)=>effects,
+                    Some(effects)=>worker.gather(effects,&self.store,id,report,control).await,
                     None=>worker.finish_exit().await?,
                 },
                 _=timer,if grace.is_none()=>Vec::new(),

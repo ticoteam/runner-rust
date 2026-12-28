@@ -1651,6 +1651,31 @@ supplement("watchers", "tests/redaction_cases",
            "watcher_masks_before_the_byte_limit_and_event_extraction",
            "a_run_reports_events_without_secrets_and_a_refused_report_rolls_the_state_back")
 
+fragments = "src/turn/fragments"
+relate("drive", fragments, "all_metadata_and_controls_separate_adjacent_words",
+       "adjacent_text_fragments_are_kept_as_one_row_and_nothing_else_is_joined")
+supplement("drive", "tests/runner", "four_concurrent_provider_processes_and_upload_retry",
+           "adjacent_text_fragments_are_kept_as_one_row_and_nothing_else_is_joined")
+relate("drive", fragments, "join_boundary_counts_bytes_without_splitting_unicode",
+       "joined_text_stops_at_its_byte_cap")
+relate("drive", "tests/runner", "four_concurrent_provider_processes_and_upload_retry",
+       "a_fragment_waits_for_the_fragments_behind_it_but_not_past_other_output")
+
+memory_admission = "tests/memory_admission"
+relate("execute/tests", memory_admission, "legacy_renews_through_the_hold_and_recovers_without_a_grant "
+       "legacy_missing_reading_allows_a_held_claim_to_start legacy_stop_interrupts_a_held_claim_without_starting",
+       "memory_pressure_holds_legacy_starts_and_a_stop_still_wins")
+relate("execute/tests", memory_admission, "macos_bypasses_both_linux_holds_before_reacquiring",
+       "macos_memory_never_parks_a_turn_even_with_a_previous_hold")
+supplement("execute/tests", "src/perf", "admission_uses_native_platform_for_an_unlabelled_fixture",
+           "macos_memory_never_parks_a_turn_even_with_a_previous_hold")
+supplement("execute/tests", memory_admission, "psi_waits_report_memory_and_clear_below_five",
+           "linux_psi_at_10_holds_start_below_85_mem_and_clears_below_5")
+for check in ["recovery_replaces_the_original_reservation_after_two_memory_waits",
+              "reporting_a_hold_returns_only_the_unallocated_permit"]:
+    supplement("execute/tests", memory_admission, check,
+               "memory_pressure_parks_a_granted_start_until_memory_recovers")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

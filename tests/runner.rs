@@ -571,6 +571,18 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
     assert_eq!(h.saved.len(), 4);
     assert!(h.retry_posts.len() >= 2);
     assert!(h.retry_posts[1] - h.retry_posts[0] >= Duration::from_secs(1));
+    // The Codex child emits two consecutive text fragments before its
+    // final message. The first upload loses its reply, never its sequence.
+    let deltas: Vec<_> = h.events["retry"]
+        .iter()
+        .filter(|row| row["kind"] == "delta")
+        .collect();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0]["payload"]["text"], "Synthetic reply");
+    assert_eq!(
+        h.saved["complete:retry"]["last_seq"],
+        h.events["retry"].len()
+    );
     assert!(h.peak >= 2);
     for body in h.saved.values() {
         assert_eq!(body["outcome"], "completed");

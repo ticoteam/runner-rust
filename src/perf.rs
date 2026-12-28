@@ -263,6 +263,35 @@ pub struct MemoryReading {
     pub psi_some10: Option<f64>,
 }
 
+impl MemoryReading {
+    /// Only Linux samples gate a launch. A fixture can model another OS
+    /// without changing the native platform or the diagnostic snapshot.
+    pub(crate) fn for_admission(fixture: &Value) -> Self {
+        let native = std::env::consts::OS;
+        if fixture["platform"].as_str().unwrap_or(native) != "linux" {
+            return Self::default();
+        }
+        Self {
+            mem_pct: fixture["mem_pct"].as_f64(),
+            psi_some10: fixture["psi_some10"].as_f64(),
+        }
+    }
+}
+
+#[test]
+fn admission_uses_native_platform_for_an_unlabelled_fixture() {
+    let fixture = json!({"mem_pct":98,"psi_some10":25});
+    let expected = if cfg!(target_os = "linux") {
+        MemoryReading {
+            mem_pct: Some(98.),
+            psi_some10: Some(25.),
+        }
+    } else {
+        MemoryReading::default()
+    };
+    assert_eq!(MemoryReading::for_admission(&fixture), expected);
+}
+
 impl Resources {
     fn container(&self) -> Option<&Container> {
         match &self.platform {
