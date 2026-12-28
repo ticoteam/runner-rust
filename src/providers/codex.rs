@@ -397,6 +397,14 @@ impl Adapter {
 
     fn codex_item(&mut self, item: &Value, done: bool, parent: Option<&str>) {
         let kind = string(&item["type"]);
+        if kind == "userMessage" {
+            if parent.is_none()
+                && let Some(id) = item["clientId"].as_str()
+            {
+                self.turn.recorded_inputs.insert(id.to_owned());
+            }
+            return;
+        }
         let item_id = string(&item["id"]);
         if !item_id.is_empty()
             && !self
@@ -425,7 +433,7 @@ impl Adapter {
             return;
         }
         let tool = match kind {
-            "" | "reasoning" | "userMessage" | "contextCompaction" | "plan" => return,
+            "" | "reasoning" | "contextCompaction" | "plan" => return,
             "commandExecution" => "shell".to_owned(),
             "fileChange" => "apply_patch".to_owned(),
             "mcpToolCall" => format!(

@@ -89,6 +89,7 @@ struct Turn {
     active: bool,
     interrupt: Option<String>,
     seen: HashSet<String>,
+    recorded_inputs: HashSet<String>,
     error: Option<Value>,
     claude: claude::Stream,
     acp: acp::Stream,
@@ -269,13 +270,26 @@ impl Adapter {
 
     /// Empty means that no input was written and the caller can queue a turn.
     pub fn steer(&mut self, text: &str) -> Vec<Effect> {
+        self.steer_message(&id(), text)
+    }
+
+    /// Codex can accept a steer and still drop it before recording the input.
+    pub(crate) fn needs_input_record(&self) -> bool {
+        self.runtime == Runtime::Codex
+    }
+
+    pub(crate) fn input_recorded(&self, message: &str) -> bool {
+        self.turn.recorded_inputs.contains(message)
+    }
+
+    pub(crate) fn steer_message(&mut self, message: &str, text: &str) -> Vec<Effect> {
         if !self.active() || self.turn.interrupt.is_some() || text.trim().is_empty() {
             return vec![];
         }
         match self.runtime {
             Runtime::Codex if self.turn.id.is_some() => {
                 self.request("turn/steer", json!({
-                    "threadId":self.thread,"expectedTurnId":self.turn.id,"clientUserMessageId":id(),
+                    "threadId":self.thread,"expectedTurnId":self.turn.id,"clientUserMessageId":message,
                     "input":[{"type":"text","text":text}]
                 }));
             }

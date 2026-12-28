@@ -26,7 +26,7 @@ struct Data {
     claims: Vec<(String, Value)>,
     starts: Vec<String>,
     completed: Vec<String>,
-    acks: usize,
+    acks: Vec<String>,
     renewals: usize,
     failures: usize,
     updates: usize,
@@ -126,12 +126,14 @@ async fn route(
             }
             json!({"ack_seq":count})
         }
-        ["attempts", id, "inputs"] if *id == "steer" => {
+        ["attempts", id, "inputs"] if matches!(*id, "steer" | "unread" | "carry" | "refuse") => {
             json!({"messages":[{"id":"followup","body":"continue"}]})
         }
         ["attempts", _, "inputs"] => json!({"messages":[]}),
-        ["attempts", _, "inputs", _, "ack"] => {
-            hub.acks += 1;
+        ["attempts", id, "inputs", mid, "ack"] => {
+            assert_eq!(k, format!("input-ack:{id}:{mid}"));
+            assert_eq!(*mid, "followup");
+            hub.acks.push(id.to_string());
             json!({})
         }
         ["attempts", id, "renew"] => {
@@ -317,7 +319,7 @@ async fn stop_lease_loss_steer_and_failed_process() -> Result<()> {
     assert!(!h.saved.contains_key("complete:lost"));
     assert_eq!(h.saved["complete:steer"]["outcome"], "completed");
     assert_eq!(h.saved["complete:crash"]["outcome"], "failed");
-    assert_eq!(h.acks, 1);
+    assert_eq!(h.acks, ["steer"]);
     Ok(())
 }
 
@@ -331,6 +333,51 @@ async fn restart_replays_exact_completion_without_reexecuting() -> Result<()> {
     assert_eq!(h.starts, ["recover"]);
     assert_eq!(h.completed, ["recover", "recover"]);
     assert_eq!(h.saved.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_only_acknowledges_recorded_or_carried_inputs() -> Result<()> {
+    let f = Fixture::new(
+        ["unread", "carry", "refuse"]
+            .into_iter()
+            .map(|case| attempt(case, "codex", case))
+            .collect(),
+    )
+    .await?;
+    f.run(true).await?;
+    let mut hub = f.hub.lock().unwrap();
+    hub.acks.sort();
+    assert_eq!(hub.acks, ["carry", "refuse"]);
+    let stopped = &hub.saved["complete:unread"];
+    assert_eq!(stopped["outcome"], "interrupted");
+    assert_eq!(stopped["undelivered"], json!(["followup"]));
+    for id in ["carry", "refuse"] {
+        let body = &hub.saved[&format!("complete:{id}")];
+        assert_eq!(body["outcome"], "completed");
+        assert_eq!(body["text"], "Synthetic reply");
+        assert!(body.get("undelivered").is_none());
+        let starts = hub.events[id]
+            .iter()
+            .filter(|row| row["kind"] == "status" && row["payload"]["state"] == "active")
+            .count();
+        assert_eq!(starts, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_compaction_finishes_on_the_kept_session() -> Result<()> {
+    let mut compact = attempt("compact", "pi", "ok");
+    compact["lane"] = json!("first");
+    compact["message"]["body"] = json!("/compact");
+    let f = Fixture::new(vec![attempt("first", "pi", "ok"), compact]).await?;
+    f.run(true).await?;
+    let hub = f.hub.lock().unwrap();
+    let result = &hub.saved["complete:compact"];
+    assert_eq!(result["session"]["kind"], "kept");
+    assert_eq!(result["outcome"], "completed");
+    assert_eq!(result["text"], "");
     Ok(())
 }
 

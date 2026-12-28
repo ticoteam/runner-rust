@@ -1,0 +1,55 @@
+# Reading the runner comparison
+
+The [pinned Tico runner](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs) is the source of the comparison. **Full parity remains unverified.** The generated `coverage.md` artifact inventories every tracked Rust file in its `runner-rs/src` tree, including files with zero test declarations. Follow the links to the original assertions. The final table indexes the rewrite tests independently, including new tests without an upstream match. Use the revision in the artifact when consulting [run history](development.md).
+
+- **Mapped in part** means a reviewed assertion overlaps. For example, the Pi snapshot check compares events. The upstream test also checks the Pi command line. Several reference tests may exercise a single rewrite check. Do not count those rows as independent passes.
+- **Unverified** means no reviewed test link, even if code or other checks exist. **Omitted** applies to the obsolete mail migration alone.
+- **ok**, **FAILED** and **ignored** describe the rewrite check in that job. An absent, ambiguous or unreadable record is **unknown**. A failed run can still include individual successes. There is no inferred pass for an upstream test, platform, skipped body, external service or proof.
+- The scanner counts source declarations across configurations, including ignored tests. It recognizes `#[test]` and `#[tokio::test(...)]` and the rewrite's replay invocations. It does not expand Rust macros in general, resolve inherited cfg flags or count data rows inside a parameterized test as separate tests. Check the generator's **Review required** section for unmatched attributes and stale mappings. A source count can differ from a compiled test binary's list.
+
+## Reproduction
+
+Use only a trusted push and the standard GitHub-hosted `ubuntu-24.04` x64 verification job. Use clean checkouts of the recorded rewrite revision and the public Tico revision above. Set `REFERENCE` to the Tico repository root. The sparse checkout needs `runner-rs/src` for the inventory. The rewrite suite also needs `runner-rs/harnesses`, `runner-rs/tests/fixtures`, `contracts/runner` and the verification workflow's fixture and trace variables. The proof step separately reads `formal`.
+
+Run these commands in the rewrite root, keeping the report step separate and configured to run even on failure.
+
+```sh
+set -o pipefail
+cargo test --locked --all-targets --no-fail-fast -- --format pretty 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
+```
+
+```sh
+python3 scripts/coverage.py "$RUNNER_TEMP/runner-tests.log" > coverage.md
+```
+
+Without the optional argument the script produces a source inventory with unknown outcomes. The script checks the reference revision, reads tracked sources and accepts only per-test statuses within Cargo targets from the same run. Use the default uncolored output. Publish only the generated Markdown. It includes repository-relative paths, public source identifiers, revisions, line numbers, dispositions and check outcomes. Never upload the input log, temporary state or provider transcripts. No upstream executable, provider, helper or installer is required for the inventory.
+
+## Observable features
+
+The table gives starting points for behavior review. The linked area notes describe additional checks and differences. The cited test names identify checks to look up in the revision's artifact. Rows without an executed check remain open.
+
+| Reference surface | Rewrite entry and synthetic evidence | Remaining differences or blocked evidence |
+| --- | --- | --- |
+| `main`, `commands`, `config`, `lock`, `flight` | `src/main.rs` and `src/state.rs`. `operator_commands_only_use_synthetic_state` exercises status, doctor, adopt, profile add/list/login, flight summary and screen on/status/off, plus refusals. | Explicit fixture config. Enroll refuses, git-credential returns no credentials. No live registration, interactive login or credential transport. Output text, source fingerprint, CLI compatibility, failure codes, launch services, diagnostics, panic handling and lock contention need separate checks. |
+| `manifest`, `harness_tools`, `cli_compat`, harness TOML | `src/manifest.rs` checks YAML scalar/merge semantics and aliases in `yaml_compatibility`. `public_harnesses` reads the four manifests and checks selected versions. | Full option and command contracts, malformed manifest corpus, executable discovery, Antigravity installer and real CLI version probes remain unverified. |
+| `client`, `wire`, `events`, `runner`, `drive`, `placement`, `lanes` | `src/hub.rs` and `src/supervisor.rs`. `retained_contracts` reads current and retained answers. `idle_old_server_claim_replay_and_session_fencing` and [notice checks](delivery.md) exercise compatibility and wakeups. | Loopback HTTP only. No trust-store or live registration evidence. Started and complete success bodies are skipped in the fixture decoder. Unknown fields, negotiated capabilities, placement conflicts, idle load, outage spreading and concurrency fairness need further checks. |
+| `execute`, `lease`, `sessions`, `keeper`, `warm`, `continuity`, `source_resume` | `src/turn.rs`, `src/lifecycle.rs`, `tests/runner.rs`. `four_concurrent_provider_processes_and_upload_retry`, `stop_lease_loss_steer_and_failed_process` and `restart_replays_exact_completion_without_reexecuting`. | Multiple processes and selected failures leave open arbitrary interrupt ordering, detached process cleanup, native session migration, background pinning, stale evictions, process reuse limits and long-running resource pressure. |
+| `follow`, `drain`, `fv_trace`, release and update models | `release_schedules` and `update_schedules` in `tests/schedules.rs` generate seven handoff and three drain traces. `scripts/proof.py` checks the models and controls separately. `update_is_a_single_loopback_message` checks simulated delivery. | Trace generation alone proves nothing about acceptance. Inspect the separate EveryState outcome. Injected phases and pipe readers leave real host races open. No installer, self-replacement or release. |
+| `state`, `execute/stream`, `upload_pace` | [Delivery](delivery.md) describes retry identity, bounded append, partial acknowledgments, event order, journal restart, marked SQLite fixture recovery and the 2,000-delta experiment. | No full database migration, power-loss guarantee or proof of latency through a stalled ack. Simulation, accelerated throughput and elapsed benchmarks require their own results. |
+| `hosts`, `fallback`, `model_exit` | [Provider checks](providers.md) cover Codex, Claude Code, Antigravity ACP and Pi. `tests/providers_replay.rs` checks recorded exchanges for Claude and Codex, event snapshots for all four and shell recovery labels. | Snapshots alone cannot establish outbound frame parity. Native commands, authentication, OS integration, real model behavior, exact fallback prompts and automatic process timing remain separate. |
+| `accounts`, `profiles`, `signin`, `login`, subscription and usage services | [Account tests](accounts.md) exercise fixture identity and model projection, holds and revision fences. | In-memory reservations, no live OAuth, credential transfer or renewal. Native profile upgrades, anonymous device identity, billing, cross-process holds and login cleanup are unverified. |
+| Compute, importers, Close, repositories and worktrees | [Jobs and repositories](jobs.md) covers receipts, cancellations, lease expiry, archive handling, local Git, backup and restore. Worktree add/attach/setup dispatch to the fixture API. | Direct API tests leave CLI behavior open. Arbitrary programs, external Git services, real Docker and cgroups, ignored files, adopted repositories, conflict recovery and cleanup across interrupted upgrades need independent evidence. |
+| Readiness, prompts, goals, backlog, instructions, searches, skill bundles, watchers and inbox rewrites | [Services](services.md) describes fixture reports, staged files, cursors, budgets and request contracts. | No real watcher execution or process pressure enforcement. Prompt golden comparisons, stale login recovery, script timeouts, wake coalescing and late reports remain open. |
+| Browser, screen, voice, file publishing, gateway, tool, MCP and model relays | [Integration tests](integrations.md) use loopback or fixture actions and scoped synthetic leases. | Excludes live browser, desktop, audio, network tunnels, product catalog, per-user relays and external credentials. Exact file dates, changed-content races, revocation during streams and worker teardown are unproved. |
+| Linux, macOS, other systems | Hosted Linux x64 is the requested comparison environment. Process tests use Unix mechanisms. | macOS, Windows and other architectures have no evidence here. Host isolation, per-bot UID/ACLs, sandbox policy, orphan sweeping, disk cleanup, cloud modes and system service integration remain unverified. |
+
+## Deliberate exclusions
+
+- On startup [main.rs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/main.rs#L614) calls `mail_retire::once` after taking the lock. [Three tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/mail_retire.rs) cover one-time removal, unlinking a symlink without touching its target, and preserving operator-named files. This development runner uses fresh fixtures only. It would leave an old mail database, audit log, retired keys, grants and carry markers in place on upgrade. Do not use it for upgrades. Current mail instruction reporting is separate.
+- [Runner construction](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L286) chooses adaptive bounds. [FIXED](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/upload_pace.rs#L154) is test-only. The reference compares windows and control urgency, failed and lost replies, and [benchmark runs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/upload_pace/streamed.rs#L814). The rewrite keeps 50 ms fixed pacing only as an example benchmark control. It does not restore the legacy drain-until-empty or serialized ack path. A difference between pacing modes on the new journal cannot estimate the performance of the complete old runner.
+
+The remaining unsupported behavior is a gap. There is no proposal here to remove active compatibility, cleanup or recovery logic from the reference.
+
+## Inventory work record
+
+One additional coverage agent worked from approximately 11:33 to 11:37 UTC on 2026-12-28. It read source and prepared the generator and guide. No nested agents or local execution of the inventory, builds, tests or checks. Verification and retries belong to the coordinated run log. The first handoff had no observed generator result. Agent model time, waits, uncached input, cache reads and writes, output tokens and cost are unknown. The elapsed interval overlaps the lead's work.

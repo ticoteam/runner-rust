@@ -51,6 +51,7 @@ pub enum Receipt {
     Ack(u64),
     TooLarge,
     LegacyDrain,
+    Refused,
     Lost,
 }
 
@@ -87,6 +88,22 @@ impl Delivery {
         self.meter.window()
     }
 
+    /// An independent marker lets a renewal fence a cancelled publisher even
+    /// while its last disk transaction still owns the journal descriptor.
+    pub fn retire(&self, root: &Path, attempt: &str) -> Result<()> {
+        crate::hub::segment(attempt)?;
+        let folder = root.join("delivery");
+        ensure!(!folder.is_symlink());
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join(format!("{attempt}.lost"));
+        if !file.try_exists()? {
+            std::fs::File::create_new(file)?.sync_all()?;
+        }
+        #[cfg(unix)]
+        std::fs::File::open(folder)?.sync_all()?;
+        Ok(())
+    }
+
     /// Open one attempt in a private state directory, inside a Tokio runtime.
     /// Transport errors are retryable. Return a Receipt for protocol responses.
     pub fn start<F, Fut>(&self, root: impl AsRef<Path>, attempt: &str, post: F) -> Result<Stream>
@@ -95,7 +112,13 @@ impl Delivery {
         Fut: Future<Output = Result<Receipt>> + Send,
     {
         let (journal, state) = Journal::open(root.as_ref(), attempt)?;
-        if state.retired {
+        if state.retired
+            || root
+                .as_ref()
+                .join("delivery")
+                .join(format!("{attempt}.lost"))
+                .try_exists()?
+        {
             return Err(LeaseLost.into());
         }
         let (send, recv) = mpsc::channel(QUEUE);
@@ -386,6 +409,7 @@ impl Pump {
                         _ = sleep(Duration::from_secs(1)) => {}
                     }
                 }
+                Ok(Receipt::Refused) => bail!("hub refused event stream"),
                 Ok(Receipt::Lost) => {
                     self.lost.store(true, Ordering::Release);
                     self.journal.mark(Entry::Retired).await?;

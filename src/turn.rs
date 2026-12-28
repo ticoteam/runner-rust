@@ -31,6 +31,7 @@ pub enum Control {
 }
 
 struct Worker {
+    last_attempt: String,
     child: Child,
     output: Lines<BufReader<ChildStdout>>,
     adapter: Adapter,
@@ -58,6 +59,7 @@ impl Worker {
         let mut child = cmd.spawn()?;
         let output = BufReader::new(child.stdout.take().context("missing pipe")?).lines();
         Ok(Self {
+            last_attempt: String::new(),
             child,
             output,
             adapter,
@@ -121,7 +123,10 @@ impl Worker {
                                 .push_str(event["text"].as_str().unwrap_or_default());
                         }
                         "tool" => report.used_tool = true,
-                        "steer_refused" => report.refused = true,
+                        "steer_refused" => {
+                            report.refused = true;
+                            continue;
+                        }
                         _ => (),
                     }
                     stream.append(kind, event).await?;
@@ -142,6 +147,7 @@ struct Report {
     limit: bool,
     used_tool: bool,
     refused: bool,
+    undelivered: Vec<(String, String)>,
 }
 impl Report {
     fn completion(self, session: &str) -> Value {
@@ -149,6 +155,14 @@ impl Report {
             "session":{"kind":session,"why":if session=="new"{"first"}else{"continuity"}}});
         if self.error.is_string() {
             body["error"] = self.error;
+        }
+        if !self.undelivered.is_empty() {
+            body["undelivered"] = json!(
+                self.undelivered
+                    .iter()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>()
+            );
         }
         body
     }
@@ -160,6 +174,7 @@ pub struct Engine {
     pub store: Store,
     pub accounts: Accounts,
     pub integrations: Integrations,
+    pub slots: crate::admission::Slots,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
 }
@@ -169,7 +184,10 @@ impl Engine {
         let store = config.store()?;
         let integrations = Integrations::new(hub.clone(), &store.0)?;
         integrations.set_screen(config.screen);
+        let slots = crate::admission::Slots::default();
+        slots.set(config.capacity);
         Ok(Self {
+            slots,
             hub,
             store,
             accounts: Accounts::new(config)?,
@@ -182,11 +200,7 @@ impl Engine {
         self.keeper
             .lock()
             .unwrap()
-            .reap(Duration::from_secs(300), |w| {
-                !w.adapter
-                    .thread_id()
-                    .is_some_and(|id| end.iter().any(|v| v == id))
-            });
+            .reap(Duration::from_secs(300), |w| !end.contains(&w.last_attempt));
     }
     fn publisher(
         &self,
@@ -200,14 +214,16 @@ impl Engine {
             Box::pin(async move {
                 let path = format!("attempts/{}/events", segment(&u.attempt)?);
                 match hub.post(&path, &json!({"events":u.events}), &u.key).await {
-                    Ok(answer) => Ok(Receipt::Ack(serde_json::from_value::<Ack>(answer)?.ack_seq)),
+                    Ok(answer) => Ok(serde_json::from_value::<Ack>(answer)
+                        .map_or(Receipt::Refused, |a| Receipt::Ack(a.ack_seq))),
                     Err(e) => match e.downcast_ref::<Refusal>() {
                         Some(r) if r.status == 413 => Ok(Receipt::TooLarge),
                         Some(r) if r.status == 422 && r.detail.contains("planned_drain") => {
                             Ok(Receipt::LegacyDrain)
                         }
                         Some(r) if r.lost() => Ok(Receipt::Lost),
-                        _ => Err(e),
+                        Some(r) if r.retry() => Err(e),
+                        _ => Ok(Receipt::Refused),
                     },
                 }
             })
@@ -224,7 +240,9 @@ impl Engine {
             .await
         {
             Ok(_) => (),
-            Err(e) if e.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => (),
+            Err(e) if e.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
+                return Err(LeaseLost.into());
+            }
             Err(e) => return Err(e),
         }
         self.store.finish(id)
@@ -266,7 +284,13 @@ impl Engine {
                 }
                 Err(err) => return Err(err),
             }
-            self.complete(id, &body).await?;
+            if let Err(e) = self.complete(id, &body).await {
+                if e.is::<LeaseLost>() {
+                    self.store.finish(id)?;
+                } else {
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -288,15 +312,33 @@ impl Engine {
         state::write(&self.store.pending(id)?, &body)?;
         let mut lost = control.subscribe();
         let renew = tokio::spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
+        let interrupted = control.clone();
+        let minutes = attempt["config"]["max_run_minutes"]
+            .as_f64()
+            .filter(|v| *v > 0.)
+            .unwrap_or(1440.);
+        let deadline = tokio::spawn(async move {
+            sleep(Duration::from_secs_f64((minutes * 60.).min(86400.0 * 365.))).await;
+            interrupted.send_if_modified(|v| {
+                if *v == Control::Run {
+                    *v = Control::Interrupt;
+                    true
+                } else {
+                    false
+                }
+            });
+        });
         let result = tokio::select! {
             biased;
             _=lost.wait_for(|v|*v==Control::Lost)=>Err(LeaseLost.into()),
-            result=self.execute(id,&attempt,control.subscribe(),wake,places)=>result,
+            result=self.execute(id,&attempt,control.clone(),wake,places)=>result,
         };
         renew.abort();
+        deadline.abort();
         if result.as_ref().err().is_some_and(|e| {
             e.is::<LeaseLost>() || e.downcast_ref::<Refusal>().is_some_and(Refusal::lost)
         }) {
+            self.delivery.retire(&self.store.0, id)?;
             self.store.finish(id)?;
             return Ok(());
         }
@@ -305,14 +347,72 @@ impl Engine {
         result
     }
 
+    async fn start(
+        &self,
+        id: &str,
+        body: &Value,
+        managed: bool,
+        control: &mut watch::Receiver<Control>,
+    ) -> Result<bool> {
+        for pass in 0..5 {
+            if pass > 0 {
+                tokio::select! {
+                    _=control.wait_for(|v|*v!=Control::Run)=>return Ok(false),
+                    _=sleep(Duration::from_secs(1 << (pass-1)))=>(),
+                }
+                while managed {
+                    let grant: Place = serde_json::from_value(
+                        self.hub
+                            .post(&format!("attempts/{id}/start-place"), &json!({}), "")
+                            .await?,
+                    )?;
+                    if grant.stop == Some(true) || *control.borrow() != Control::Run {
+                        return Ok(false);
+                    }
+                    if grant.reserved {
+                        break;
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                }
+            }
+            if *control.borrow() != Control::Run {
+                return Ok(false);
+            }
+            let key = if pass == 0 {
+                format!("started:{id}")
+            } else {
+                format!("started:{id}:{pass}")
+            };
+            match self
+                .hub
+                .post(&format!("attempts/{id}/started"), body, &key)
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(e) => match e.downcast_ref::<Refusal>().map(|r| r.code.as_str()) {
+                    Some("start_wait") => continue,
+                    Some("burst_draining") => return Ok(false),
+                    _ => return Err(e),
+                },
+            }
+        }
+        Ok(false)
+    }
+
     async fn execute(
         &self,
         id: &str,
         attempt: &Value,
-        mut control: watch::Receiver<Control>,
+        signal: watch::Sender<Control>,
         wake: Arc<Notify>,
         places: bool,
     ) -> Result<()> {
+        let mut control = signal.subscribe();
+        let _permit = tokio::select! {
+            biased;
+            _=control.wait_for(|v| *v!=Control::Run)=>return self.complete(id,&json!({"outcome":"interrupted","text":"","last_seq":0})).await,
+            permit=self.slots.acquire(!attempt["routine"].is_null())=>permit
+        };
         if places && attempt["start_reserved"] != true {
             loop {
                 let answer: Place = serde_json::from_value(
@@ -331,7 +431,20 @@ impl Engine {
                 sleep(Duration::from_millis(250)).await;
             }
         }
-        let stream = self.delivery.start(&self.store.0, id, self.publisher())?;
+        let publisher = self.publisher();
+        let stream = self.delivery.start(&self.store.0, id, move |upload| {
+            let value = publisher(upload);
+            let tx = signal.clone();
+            async move {
+                let receipt = value.await?;
+                if matches!(receipt, Receipt::Lost) {
+                    tx.send_replace(Control::Lost);
+                }
+                Ok(receipt)
+            }
+        })?;
+        let mut parked = None;
+        let mut confirmed = None;
         let mut options = choices(&attempt["config"]).into_iter().peekable();
         let mut report = Report {
             outcome: "failed",
@@ -342,8 +455,12 @@ impl Engine {
         let fresh = attempt["fresh_session"] == true;
         let mut first = true;
         while let Some(mut settings) = options.next() {
-            let Ok(account) = self.accounts.choose(attempt, &settings) else {
-                continue;
+            let account = match self.accounts.choose(attempt, &settings) {
+                Ok(selected) => selected,
+                Err(err) => {
+                    report.error = json!(err.to_string());
+                    continue;
+                }
             };
             settings["profile"] = json!(account.profile);
             settings["source"] = json!(account.source);
@@ -381,13 +498,12 @@ impl Engine {
             };
             if first {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
-                self.hub
-                    .post(
-                        &format!("attempts/{id}/started"),
-                        &started,
-                        &format!("started:{id}"),
-                    )
-                    .await?;
+                if !self.start(id, &started, places, &mut control).await? {
+                    stream.abort().await;
+                    return self
+                        .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
+                        .await;
+                }
                 stream.append("status", json!({"waiting":""})).await?;
             }
             let prompt = attempt["message"]["body"]
@@ -411,6 +527,7 @@ impl Engine {
                 };
             report = Report {
                 account: Some(account),
+                undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
             self.drive(
@@ -436,25 +553,15 @@ impl Engine {
                 && worker.adapter.confirmed()
                 && let Some(thread) = worker.adapter.thread_id()
             {
-                state::write(&path, &thread)?;
+                confirmed = Some((path, thread.to_owned()));
             }
             if keep
                 && report.outcome == "completed"
                 && !worker.adapter.active()
                 && worker.child.try_wait()?.is_none()
             {
-                let parked = self.keeper.lock().unwrap().park(
-                    &key,
-                    worker,
-                    Phase::Ended,
-                    *control.borrow() == Control::Lost,
-                );
-                if let Ok(ticket) = parked {
-                    self.keeper
-                        .lock()
-                        .unwrap()
-                        .resolve(ticket, *control.borrow() == Control::Lost);
-                }
+                worker.last_attempt = id.to_owned();
+                parked = Some((key, worker));
             }
             if !report.limit || report.used_tool || options.peek().is_none() {
                 break;
@@ -472,7 +579,27 @@ impl Engine {
         state::write(&pending, &body)?;
         body["last_seq"] = json!(stream.finish().await?);
         state::write(&pending, &body)?;
-        self.complete(id, &body).await
+        self.complete(id, &body).await?;
+        if let Some((path, thread)) = confirmed
+            && *control.borrow() != Control::Lost
+        {
+            state::write(&path, &thread)?;
+        }
+        if let Some((key, worker)) = parked {
+            let result = self.keeper.lock().unwrap().park(
+                &key,
+                worker,
+                Phase::Ended,
+                *control.borrow() == Control::Lost,
+            );
+            if let Ok(ticket) = result {
+                self.keeper
+                    .lock()
+                    .unwrap()
+                    .resolve(ticket, *control.borrow() == Control::Lost);
+            }
+        }
+        Ok(())
     }
 
     async fn drive(
@@ -486,12 +613,55 @@ impl Engine {
     ) -> Result<()> {
         let (id, prompt) = request;
         let mut sent = HashSet::new();
+        let mut carrying = false;
         let mut effects = worker.adapter.begin(prompt);
         let mut poll = Instant::now() + Duration::from_secs(1);
         let mut grace = None;
         loop {
             worker.apply(effects, stream, report).await?;
+            // A steer response is not proof of delivery. The matching main-thread
+            // userMessage may arrive before that response or during interruption.
+            let carried = carrying && worker.adapter.turn_id().is_some() && worker.adapter.active();
+            let mut next = 0;
+            while next < report.undelivered.len() {
+                let mid = &report.undelivered[next].0;
+                if !carried && !worker.adapter.input_recorded(mid) {
+                    next += 1;
+                    continue;
+                }
+                self.hub
+                    .post(
+                        &format!("attempts/{id}/inputs/{mid}/ack"),
+                        &json!({}),
+                        &format!("input-ack:{id}:{mid}"),
+                    )
+                    .await?;
+                report.undelivered.remove(next);
+            }
+            if carried {
+                carrying = false;
+            }
             if !worker.adapter.active() {
+                if report.outcome == "completed"
+                    && !report.undelivered.is_empty()
+                    && !carrying
+                    && grace.is_none()
+                    && *control.borrow() == Control::Run
+                {
+                    let followup = report
+                        .undelivered
+                        .iter()
+                        .map(|(mid, text)| format!("Follow-up [{mid}]\n{text}"))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    carrying = true;
+                    report.refused = false;
+                    report.outcome = "";
+                    report.text.clear();
+                    report.partial.clear();
+                    effects = worker.adapter.begin(&followup);
+                    continue;
+                }
                 break;
             }
             if *control.borrow() != Control::Run && grace.is_none() {
@@ -509,16 +679,22 @@ impl Engine {
                     let _=worker.child.kill().await;
                     worker.adapter.exit(-1,"")
                 }
-                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if grace.is_none()=>{
+                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if grace.is_none() && !carrying && !report.refused=>{
                     poll=Instant::now()+Duration::from_secs(1);
                     if let Ok(body)=self.hub.post(&format!("attempts/{id}/inputs"),&json!({}),"").await{
                         for message in body["messages"].as_array().into_iter().flatten(){
                             let mid=segment(message["id"].as_str().context("missing input id")?)?;
                             if sent.contains(mid){continue;}
-                            let apply=worker.adapter.steer(message["body"].as_str().unwrap_or_default());
+                            if *control.borrow() != Control::Run {break;}
+                            let text = message["body"].as_str().unwrap_or_default();
+                            let apply=worker.adapter.steer_message(mid, text);
                             if apply.is_empty(){break;}
                             worker.apply(apply,stream,report).await?;
                             sent.insert(mid.to_owned());
+                            if worker.adapter.needs_input_record() {
+                                report.undelivered.push((mid.to_owned(), text.to_owned()));
+                                continue;
+                            }
                             self.hub.post(&format!("attempts/{id}/inputs/{mid}/ack"),&json!({}),&format!("input-ack:{id}:{mid}")).await?;
                         }
                     }

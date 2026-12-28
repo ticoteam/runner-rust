@@ -197,7 +197,8 @@ impl Supervisor {
         self.limit = heartbeat
             .turns_at_once
             .unwrap_or(self.config.capacity)
-            .min(self.config.capacity);
+            .min(256);
+        self.engine.slots.set(self.limit);
         self.places = heartbeat.start_places == Some(true);
         self.closing |= heartbeat.restart == Some(true)
             || heartbeat
@@ -367,7 +368,7 @@ impl Supervisor {
             if self.closing && !busy && self.pending.is_none() {
                 break;
             }
-            if once && idle && !busy && self.pending.is_none() {
+            if once && (idle || self.limit == 0) && !busy && self.pending.is_none() {
                 break;
             }
             if self
@@ -392,7 +393,7 @@ impl Supervisor {
                     continue;
                 }
             }
-            let capacity = self.active.len() < self.limit;
+            let capacity = self.active.len() < self.limit * if self.places { 2 } else { 1 };
             let ask = allow && ((!self.closing && capacity && !idle) || self.pending.is_some());
             tokio::select! {
                 biased;

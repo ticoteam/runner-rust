@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
     runs-on: ubuntu-24.04
     env:
       REFERENCE: ${{ github.workspace }}/reference
@@ -27,6 +27,7 @@ jobs:
           sparse-checkout: |
             formal
             contracts/runner
+            runner-rs/src
             runner-rs/tests/fixtures
             runner-rs/harnesses
           persist-credentials: false
@@ -41,7 +42,21 @@ jobs:
       - name: Locked build
         run: cargo build --locked
       - name: Synthetic tests
-        run: cargo test --locked --all-targets --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
+      - name: Map reference assertions
+        if: always() && hashFiles('reference/runner-rs/src/main.rs') != ''
+        run: |
+          python3 scripts/coverage.py "$RUNNER_TEMP/runner-tests.log" > coverage.md
+          head -25 coverage.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && hashFiles('coverage.md') != ''
+        with:
+          name: test-inventory
+          path: coverage.md
+          if-no-files-found: error
       - name: Check traces and negative controls
         if: always() && hashFiles('.traces/*.jsonl') != ''
         run: |

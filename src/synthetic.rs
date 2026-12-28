@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut thread = Uuid::new_v4().to_string();
     let mut turn = String::new();
+    let mut followup: Option<String> = None;
     let mut pending = Value::Null;
     let mut output = std::io::stdout().lock();
     let mut send = |value: Value| -> Result<()> {
@@ -43,8 +44,19 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
-                if case == "hang" || case == "steer" {
+                if case == "hang" {
                     continue;
+                }
+                if matches!(case, "steer" | "unread" | "carry" | "refuse") {
+                    let Some(expected) = followup.take() else {
+                        continue;
+                    };
+                    anyhow::ensure!(
+                        p["input"][0]["text"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(&expected)),
+                        "missing carried input"
+                    );
                 }
                 if case == "crash" {
                     std::process::exit(7);
@@ -68,8 +80,36 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 )?;
             }
             ("codex", "turn/interrupt" | "turn/steer") => {
-                send(answer(json!({})))?;
-                let status = if method == "turn/interrupt" {
+                if method == "turn/steer" {
+                    anyhow::ensure!(p["expectedTurnId"] == turn && p["threadId"] == thread);
+                    let item = json!({"type":"userMessage","id":"input",
+                        "clientId":p["clientUserMessageId"],"content":p["input"]});
+                    if case == "steer" {
+                        for kind in ["item/started", "item/completed"] {
+                            send(
+                                json!({"method":kind,"params":{"threadId":thread,"turnId":turn,"item":item}}),
+                            )?;
+                        }
+                    } else if case == "unread" {
+                        // A subagent's echo must never count as the main turn reading the input.
+                        send(
+                            json!({"method":"thread/started","params":{"thread":{"id":"sub","parentThreadId":thread}}}),
+                        )?;
+                        send(
+                            json!({"method":"item/started","params":{"threadId":"sub","turnId":turn,"item":item}}),
+                        )?;
+                    } else {
+                        followup = p["input"][0]["text"].as_str().map(str::to_owned);
+                    }
+                }
+                if method == "turn/steer" && case == "refuse" {
+                    send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"message":"turn already ended"}}),
+                    )?;
+                } else {
+                    send(answer(json!({"turnId":turn})))?;
+                }
+                let status = if method == "turn/interrupt" || case == "unread" {
                     "interrupted"
                 } else {
                     "completed"
@@ -124,6 +164,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("antigravity" | "agy", "session/cancel") => {
                 send(json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"cancelled"}}))?
+            }
+            ("pi", "compact") => {
+                send(json!({"type":"response","command":"compact","id":id,"success":true}))?;
+                send(json!({"type":"compaction_end","result":{"summary":"Synthetic summary"}}))?;
             }
             ("pi", "prompt" | "steer" | "abort") => {
                 send(json!({"type":"response","command":method,"id":id,"success":true}))?;
