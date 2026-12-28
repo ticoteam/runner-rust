@@ -14,6 +14,7 @@ mod routing;
 mod tools;
 
 pub(crate) use claude::ClaudeStderr;
+pub use claude::flags as claude_flags;
 pub(crate) use codex::{CodexPark, CodexPlan, ResumeFailure};
 pub use failure::{failure, is_limit};
 pub use models::{claude as claude_models, listed_models};
@@ -144,6 +145,11 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    pub(crate) fn same_claude_release(&self, current: &Value) -> bool {
+        self.runtime != Runtime::Claude
+            || self.settings["synthetic_integrations"]["claude_version"]
+                == current["synthetic_integrations"]["claude_version"]
+    }
     pub fn new(name: &str, settings: Value) -> Result<Self> {
         let Some(runtime) = runtime(name) else {
             bail!("unsupported provider");

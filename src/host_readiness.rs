@@ -5,6 +5,7 @@ use std::{path::Path, sync::OnceLock};
 use uuid::Uuid;
 
 mod checkout;
+pub use checkout::{MIGRATION_SUBJECT, Migration, migrate, publish};
 mod instructions;
 pub use instructions::{AGENT_ENTRIES, BODY_BYTES, FILE_BYTES, MAIL_BYTES, MAIL_ENTRIES};
 

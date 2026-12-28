@@ -1,4 +1,5 @@
 //! Read-only observations of managed base checkouts below the private store.
+//! Only an explicit call to the migration child changes a checkout.
 use crate::{hub::segment, jobs::folder, state};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -8,6 +9,9 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, time::timeout};
+
+mod migration;
+pub use migration::{MIGRATION_SUBJECT, Migration, migrate, publish};
 
 const GIT_LIMIT: Duration = Duration::from_secs(5);
 
@@ -80,12 +84,9 @@ struct Head {
     tracked: bool,
 }
 
-/// One process answers both questions. HEAD resolves on the first line even
-/// when the command then fails because the branch tracks nothing.
-async fn head(directory: &Path) -> Option<Head> {
-    if instruction_file(directory).is_none() || !real_directory(&directory.join(".git")) {
-        return None;
-    }
+/// Git below one disposable checkout, without the user's settings or a prompt.
+/// The file protocol is the only transport.
+fn git_command(directory: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(directory)
@@ -97,14 +98,25 @@ async fn head(directory: &Path) -> Option<Head> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ALLOW_PROTOCOL", "file")
         .env(
             "GIT_CEILING_DIRECTORIES",
             directory.parent().unwrap_or(directory),
         )
         .args(["-c", "core.fsmonitor=false"])
-        .args(["rev-parse", "HEAD", "--abbrev-ref", "@{upstream}"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    command
+}
+
+/// One process answers both questions. HEAD resolves on the first line even
+/// when the command then fails because the branch tracks nothing.
+async fn head(directory: &Path) -> Option<Head> {
+    if instruction_file(directory).is_none() || !real_directory(&directory.join(".git")) {
+        return None;
+    }
+    let mut command = git_command(directory);
+    command.args(["rev-parse", "HEAD", "--abbrev-ref", "@{upstream}"]);
     let output = timeout(GIT_LIMIT, command.output()).await.ok()?.ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     let first = text.lines().next().unwrap_or_default();

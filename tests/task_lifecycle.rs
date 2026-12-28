@@ -53,14 +53,16 @@ fn write(path: PathBuf, body: &str) -> Result<()> {
 impl Fixture {
     async fn new() -> Result<Self> {
         let root = tempfile::tempdir()?;
-        let jobs = Jobs::new(root.path())?;
+        let store = root.path().join("runner-state");
+        fs::create_dir(&store)?;
+        let jobs = Jobs::new(&store)?;
         let seed = json!({"repo":"demo/project", "files":{
             "tracked":"initial", "node_modules/kept":"tracked", ".gitignore":"private/\ntarget/\n"
         }});
         for op in ["seed", "sync"] {
             jobs.worktree(op, &seed).await?;
         }
-        let state = root.path().canonicalize()?.join("jobs");
+        let state = store.canonicalize()?.join("jobs");
         let folder = state.join("workspace/tasks/first");
         Ok(Self {
             _root: root,
@@ -436,4 +438,168 @@ async fn a_pipe_in_place_of_the_lock_never_delays_a_session() -> Result<()> {
     .await??;
     assert_eq!(reopened["state"], "present");
     Ok(())
+}
+
+mod managed {
+    use super::*;
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        extract::State,
+        http::{Method, StatusCode, Uri},
+        response::{IntoResponse, Response},
+    };
+    use runner_rust::{state::Config, supervisor};
+    use std::{
+        future::pending,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{net::TcpListener, time::timeout};
+
+    #[derive(Default)]
+    struct Hub {
+        action: &'static str,
+        reads: usize,
+        reopen: bool,
+        reject: bool,
+        accepted: Vec<Value>,
+        refused: Option<Value>,
+        progress: Option<Value>,
+    }
+
+    type Shared = Arc<Mutex<Hub>>;
+
+    async fn call(
+        State(shared): State<Shared>,
+        method: Method,
+        uri: Uri,
+        bytes: Bytes,
+    ) -> Response {
+        let mut hub = shared.lock().unwrap();
+        let body = match uri.path() {
+            "/api/v2/runners/desired" | "/api/v2/config" => json!({}),
+            "/api/v2/runners/assignments" => json!([]),
+            "/api/v2/jobs/claim" => json!({"attempt":null}),
+            "/api/v2/runner-subscription-refreshes" => json!({"refreshes":[]}),
+            "/api/v2/runner-browser-commands" => json!({"commands":[]}),
+            "/api/v2/runners/heartbeat" => {
+                let action = std::mem::take(&mut hub.action);
+                if action.is_empty() {
+                    json!({})
+                } else {
+                    json!({"worktree_actions":[{"action":action,"link_id":"link"}]})
+                }
+            }
+            "/api/v2/runners/me/worktrees" => {
+                assert_eq!(method, Method::GET);
+                hub.reads += 1;
+                let closing = hub
+                    .progress
+                    .as_ref()
+                    .is_some_and(|r| r["checkout_state"] == "ready");
+                let mut link = recorded(hub.progress.as_ref(), "cat tracked");
+                link.as_object_mut().unwrap().remove("link_id");
+                link["id"] = json!("link");
+                link["owner"] = json!("bot:demo");
+                link["task_status"] = json!(if closing && !(hub.reopen && hub.reads >= 3) {
+                    "closed"
+                } else {
+                    "open"
+                });
+                json!({"worktrees":[link]})
+            }
+            "/api/v2/tasks/first/links/link" => {
+                assert_eq!(method, Method::PATCH);
+                let report: Value = serde_json::from_slice(&bytes).unwrap();
+                if hub.reject && report["checkout_state"] == "checkout_ready" {
+                    hub.refused = Some(report);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if report.get("checkout_state").is_some() {
+                    hub.progress = Some(report.clone());
+                }
+                hub.accepted.push(report);
+                json!({})
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        Json(body).into_response()
+    }
+
+    async fn run(f: &Fixture, shared: &Shared, action: &'static str) -> Result<()> {
+        {
+            let mut hub = shared.lock().unwrap();
+            hub.action = action;
+            hub.reads = 0;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let path = f._root.path().join("runner.json");
+        fs::write(&path,json!({"synthetic":true,"capacity":1,"url":format!("http://{}",listener.local_addr()?)}).to_string())?;
+        let app = Router::new().fallback(call).with_state(shared.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = timeout(
+            Duration::from_secs(30),
+            supervisor::run(Config::open(&path)?, true, pending()),
+        )
+        .await;
+        server.abort();
+        result??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reports_checkout_phases_across_a_refused_patch() -> Result<()> {
+        let f = Fixture::new().await?;
+        let hub = Shared::default();
+        hub.lock().unwrap().reject = true;
+        run(&f, &hub, "prepare").await?;
+        {
+            let mut state = hub.lock().unwrap();
+            assert_eq!(phases(&state.accepted), ["initializing"]);
+            assert!(state.refused.is_some());
+            state.reject = false;
+        }
+        run(&f, &hub, "prepare").await?;
+        let state = hub.lock().unwrap();
+        assert_eq!(phases(&state.accepted), PHASES);
+        assert_eq!(state.refused.as_ref(), state.accepted.get(1));
+        for (index, r) in state.accepted.iter().enumerate() {
+            assert_eq!(r.as_object().unwrap().len(), 6);
+            assert_eq!(r["setup_pending"], index != 3);
+            assert_eq!(r["state"], if index == 3 { "present" } else { "pending" });
+            assert!(
+                r["expected_head"].is_string()
+                    && r["expected_base"].is_string()
+                    && r["checkout_target"].is_string()
+            );
+        }
+        assert_eq!(fs::read(f.tree.join("tracked"))?, b"initial");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_rechecks_closure_after_wip_and_before_removing_a_task() -> Result<()> {
+        let f = Fixture::new().await?;
+        let hub = Shared::default();
+        run(&f, &hub, "prepare").await?;
+        fs::write(f.tree.join("draft"), b"save before asking again")?;
+        hub.lock().unwrap().reopen = true;
+        run(&f, &hub, "remove").await?;
+        {
+            let mut state = hub.lock().unwrap();
+            assert_eq!(state.reads, 3);
+            assert_eq!(state.accepted.len(), 4);
+            assert_eq!(fs::read(f.tree.join("draft"))?, b"save before asking again");
+            assert!(git(&f.tree, &["status", "--porcelain"])?.is_empty());
+            state.reopen = false;
+        }
+        run(&f, &hub, "remove").await?;
+        assert!(!f.tree.exists());
+        assert_eq!(
+            hub.lock().unwrap().accepted.last(),
+            Some(&json!({"state":"removed","setup_pending":false,"cleanup":true}))
+        );
+        Ok(())
+    }
 }

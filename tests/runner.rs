@@ -1896,7 +1896,10 @@ async fn supervisor_bootstraps_the_checkout_and_publishes_a_template_after_the_t
             true
         );
         assert_eq!(h.saved[&format!("complete:{id}")]["text"], "base");
-        assert_eq!(std::fs::read_to_string(&source)?, contents);
+        assert_eq!(
+            std::fs::read_to_string(&source)?,
+            runner_rust::services::instructions(contents, false)?
+        );
     }
     let h = f.hub.lock().unwrap();
     let changes = h
@@ -2693,6 +2696,31 @@ async fn capacity_retries_have_empty_input_and_quota_never_retries() -> Result<(
                 assert_eq!(result["text"], "Synthetic reply");
             }
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_claude_sets_launch_flags_from_the_selected_logins_probe() -> Result<()> {
+    for (case, version) in [
+        ("claude-flags-new", "2.1.354 (Claude Code)"),
+        ("claude-flags-old", "2.1.37 (Claude Code)"),
+    ] {
+        let mut job = attempt(case, "claude", case);
+        job["config"]["effort"] = json!("high");
+        let f = Fixture::new(vec![job]).await?;
+        let mut config = Config::open(&f.root.path().join("runner.json"))?;
+        config.integrations = json!({"accounts":{"claude_models":{"":{"probe":{
+            "synthetic":true,"executable":"fixture-claude","version":{"success":true,"stdout":version},"sign_in":"ready"
+        }}}}});
+        config.save()?;
+        f.run(true).await?;
+        let state = f.hub.lock().unwrap();
+        assert_eq!(
+            state.saved[&format!("complete:{case}")]["outcome"],
+            "completed",
+            "{case}"
+        );
     }
     Ok(())
 }

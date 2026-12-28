@@ -340,7 +340,7 @@ impl Checkouts {
                 "memory pass requires a private task"
             );
         }
-        let (managed, warning, guards) = if row.is_null()
+        let (managed, mut warning, guards) = if row.is_null()
             && let Some(task) = task_lane
             && !shared(config)
             && (config["session"] != "bot" || config["stateless"] == true || pass)
@@ -435,6 +435,7 @@ impl Checkouts {
             tree.verify()
                 .await
                 .context("worktree registration or branch changed")?;
+            tree.follow_branch().await?;
             // Other registered worktrees can run concurrently.
             (
                 Managed::Task(Box::new(tree)),
@@ -447,6 +448,23 @@ impl Checkouts {
             Managed::Task(tree) | Managed::Session(tree) => tree.dir.clone(),
             Managed::Pass(copy) => copy.directory().to_owned(),
         };
+        if matches!(&managed, Managed::Base(_) | Managed::Session(_))
+            && !shared(config)
+            && !pass
+            && (attempt["personal"].is_null() || attempt["personal"] == false)
+            && (directory.join("AGENT.md").symlink_metadata().is_ok()
+                || directory.join("AGENTS.md").symlink_metadata().is_ok())
+            && migrate_instructions(root, &directory, &managed, config["stateless"] == true)
+                .await
+                .is_err()
+        {
+            let mut note = warning.take().unwrap_or_default();
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str("Could not finish updating the checkout instructions.");
+            warning = Some(note);
+        }
         Ok(Some(Checkout {
             binding: json!([row, identity(&directory)?]),
             directory,
@@ -455,6 +473,30 @@ impl Checkouts {
             _guards: guards,
         }))
     }
+}
+
+async fn migrate_instructions(
+    root: &Path,
+    directory: &Path,
+    managed: &Managed,
+    stateless: bool,
+) -> Result<()> {
+    use crate::host_readiness::{MIGRATION_SUBJECT, Migration, migrate};
+    let moved = migrate(root, directory, stateless).await?;
+    if let Managed::Base(repo) = managed {
+        let waiting = match moved {
+            Migration::Committed(_) => true,
+            Migration::Current => {
+                git(directory, &["log", "--format=%s", "origin/main..HEAD"]).await?
+                    == MIGRATION_SUBJECT
+            }
+            Migration::Kept(_) => false,
+        };
+        if waiting {
+            repo.publish_memory().await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -483,7 +525,7 @@ mod tests {
         let recovered = turns.prepare(root, &attempt).await?.unwrap();
         assert_eq!(
             fs::read_to_string(recovered.directory.join("AGENTS.md"))?,
-            "restored"
+            crate::services::instructions("restored", false)?
         );
         drop(recovered);
 

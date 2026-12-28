@@ -4,6 +4,7 @@ use tokio::time::Instant;
 
 mod errors;
 mod failures;
+pub mod flags;
 mod restore;
 mod wait;
 mod windows;
@@ -400,20 +401,24 @@ impl Adapter {
         {
             args.extend(["--add-dir".into(), dir.into()]);
         }
+        let features = self.claude_features();
         let model = self.setting("model", "default");
         if model != "default" && !model.to_ascii_lowercase().starts_with("gpt-") {
             args.extend(["--model".into(), model.into()]);
         }
         let effort = self.effort().to_ascii_lowercase();
-        if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
-            && self.settings["supports_effort"] != false
+        if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") && features.effort
         {
             args.extend(["--effort".into(), effort]);
         }
-        if self.settings["thinking_display"] == true {
+        if features.thinking_display {
             args.extend(["--thinking-display".into(), "summarized".into()]);
         }
         args.extend(["--settings".into(), self.claude_settings()]);
+        // A named session needs no model request to give it a title.
+        if let Some(title) = self.claude_title() {
+            args.extend(["--name".into(), title]);
+        }
         if !self.confirmed
             && let Some(source) = self.settings["fork_from"].as_str()
         {
@@ -458,6 +463,10 @@ impl Adapter {
     }
 
     pub(super) fn claude_input(&mut self, prompt: &str, steer: bool) {
+        // Writing nothing tells the driver to keep the message for later.
+        if steer && !self.claude_features().steer {
+            return;
+        }
         let state = &mut self.turn.claude;
         if state.limit_by.is_some() || state.restore.deadline().is_some() || state.wait.ending() {
             return;

@@ -24,6 +24,24 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut drain_observer = None;
     let mut thread = Uuid::new_v4().to_string();
     let mut claude_resume = false;
+    if matches!(case, "claude-flags-old" | "claude-flags-new") {
+        let args = std::env::args().skip(4).collect::<Vec<_>>();
+        let new = case == "claude-flags-new";
+        for (flag, value) in [
+            ("--name", "Tico ops"),
+            ("--thinking-display", "summarized"),
+            ("--effort", "high"),
+        ] {
+            let seen = args
+                .windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str());
+            anyhow::ensure!(
+                seen == new.then_some(value),
+                "unexpected Claude fixture flags"
+            );
+        }
+    }
     if matches!(runtime, "claude" | "claude-code")
         && matches!(
             case,

@@ -1,6 +1,6 @@
 # Development staffing after the comparison freeze
 
-The GPT-6.3 Astra high lead retained responsibility for shared interfaces, review, tests, CI and the review branch. New implementation assignments from 17:27 UTC on 2026-12-28 used Claude Opus 5.6 medium. All twenty-three handoffs below reported the requested admitted model and effort. Earlier frozen samples precede this change. The counts are assignments, including independent investigations and revisions. They are unsuitable for inferring the number of distinct contributors.
+The GPT-6.3 Astra high lead retained responsibility for shared interfaces, review, tests, CI and the review branch. New implementation assignments from 17:27 UTC on 2026-12-28 used Claude Opus 5.6 medium. All handoffs below reported the requested admitted model and effort. Earlier frozen samples precede this change. The counts are assignments, including independent investigations and revisions. They are unsuitable for inferring the number of distinct contributors.
 
 | Assignment | Scope | Launch UTC | Handoff UTC | Worker elapsed s |
 | ---: | --- | --- | --- | ---: |
@@ -31,8 +31,18 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 164 | [Display selection](screen_displays.md) | 18:28:07 | 18:33:39 | 332 |
 | 165 | [Repair locks](repair_locks.md) | 18:28:07 | 18:32:37 | 271 |
 | 166 | [Mirror races](mirror_races.md) | 18:28:07 | 18:33:08 | 302 |
+| 167 | [Fallback sessions](fallback_sessions.md) | 18:37:41 | 18:45:21 | 461 |
+| 168 | [Claude shell waits](claude_wait.md) | 18:37:41 | 18:42:48 | 308 |
+| 169 | [Task lifecycle](task_lifecycle.md) | 18:37:41 | 18:46:40 | 539 |
+| 170 | [Session notes](session_notes.md) | 18:37:41 | 18:41:27 | 226 |
+| 171 | [Afterwatch](afterwatch.md) | 18:43:49 | 18:47:47 | 239 |
+| 172 | [Codex context](codex_context.md) | 18:43:49 | 18:48:47 | 299 |
+| 173 | [Restore checkout](restore_checkout.md) | 18:43:49 | 18:48:05 | 257 |
+| 174 | [ACP identity](acp_boundaries.md) | 18:49:19 | 18:55:52 | 393 |
+| 175 | [Closing safety](closing_safety.md) | 18:49:19 | 18:56:13 | 415 |
+| 176 | [Late replies](late_reply.md) | 18:49:19 | 18:53:39 | 260 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these twenty-seven yields 9,117 worker seconds (about 2.53 worker hours) across 4,079 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these thirty-seven yields 12,514 worker seconds (about 3.48 worker hours) across 5,338 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
 The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Handoff means code was written. Testing is centralized and reported separately.
 

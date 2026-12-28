@@ -306,6 +306,18 @@ impl Tree {
         Ok(path.to_owned())
     }
 
+    async fn follow_branch(&self) -> Result<()> {
+        if self.known
+            && self.marker.checkout_state == "ready"
+            && let Ok(admin) = self.registration()
+        {
+            self.repo
+                .follow_moved_branch(&self.dir, &admin, &self.marker.branch)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn verify(&self) -> Result<String> {
         self.registration()?;
         let current = git(&self.dir, &["symbolic-ref", "HEAD"]).await?;
@@ -845,13 +857,13 @@ impl Tree {
     }
 
     async fn remove(&mut self, row: &Value) -> Result<()> {
-        self.remove_with(row, |_| Ok(())).await
+        self.remove_with(row, async |_| Ok(())).await
     }
 
     async fn remove_with(
         &mut self,
         row: &Value,
-        before_byte_check: impl FnOnce(&Path) -> Result<()>,
+        before_byte_check: impl AsyncFnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.known, "unknown checkout");
         let release = row["release"] == true;
@@ -878,6 +890,7 @@ impl Tree {
             self.marker.checkout_state == "ready",
             "kept unfinished checkout"
         );
+        self.follow_branch().await?;
         let head = self.verify().await?;
         ensure!(
             !inside(&self.registration()?, "locked")?.try_exists()?,
@@ -918,7 +931,7 @@ impl Tree {
         if !ignored.is_empty() {
             self.keep_ignored(&ignored)?;
         }
-        before_byte_check(&self.dir)?;
+        before_byte_check(&self.dir).await?;
         self.verify_tracked_bytes(&saved, &BTreeSet::new()).await?;
         let current = self.verify().await?;
         ensure!(
@@ -998,6 +1011,9 @@ impl Jobs {
             save(&tree.file, &tree.marker)?;
         }
         let stamped = tree.marker.report.stamp(input);
+        if !matches!(operation, "remove" | "restore") {
+            tree.follow_branch().await?;
+        }
         let previous_slots = tree.marker.kept_folders.len();
         match operation {
             "add" | "prepare" | "restore" => tree.add(operation, input).await?,

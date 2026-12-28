@@ -15,6 +15,8 @@ pub mod limits;
 mod observations;
 mod process;
 mod settlement;
+#[path = "turn/process/sweep.rs"]
+pub mod sweep;
 pub(crate) use settlement::{PendingCompletion, SavedResult};
 mod voice;
 use crate::{
@@ -1272,6 +1274,17 @@ impl Engine {
                 report.error = json!("Voice requires a company subscription for its model");
                 break;
             }
+            if matches!(settings["runtime"].as_str(), Some("claude" | "claude-code")) {
+                settings["bot"] = attempt["bot"].clone();
+                if let Some(version) = &account.claude_version {
+                    ensure!(
+                        settings["synthetic_integrations"].is_null()
+                            || settings["synthetic_integrations"].is_object(),
+                        "invalid fixture fields"
+                    );
+                    settings["synthetic_integrations"]["claude_version"] = json!(version);
+                }
+            }
             settings["profile"] = json!(account.profile);
             settings["source"] = json!(account.source);
             settings["subscription"] = json!(account.subscription);
@@ -1397,6 +1410,7 @@ impl Engine {
                 && w.plan_home.as_ref().map(|h| h.slot) == account.antigravity_slot
                 && w.adapter.acp_compatible(&settings)
                 && w.adapter.codex_compatible(&settings)
+                && w.adapter.same_claude_release(&settings)
                 && w.child.try_wait()?.is_none()
             {
                 w.adapter.refresh_pi_effort(&settings);
@@ -2300,8 +2314,9 @@ impl Engine {
                     }
                     let (mut events, kept)=worker.adapter.claude_wait_finish(held);
                     report.ended_on_wait=true;
-                    if let (Some(shells), Some(held), Some(child))=(&self.shells,kept,companion.take())
-                        && held.shells.iter().any(|s|s.retained()) {
+                    if let (Some(shells), Some(held))=(&self.shells,kept)
+                        && held.shells.iter().any(|s|s.retained())
+                        && let Some(child)=companion.take() {
                         shells.keep(relaunch.attempt, worker.adapter.thread_id().unwrap_or_default(), held.record(), until, child)?;
                     }
                     let remaining=until.saturating_duration_since(Instant::now());

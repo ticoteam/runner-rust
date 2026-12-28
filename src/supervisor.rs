@@ -1,5 +1,6 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
 mod burst;
+mod checkouts;
 mod heartbeat;
 mod idle;
 mod offers;
@@ -602,6 +603,17 @@ impl Supervisor {
         for row in actions {
             if self.closing || self.update.draining() {
                 break;
+            }
+            if row["action"].is_string() && row["link_id"].is_string() {
+                let lanes: Vec<_> = self.active.values().map(|turn| turn.lane.clone()).collect();
+                if checkouts::apply(hub, &self.jobs, &lanes, &row)
+                    .await
+                    .is_err()
+                {
+                    // A later heartbeat can repeat this action from the last accepted phase.
+                    eprintln!("tico-runner: worktree action deferred");
+                }
+                continue;
             }
             if let Some(bot) = row["bot"].as_str()
                 && self.active.values().any(|turn| {

@@ -402,6 +402,18 @@ fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+// Only remove a suffix we can reproduce exactly. Preserve hand-edited
+// instructions, including edits inside a managed block.
+fn template_body(text: &str) -> Option<&str> {
+    let (body, _) = text.rsplit_once("\n\n<!-- tico:standing")?;
+    [false, true]
+        .into_iter()
+        .any(|stateless| {
+            crate::services::instructions(body, stateless).is_ok_and(|full| full == text)
+        })
+        .then_some(body)
+}
+
 fn personalize(files: &mut Files, instructions: &str, fallback: &str) -> Result<()> {
     let job = instructions
         .split_inclusive('\n')
@@ -580,7 +592,7 @@ impl Template<'_> {
         let instructions = read(AGENT)?.unwrap_or_default();
         personalize(
             &mut offer,
-            &instructions,
+            template_body(&instructions).unwrap_or(&instructions),
             string(&self.config["instructions"]),
         )?;
         let paths: BTreeSet<_> = offer.keys().chain(old.files.keys()).collect();
@@ -604,7 +616,15 @@ impl Template<'_> {
             ensure!(offered(path), "unmanaged stamp path");
             let current = read(path)?;
             let base = old.files.get(path);
-            let clean = current.as_deref().map(digest).as_ref() == base;
+            let original = (path == AGENT)
+                .then(|| current.as_deref().and_then(template_body))
+                .flatten();
+            let clean = current.as_deref().map(digest).as_ref() == base
+                || original.is_some_and(|body| {
+                    base.is_some_and(|stamp| {
+                        *stamp == digest(body) || *stamp == digest(&format!("{body}\n"))
+                    })
+                });
             let change = if let Some(text) = offer.get(path) {
                 let hash = digest(text);
                 if current.as_ref() == Some(text) {
@@ -629,7 +649,14 @@ impl Template<'_> {
                     if !clean && current.is_some() {
                         plan.preserve.push(path.clone());
                     }
-                    plan.writes[path] = json!(text);
+                    plan.writes[path] = if original.is_some() {
+                        json!(crate::services::instructions(
+                            text,
+                            self.config["stateless"] == true
+                        )?)
+                    } else {
+                        json!(text)
+                    };
                     next.files.insert(path.clone(), hash);
                     if current.is_some() {
                         "updated"

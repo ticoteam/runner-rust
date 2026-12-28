@@ -2627,6 +2627,105 @@ relate("execute/tests", "tests/claude_restore", "a_managed_turn_restores_history
 supplement("hosts/claude", "tests/claude_wait", "a_managed_shell_outlives_the_turn_and_reports_once_after_acceptance",
        "an_answered_turn_waiting_only_on_its_shell_ends_and_the_shell_runs_on")
 
+relate("afterwatch", "tests/late_reply", "a_late_reply_is_reported_masked_under_its_attempt",
+       "a_late_reply_goes_to_its_attempts_wake_scrubbed_and_says_whether_the_bot_woke")
+relate("hosts/antigravity", "tests/late_reply", "a_finished_reply_wakes_once_and_keeps_its_process_for_that_turn",
+       "a_reply_agy_gives_after_its_turn_ended_wakes_the_thread_once_and_its_process_waits_for_that_turn")
+relate("hosts/antigravity", "tests/late_reply", "an_ask_after_the_turn_waits_for_the_next_turn_to_allow_it_once",
+       "a_permission_agy_asks_after_its_turn_ended_waits_for_the_next_turn_which_gives_it")
+relate("hosts/antigravity", "tests/late_reply", "a_reply_still_being_spoken_holds_its_process_until_it_goes_quiet",
+       "a_late_reply_still_being_spoken_keeps_its_process_past_the_idle_time")
+relate("hosts/antigravity", "tests/late_reply", "words_after_an_ask_reach_the_wake_and_then_the_next_reply",
+       "what_agy_says_after_asking_reaches_the_thread_in_the_wake_and_the_next_turns_reply")
+relate("hosts/antigravity", "tests/late_reply", "when_no_one_wakes_every_ask_is_refused",
+       "when_the_hub_wakes_no_one_a_permission_agy_asks_after_its_turn_is_refused")
+relate("hosts/antigravity", "tests/late_reply", "a_reply_cut_off_by_the_next_turn_starts_that_reply_instead",
+       "a_late_reply_cut_off_by_the_next_turn_starts_that_turns_reply")
+relate("hosts/antigravity", "tests/late_reply", "an_untitled_ask_is_still_named",
+       "a_permission_agy_asks_with_no_title_is_still_named_in_the_wake")
+relate("hosts/antigravity", "tests/late_reply", "speaking_on_does_not_delay_the_wake_for_an_ask",
+       "agy_speaking_on_after_it_asked_does_not_hold_back_the_wake")
+relate("hosts/antigravity", "tests/late_reply", "words_after_the_wake_are_masked_with_the_earlier_attempts_values",
+       "what_agy_says_after_its_wake_reaches_the_next_turn_scrubbed_of_the_earlier_attempts_secrets")
+supplement("gittests", "tests/closing_safety", "an_edit_made_during_the_sweep_keeps_the_folder_it_is_in",
+       "a_finished_tasks_rebuildable_scratch_goes_and_its_notes_and_unsaved_checkouts_stay")
+supplement("gittests", "tests/closing_safety", "a_checkout_holding_the_only_copy_of_a_commit_stays_until_it_is_published",
+       "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
+supplement("gittests", "tests/closing_safety", "repositories_and_private_files_inside_build_folders_stay",
+       "a_finished_tasks_rebuildable_scratch_goes_and_its_notes_and_unsaved_checkouts_stay")
+supplement("gittests", "tests/closing_safety", "closing_refuses_before_saving_when_build_output_hides_private_files",
+       "a_finished_checkout_on_its_bots_own_computer_still_keeps_ignored_files")
+supplement("gittests", "tests/closing_safety", "scratch_with_a_stale_creation_lock_goes_only_when_whole_and_old",
+       "a_stopped_checkout_is_never_handed_to_a_turn_or_removed")
+supplement("gittests", "tests/closing_safety", "scratch_with_a_stale_creation_lock_goes_only_when_whole_and_old",
+       "a_whole_checkout_left_locked_initializing_is_unlocked_and_removed_when_finished")
+supplement("gittests", "tests/closing_safety", "links_go_with_their_cache_and_nothing_behind_them_does",
+       "a_finished_tasks_rebuildable_scratch_goes_and_its_notes_and_unsaved_checkouts_stay")
+supplement("gittests", "tests/closing_safety", "pipes_in_place_of_git_files_never_hold_up_a_closure",
+       "a_fifo_in_place_of_a_worktrees_lock_file_never_holds_up_its_turn")
+relate("worktrees", "tests/closing_safety", "pipes_in_place_of_git_files_never_hold_up_a_closure",
+       "locks_markers_cache_tags_and_conflict_reads_refuse_special_files")
+relate("turn_sweep", "tests/turn_sweep", "only_the_turns_own_processes_are_left_over",
+       "a_turns_leftovers_go_and_the_harness_its_tool_server_and_other_turns_stay")
+relate("turn_sweep", "tests/turn_sweep", "processes_seen_during_the_turn_are_known_after_the_harness_is_reaped",
+       "codex_sweeps_and_reports_leftovers_after_reaping_its_app_server")
+relate("turn_sweep", "tests/turn_sweep", "a_replacement_harness_is_not_part_of_the_crashed_ones_sweep",
+       "a_crashed_codex_server_is_swept_before_its_replacement_starts")
+relate("turn_sweep", "tests/turn_sweep", "an_exited_leader_still_identifies_its_session_until_it_is_reaped",
+       "a_protected_orphan_is_swept_from_the_session_recorded_at_launch")
+relate("turn_sweep", "tests/turn_sweep", "a_mark_alone_identifies_a_job_whose_parents_were_never_seen",
+       "a_marked_job_is_swept_after_its_unsampled_shell_exits")
+relate("turn_sweep", "tests/turn_sweep", "a_failed_mark_read_keeps_known_jobs_and_marks_the_report_incomplete",
+       "a_mark_scan_timeout_preserves_the_job_for_sigkill")
+relate("turn_sweep", "tests/turn_sweep", "a_kept_tree_stays_whole_while_the_rest_of_its_group_goes",
+       "a_kept_tree_stays_whole")
+relate("turn_sweep", "tests/turn_sweep", "a_reused_leader_number_retires_the_group_for_good",
+       "a_group_whose_leaders_pid_went_to_another_process_is_left_alone")
+relate("turn_sweep", "tests/turn_sweep", "a_reused_process_number_is_neither_stopped_nor_spared",
+       "a_reused_pid_is_not_signaled")
+relate("turn_sweep", "tests/turn_sweep", "reports_count_and_shorten_commands_and_logs_name_programs",
+       "the_report_counts_and_cuts_commands_and_the_log_names_programs_only")
+relate("turn_sweep", "tests/turn_sweep", "secrets_are_masked_before_a_command_is_shortened",
+       "the_diagnostic_masks_known_and_shaped_secrets_across_the_display_limit")
+relate("hosts/claude", "tests/claude_flags", "model_and_effort_follow_the_installed_release",
+       "a_bots_model_and_effort_reach_a_claude_code_that_has_the_flag")
+relate("hosts/claude", "tests/claude_flags", "model_and_effort_values_are_normalized",
+       "flags_follow_the_python_host")
+relate("hosts/claude", "tests/claude_flags", "thinking_summaries_need_a_release_with_the_flag",
+       "thinking_summaries_are_asked_for_with_the_flag_print_mode_reads")
+relate("hosts/claude", "tests/claude_flags", "only_new_and_forked_sessions_are_titled_with_the_bot_name",
+       "a_new_session_is_named_so_claude_code_asks_for_no_title")
+relate("hosts/claude", "tests/claude_flags", "steering_needs_a_known_release_and_a_refusal_writes_nothing",
+       "a_bare_or_wrapped_version_leaves_steering_and_goals_off")
+relate("hosts/claude", "tests/claude_flags", "launches_reuse_the_probed_version_without_another_reading",
+       "a_turn_starts_with_the_features_the_probe_noted_and_a_new_version_is_read_once")
+relate("hosts/claude", "tests/claude_flags", "a_rollback_at_the_same_path_is_read_before_the_next_launch",
+       "a_claude_code_rolled_back_at_the_same_path_is_read_again_before_a_turn")
+relate("hosts/claude", "tests/claude_flags", "a_slow_version_counts_until_twenty_seconds",
+       "a_claude_code_slow_to_answer_its_version_is_still_read")
+relate("gittests", "tests/branch_movement", "checkout_follows_its_branch_after_a_rebase_elsewhere",
+       "a_branch_rebased_from_another_worktree_catches_the_builders_files_up_to_it")
+relate("gittests", "tests/branch_movement", "real_edit_keeps_a_moved_checkout_exactly_as_it_is",
+       "a_moved_branch_with_a_real_edit_in_the_builders_tree_is_left_as_it_is")
+relate("gittests", "tests/branch_movement", "staged_revert_by_the_builder_is_not_a_moved_branch",
+       "a_bots_own_staged_revert_is_not_a_moved_branch")
+supplement("gittests", "tests/branch_movement", "release_frees_the_old_copy_of_a_commit_merged_after_a_rebase",
+       "a_released_tree_on_the_pre_rebase_copy_of_a_merged_commit_is_freed")
+supplement("gittests", "tests/branch_movement", "release_keeps_a_later_commit_the_rebased_branch_lacks",
+       "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
+relate("gittests", "tests/agent_files", "existing_instruction_files_fold_into_one",
+       "a_repository_with_agents_md_beside_agent_md_is_still_brought_over")
+relate("gittests", "tests/agent_files", "legacy_repository_moves_in_one_published_commit",
+       "an_old_bot_repository_is_brought_to_agents_md_in_one_pushed_commit")
+relate("gittests", "tests/agent_files", "retired_status_steps_change_before_and_after_the_move",
+       "the_old_templates_state_md_steps_go_in_the_move_and_the_bots_own_lines_stay")
+relate("gittests", "tests/agent_files", "template_links_become_one_regular_file",
+       "a_template_repository_with_links_to_agent_md_gets_one_agents_md_file")
+supplement("gittests", "tests/task_lifecycle", "heartbeat_reports_checkout_phases_across_a_refused_patch",
+       "a_worktree_reserved_for_a_waiting_task_is_checked_out_set_up_and_reported_ready")
+supplement("hosts/claude", "tests/runner", "managed_claude_sets_launch_flags_from_the_selected_logins_probe",
+       "thinking_summaries_are_asked_for_with_the_flag_print_mode_reads")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

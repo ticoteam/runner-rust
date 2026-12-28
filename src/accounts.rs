@@ -310,6 +310,7 @@ impl std::fmt::Display for LoginLimited {
 impl std::error::Error for LoginLimited {}
 
 pub struct Lease {
+    pub(crate) claude_version: Option<String>,
     pub profile: String,
     pub source: String,
     pub subscription: Option<String>,
@@ -562,6 +563,11 @@ impl Accounts {
         };
         entry.busy += 1;
         Ok(Lease {
+            claude_version: entry
+                .claude_version
+                .as_ref()
+                .and_then(|row| row["version"].as_str())
+                .map(str::to_owned),
             profile,
             subscription,
             antigravity_slot: entry.antigravity_slot,

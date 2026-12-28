@@ -4,6 +4,8 @@ use super::{CatchUp, Repository, git, git_status, inside, other_operation, text}
 use anyhow::{Result, ensure};
 use std::time::Duration;
 
+mod moved;
+
 const TRACKING: &str = "refs/remotes/origin/main";
 const STAGED: &str = "refs/tico/fetched/origin/main";
 

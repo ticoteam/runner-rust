@@ -40,7 +40,10 @@ fn edit(dir: &Path) -> Result<()> {
 
 async fn expect_preserved(tree: &mut Tree, row: &Value) -> Result<()> {
     let registration = tree.registration()?;
-    let error = tree.remove_with(row, edit).await.unwrap_err();
+    let error = tree
+        .remove_with(row, async |dir| edit(dir))
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "tracked bytes changed during cleanup");
     assert_eq!(fs::read(tree.dir.join(NOTE))?, EDITED);
     assert_eq!(tree.registration()?, registration);

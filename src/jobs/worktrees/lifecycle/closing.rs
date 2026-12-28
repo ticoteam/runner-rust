@@ -36,6 +36,14 @@ impl Jobs {
         input: &Value,
         still_closed: impl Fn() -> bool,
     ) -> Result<Value> {
+        self.close_checked(input, async || still_closed()).await
+    }
+
+    pub(crate) async fn close_checked(
+        &self,
+        input: &Value,
+        still_closed: impl AsyncFn() -> bool,
+    ) -> Result<Value> {
         let mut row = checkout_row(input)?;
         // Removal also reads the original detail, which was merged above.
         row["detail"] = Value::Null;
@@ -47,7 +55,10 @@ impl Jobs {
         let mut claimed = self.claim_task(&row, false).await?;
         let tree = &mut claimed.tree;
         ensure!(tree.known, "unknown checkout");
-        ensure!(row["busy"] != true && still_closed(), "cleanup deferred");
+        ensure!(
+            row["busy"] != true && still_closed().await,
+            "cleanup deferred"
+        );
         ensure!(
             !crate::integrations::Integrations::pending_under(
                 self.root.parent().context("missing fixture root")?,
@@ -71,8 +82,8 @@ impl Jobs {
                 tree.finish_creation().await?;
             }
         }
-        tree.remove_with(&row, |dir| {
-            ensure!(still_closed(), "task reopened");
+        tree.remove_with(&row, async |dir| {
+            ensure!(still_closed().await, "task reopened");
             ensure!(
                 survey(dir, Place::Checkout)?.is_some(),
                 "kept files added during cleanup"
@@ -82,7 +93,7 @@ impl Jobs {
         .await?;
         // The checkout is already gone. Scratch that cannot be inspected
         // stays and must not turn the finished removal into a failure.
-        let swept = if still_closed() {
+        let swept = if still_closed().await {
             tree.clear_scratch(&self.root, &still_closed)
                 .await
                 .unwrap_or_default()
@@ -257,7 +268,7 @@ impl Tree {
         &self,
         root: &Path,
         dir: &Path,
-        permitted: &impl Fn() -> bool,
+        permitted: &impl AsyncFn() -> bool,
     ) -> Result<bool> {
         let tree = self.beside(dir)?;
         let registration = tree.registration()?;
@@ -278,7 +289,7 @@ impl Tree {
             return Ok(false);
         }
         tree.verify_tracked_bytes(&head, &BTreeSet::new()).await?;
-        if !permitted() {
+        if !permitted().await {
             return Ok(false);
         }
         tree.finish_creation().await?;
@@ -296,7 +307,7 @@ impl Tree {
         root: &Path,
         cache: &Path,
         owner: Option<&Path>,
-        permitted: &impl Fn() -> bool,
+        permitted: &impl AsyncFn() -> bool,
     ) -> Result<bool> {
         let Some(before) = survey(cache, Place::Cache)? else {
             return Ok(false);
@@ -324,7 +335,7 @@ impl Tree {
                 }
             }
         }
-        if !permitted() || survey(cache, Place::Cache)? != Some(before) {
+        if !permitted().await || survey(cache, Place::Cache)? != Some(before) {
             return Ok(false);
         }
         fs::remove_dir_all(cache)?;
@@ -333,7 +344,11 @@ impl Tree {
 
     /// Clear `tasks/<name>/` once no other link has a checkout in it. Notes,
     /// logs, unsaved checkouts and folders kept by a restore stay.
-    async fn clear_scratch(&self, root: &Path, still_closed: &impl Fn() -> bool) -> Result<Swept> {
+    async fn clear_scratch(
+        &self,
+        root: &Path,
+        still_closed: &impl AsyncFn() -> bool,
+    ) -> Result<Swept> {
         let mut swept = Swept::default();
         let mut parts = self.marker.path.split('/');
         let (Some("tasks"), Some(name), Some(_)) = (parts.next(), parts.next(), parts.next())
@@ -347,7 +362,7 @@ impl Tree {
         if name.starts_with('.') || !folder.is_dir() || in_repository(&folder) || !unshared() {
             return Ok(swept);
         }
-        let permitted = || still_closed() && unshared();
+        let permitted = async || still_closed().await && unshared();
         let mut scratch = Scratch::default();
         scratch.walk(&folder, None, 1)?;
         for (cache, owner) in &scratch.caches {

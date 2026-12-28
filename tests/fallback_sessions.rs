@@ -128,6 +128,34 @@ impl Fixture {
         Ok(turn)
     }
 
+    // Between runner processes advance only the synthetic login's reset time.
+    // The session database, job and provider identities stay untouched.
+    fn expire_primary_limit(&self) -> Result<()> {
+        let state = self.root.path().join("runner-state");
+        for entry in std::fs::read_dir(state)? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with("accounts-")
+                || !entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            let path = entry.path().join("snapshot.json");
+            let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let rows = snapshot["rows"].as_array_mut().unwrap();
+            let login = rows
+                .iter_mut()
+                .find(|r| r["login"]["runtime"] == "codex")
+                .unwrap();
+            assert!(
+                login["state"]["limited_until"].as_i64().unwrap() > chrono::Utc::now().timestamp()
+            );
+            login["state"]["limited_until"] = json!(chrono::Utc::now().timestamp() - 1);
+            std::fs::write(path, serde_json::to_vec(&snapshot)?)?;
+            return Ok(());
+        }
+        anyhow::bail!("no persisted primary quota")
+    }
+
     fn database(&self) -> Result<Connection> {
         Ok(Connection::open(
             self.root.path().join("runner-state/continuity.sqlite"),
@@ -376,6 +404,12 @@ async fn a_limit_mid_turn_resumes_the_side_session_a_held_turn_used() -> Result<
     limited.session("resumed", None);
     let primary = fixture.thread(false)?;
 
+    // While the hold lasts, admission starts on the side thread directly.
+    let waiting = fixture.run(claim("waiting", &config)).await?;
+    waiting.replied(Some("pi"));
+    assert_eq!(waiting.started[0], side);
+    assert_eq!(fixture.thread(false)?, primary);
+    fixture.expire_primary_limit()?;
     // The primary starts from its own thread and hits the limit again.
     let again = fixture.run(claim("again", &config)).await?;
     again.replied(Some("pi"));
@@ -406,6 +440,7 @@ async fn compacting_first_replaces_only_the_side_session() -> Result<()> {
     assert_ne!(replacement, old);
     assert_eq!(fixture.thread(false)?, primary);
 
+    fixture.expire_primary_limit()?;
     let turn = fixture.run(claim("next", &config)).await?;
     turn.replied(Some("pi"));
     turn.session("resumed", None);
