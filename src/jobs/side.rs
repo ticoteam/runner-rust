@@ -10,6 +10,10 @@ use std::{
     time::Duration,
 };
 
+mod close;
+mod meetings;
+mod sync;
+
 pub fn backoff(code: i32, seconds: u64, failures: u32) -> (u32, u64) {
     if code == 0 {
         return (0, 5);
@@ -61,6 +65,8 @@ impl Service {
 pub struct SideJobs {
     root: Option<PathBuf>,
     asked: Option<(u64, bool)>,
+    hinted: bool,
+    schedule: BTreeMap<String, sync::Schedule>,
     services: BTreeMap<&'static str, Service>,
 }
 
@@ -74,14 +80,20 @@ impl SideJobs {
 
     pub fn poll_due(&self, now: u64, hinted: bool, pushed: bool) -> bool {
         hinted
+            || self.hinted
             || self.asked.is_none_or(|(last, relayed)| {
                 now.saturating_sub(last) >= if pushed && relayed { 300 } else { 60 }
             })
     }
 
+    pub fn hint(&mut self) {
+        self.hinted = true;
+    }
+
     pub async fn tick(&mut self, now: u64, input: &Value) -> Result<Value> {
         let pushed = input["pushed"] == true;
         let poll = self.poll_due(now, input["hinted"] == true, pushed);
+        self.hinted = false;
         let mut events = Vec::new();
         let mut reports = BTreeMap::new();
         for name in ["importers", "close-calls"] {
@@ -143,6 +155,10 @@ impl SideJobs {
             } else if available && service.process.is_none() && now >= service.retry {
                 service.process = Some(side_child()?);
                 service.started = now;
+            }
+            if service.process.is_none() {
+                self.schedule
+                    .retain(|key, _| (key == "close") != (name == "close-calls"));
             }
             reports.insert(
                 name,

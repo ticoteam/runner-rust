@@ -334,15 +334,15 @@ impl Supervisor {
         }
         let events = self
             .side
-            .tick(self.start.elapsed().as_secs(), &self.config.integrations)
+            .tick_hub(self.start.elapsed().as_secs(), &local.integrations, hub)
             .await?;
         for row in events["reports"].as_array().into_iter().flatten() {
-            hub.post(
+            let _ = hub.post(
                 row["path"].as_str().context("invalid service report")?,
                 &row["body"],
                 "",
             )
-            .await?;
+            .await;
         }
         Ok(())
     }
@@ -559,6 +559,7 @@ impl Supervisor {
                 },
                 Some(hint)=hints.recv()=>{
                     self.engine.integrations.notice(&hint).await?;
+                    if hint.channels.contains(&"importers") {self.side.hint();}
                     if hint.channels.contains(&"claim"){
                         crate::state::flight::mark(&self.engine.store, "-", "heard");
                         next=Instant::now();idle=false;
