@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import subprocess
 import tempfile
 import time
+from sample import sample
 
 
 def utc():
@@ -18,6 +18,8 @@ def utc():
 
 @contextmanager
 def stage(row, name):
+    global phase
+    phase = row["cache"] + "." + name
     start = time.perf_counter()
     try:
         yield
@@ -34,9 +36,12 @@ def stage(row, name):
 def run(*args, stdin=None):
     # Only explicitly selected fields leave the worker. Compiler output, tests
     # and proof output may contain absolute paths or synthetic identifiers.
-    return subprocess.run(
-        args, input=stdin, capture_output=True, check=True, text=True
-    ).stdout
+    label = phase
+    if phase.endswith("compiler_init"):
+        label += "." + args[0]
+    if ".verify_" in phase:
+        label += "." + args[0].parent.name
+    return sample(label, args, stdin=stdin, capture=True)
 
 
 def check_reply(binary, expected):
@@ -88,7 +93,7 @@ def measure(row, root):
     )
     if warm:
         with stage(row, "discard"):
-            shutil.rmtree(cache)
+            run("python3", "-c", "import shutil,sys; shutil.rmtree(sys.argv[1])", cache)
         with stage(row, "restore"):
             run("tar", "--zstd", "-xf", snapshot, "-C", root)
             if not (cache / "cargo/registry").is_dir() or not all(

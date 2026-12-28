@@ -20,12 +20,23 @@ jobs:
           persist-credentials: false
       - name: Build the optimized runner and workload in a fresh checkout
         env:
+          ROUND: ${{ matrix.round }}
           BUILD_REVISION: ${{ github.sha }}
-        run: cargo build --locked --release --bin tico-runner --example pace --example import
-      - name: Check each row and publish metrics
+        id: build
+        run: python3 scripts/sample.py release cargo build --locked --release --bin tico-runner --example pace --example import
+      - name: Measure shared state adapters
         env:
           ROUND: ${{ matrix.round }}
         run: |
-          cargo test --locked --release --lib shared::tests::observe_projected_lifecycle -- --nocapture
-          target/release/examples/import
-          python3 scripts/workload.py
+          python3 scripts/sample.py projection cargo test --locked --release --lib shared::tests::observe_projected_lifecycle -- --nocapture
+          python3 scripts/sample.py import target/release/examples/import
+      - name: Measure idle runner
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/idle.py
+      - name: Measure each load and check every row
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/workload.py

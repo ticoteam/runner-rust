@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import time
 from statistics import median
+from sample import sample
 
 if os.environ.get("GITHUB_ACTIONS") != "true" or platform.machine() != "x86_64":
     raise SystemExit("Use the hosted measurement workflow")
@@ -33,7 +34,8 @@ for index, size in enumerate((1, 10, 30)):
             if fixed:
                 cmd.append("--fixed")
             start = time.perf_counter()
-            record = json.loads(subprocess.check_output(cmd, text=True))
+            label = f"{mode}.{'fixed' if fixed else 'adaptive'}.{size}"
+            record = json.loads(sample(label,cmd,capture=True))
             record.update(round=round_id, process_wall_s=time.perf_counter()-start)
             if (record["events"] != size * 2012 or not record["verified"]
                     or record["deltas_per_turn"] != 2000 or record["turns"] != size

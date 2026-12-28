@@ -40,17 +40,18 @@ jobs:
           df -h --output=avail /
           rustc -Vv
           mkdir .traces
+          python3 scripts/sample.py --self-check
       - name: Locked build
-        run: cargo build --locked
+        run: python3 scripts/sample.py build cargo build --locked
       - name: Synthetic tests
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
+          python3 scripts/sample.py tests cargo test --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
       - name: Map reference assertions
         if: always() && hashFiles('reference/runner-rs/src/main.rs') != ''
         run: |
-          python3 scripts/coverage.py "$RUNNER_TEMP/runner-tests.log" > coverage.md
+          python3 scripts/sample.py inventory python3 scripts/coverage.py "$RUNNER_TEMP/runner-tests.log" > coverage.md
           head -25 coverage.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && hashFiles('coverage.md') != ''
@@ -61,7 +62,7 @@ jobs:
       - name: Check traces and negative controls
         if: always() && hashFiles('.traces/*.jsonl') != ''
         run: |
-          npm install --prefix "$RUNNER_TEMP/proofs" --ignore-scripts --no-audit --no-fund everystate@0.4.14
-          PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/proof.py
+          python3 scripts/sample.py proof_setup npm install --prefix "$RUNNER_TEMP/proofs" --ignore-scripts --no-audit --no-fund everystate@0.4.14
+          PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/sample.py proofs python3 scripts/proof.py
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets -- -D warnings
