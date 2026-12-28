@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 mod released;
 mod restored;
+mod retry;
+pub(super) use retry::CleanupRetries;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 mod tests;
 
@@ -148,9 +151,16 @@ fn located(row: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value) -> Result<()> {
+pub(super) async fn apply(
+    hub: &Hub,
+    jobs: &Jobs,
+    lanes: &[Lane],
+    action: &Value,
+    retries: &mut CleanupRetries,
+) -> Result<()> {
     let link = segment(action["link_id"].as_str().context("missing link")?)?;
     let answer = hub.get(LIST).await?;
+    retries.retain_listed(&answer);
     let row = find(&answer, link).context("worktree link unavailable")?;
     ensure!(
         row["link_id"].is_null() || row["link_id"] == link,
@@ -175,6 +185,7 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
     {
         ensure!(
             remove
+                && generation.as_str().is_some_and(|s| !s.is_empty())
                 && fields["delete_requested"] == true
                 && fields["cleanup_retry_generation"] == *generation,
             "cleanup request replaced"
@@ -205,10 +216,28 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
                 destination,
                 publish_topic: permits_topic(action) && open_topic(row, &fields),
             });
+            let request = action["cleanup_retry_generation"].as_str();
+            if retries.waiting(link, request) {
+                return Ok(());
+            }
+            // close_checked first calls the guard after taking all three
+            // locks. Contention or a changed request must leave the retry
+            // available. Only an authorized preservation failure counts.
+            let authorized = AtomicBool::new(false);
             let result = jobs
-                .close_checked(row, relocation, async || unchanged(hub, row, link).await)
-                .await?;
+                .close_checked(row, relocation, async || {
+                    let current = unchanged(hub, row, link).await;
+                    authorized.store(current, Ordering::Relaxed);
+                    current
+                })
+                .await
+                .inspect_err(|_| {
+                    if authorized.load(Ordering::Relaxed) {
+                        retries.failed(link, request);
+                    }
+                })?;
             ensure!(result["state"] == "removed", "checkout still present");
+            retries.clear(link);
             hub.patch(path, &removed()).await?;
         }
         // The task is still open here. A closed one takes the branch above,

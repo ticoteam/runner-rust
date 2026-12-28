@@ -163,6 +163,7 @@ struct Supervisor {
     report_shutdown: watch::Sender<bool>,
     negotiation: heartbeat::Negotiation,
     restart: heartbeat::Restart,
+    cleanup_retries: checkouts::CleanupRetries,
     send_more: bool,
     refreshes: JoinSet<Result<()>>,
     refresh_due: bool,
@@ -611,7 +612,7 @@ impl Supervisor {
             }
             if row["action"].is_string() && row["link_id"].is_string() {
                 let lanes: Vec<_> = self.active.values().map(|turn| turn.lane.clone()).collect();
-                if checkouts::apply(hub, &self.jobs, &lanes, &row)
+                if checkouts::apply(hub, &self.jobs, &lanes, &row, &mut self.cleanup_retries)
                     .await
                     .is_err()
                 {
@@ -1240,6 +1241,7 @@ pub async fn run_with_stops(
         report_shutdown: watch::Sender::new(false),
         negotiation: heartbeat::Negotiation::default(),
         restart: heartbeat::Restart::default(),
+        cleanup_retries: checkouts::CleanupRetries::default(),
         send_more: false,
         refreshes: JoinSet::new(),
         refresh_due: false,

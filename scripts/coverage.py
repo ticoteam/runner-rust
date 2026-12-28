@@ -2812,6 +2812,11 @@ supplement("gittests", "tests/managed_restore", "a_release_keeps_unpublished_wor
        "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
 supplement("worktrees", "tests/managed_restore", "a_release_never_aborts_a_merge",
        "a_release_tree_mid_merge_is_kept_and_never_aborted")
+relate("worktrees", "src/supervisor/checkouts/tests",
+       "a_fresh_cleanup_retry_waits_for_idle_and_locks_then_checks_preservation_once",
+       "explicit_cleanup_retry_reaches_preservation_once_despite_local_backoff")
+supplement("worktrees", "src/supervisor/checkouts/retry", "retry_is_per_link_and_caps_at_six_hours",
+           "explicit_cleanup_retry_reaches_preservation_once_despite_local_backoff")
 supplement("worktrees", "src/supervisor/checkouts/tests", "a_release_waits_for_turns_on_its_task_and_not_for_a_chat",
        "a_turn_on_the_removed_task_or_on_a_subtask_of_it_holds_its_removal")
 relate("worktrees", "src/supervisor/checkouts/tests", "a_release_waits_for_turns_on_its_task_and_not_for_a_chat",
