@@ -1,0 +1,17 @@
+# Full runner comparison
+
+Compare one independent full rewrite in each of [Rust](https://github.com/ticoteam/runner-rust), [Blood](https://github.com/ticoteam/runner-blood) and [Rattle](https://github.com/ticoteam/runner-rattle) against [Tico at c4cf6bd113](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs). Use the same public reference, contracts, synthetic workload and model settings. Include the original Rust runner as a separate baseline. Account for all subagents. This is a comparative engineering study with one coordinated team per language.
+
+## What counts as done
+
+Map the reference CLI, manifests, protocol, services, platform behavior and tests to the new implementation. Record the test and outcome for each feature. Support Codex, Claude Code, Antigravity and Pi. Include background jobs, worktrees, process control, session reuse, recovery, streaming, side jobs and optional integrations. Exercise updates with simulated endpoints only. Validate idle, interruption, lease loss, backpressure, crash recovery and concurrent workloads. A passing subset does not establish full parity.
+
+Omit implementation details with no observable use. Keep the old fixed 50 ms pacer as a benchmark reference only. On fresh development installs, omit the obsolete mail data migration and record the upgrade limitation. Preserve active compatibility, cleanup and recovery behavior. Document each proposed removal with caller and test evidence. Report unsupported platforms, external helpers, unproved properties and blocked tests separately.
+
+## Evidence
+
+1. Use a synthetic hub and fake CLIs. Match the recorded event order and outgoing frames under the normalization rules in runner-rs/tests/fixtures/REPLAY.md. Check ordered, lossless, idempotent delivery after failed uploads and restarts. Exercise the 7 CodexReleaseHost and 3 RunnerUpdateDrain schedules against the upstream models using EveryState. Keep broken cases as negative controls.
+2. Replay the upload_pace/streamed.rs workload of 2,000 text deltas per turn at 1, 10 and 30 simultaneous turns. Measure uploads per turn, first text and control latency, throughput, peak RSS, CPU, startup and binary size. Separate simulated time, accelerated throughput and actual elapsed time. Include the cost of any adapters.
+3. Record revision, compiler, flags, worker architecture, cores, memory and cache state. Compare five rounds each of cold and warm CI on matching Tico Cloud workers. Time compiler bootstrap, dependency fetch, clean debug and optimized builds, no-op checks, a behavior edit, incremental builds, proof checks, tests, queue, cache operations and push-to-result separately. Show medians, ranges, billed time and run links. Label skipped work and never count it as a pass.
+4. Record UTC start, first compile, first working turn, parity milestones and finish. Include retries, model time, waits, human interventions, subagent counts and aggregate usage with cache reads, cache writes, uncached input and output separated. Distinguish cumulative agent hours from elapsed time. Mark missing measurements unknown. Report actual cost when available. Summarize diagnostic quality, invented APIs, documentation gaps, rework and qualitative agent experience with examples.
+5. After freezing the baseline have a fresh agent implement configurable upload retry timing with the one-second default preserved. Measure time, tokens and regressions separately. Publish a sanitized results table and reproducible instructions.

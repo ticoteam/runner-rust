@@ -1,0 +1,21 @@
+name: Tico Cloud preflight
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  capacity:
+    if: github.ref == 'refs/heads/main'
+    runs-on: tico-public-8cpu-x64
+    timeout-minutes: 3
+    steps:
+      - name: Record worker capacity without checking out code
+        shell: bash
+        run: |
+          set -eu
+          uname -sm
+          nproc
+          grep '^MemTotal:' /proc/meminfo
+          df -h --output=avail /
+          if grep -qw avx2 /proc/cpuinfo; then echo AVX2; else echo 'No AVX2'; fi
