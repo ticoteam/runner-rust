@@ -69,7 +69,11 @@ impl Checkout {
                 tree.registration()?
             }
         };
-        memory::commit(dir, &admin, run_id).await
+        let recorded = memory::commit(dir, &admin, run_id).await?;
+        if recorded && let Managed::Base(repo) = &self.managed {
+            repo.publish_memory().await?;
+        }
+        Ok(recorded)
     }
 }
 

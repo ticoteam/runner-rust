@@ -1338,6 +1338,57 @@ relate("disk_clean", "tests/disk_cleanup", "cli_lock_on_a_sibling_blocks_removal
        "a_hub_cli_step_on_any_link_in_the_folder_keeps_it")
 
 
+relate("drive", "tests/runner", "a_held_input_returning_after_the_reply_and_stop_is_carried_once",
+       "an_input_read_while_the_turn_ends_is_kept_and_starts_nothing_after_a_stop")
+
+
+settings_checks = "tests/claude_settings"
+claude_settings = "resumed_turn_combines_style_memory_and_summaries_with_environment_window"
+relate("hosts/claude", settings_checks,
+       f"stateless_turn_disables_memory_and_omits_default_style {claude_settings} memory_and_style_are_independent_on_fork",
+       "the_output_style_goes_in_the_one_settings_flag_beside_auto_memory_and_default_adds_none")
+relate("hosts/claude", settings_checks, claude_settings,
+       "auto_memory_is_on_in_the_repository_and_claude_compacts_at_the_turns_compact_at")
+relate("hosts/claude", settings_checks, "compact_at_only_overrides_the_environment_for_positive_counts",
+       "claude_gets_the_compact_at_it_is_given_and_none_when_it_is_given_none")
+relate("hosts/claude", "tests/mcp_launch", "claude_argv_preserves_placeholders_and_obeys_managed_policy",
+       "a_turn_starts_claude_with_its_compact_at")
+relate("hosts/claude", "tests/claude_progress",
+       "progress_precedes_the_early_call_and_never_becomes_the_answer progress_is_scoped_to_adjacent_blocks_on_supported_models",
+       "on_claude_5_1_and_later_the_thinking_before_a_tool_call_shows_as_a_progress_line",
+       "a_call_reported_early_still_follows_the_line_that_introduces_it")
+relate("hosts/claude", "tests/claude_progress",
+       "streamed_call_can_gain_a_label_once_and_never_reopen",
+       "a_call_is_reported_as_the_model_starts_writing_it_and_once_more_only_with_what_its_input_adds")
+relate("hosts/claude", "tests/claude_progress",
+       "thinking_signals_are_empty_and_new_blocks_restart_the_interval",
+       "a_thinking_model_says_it_thinks_at_most_every_few_seconds_and_never_what")
+
+
+pressure_checks = "tests/pressure_recheck"
+wait_ack = "acknowledged_fallback_keeps_its_slot_and_waits_locally"
+stop_ack = "stop_during_acknowledged_cold_start_prevents_a_spawn"
+allocated = "allocated_primary_and_fallback_retry_without_a_memory_wait"
+relate("execute/tests", pressure_checks, f"{wait_ack} {stop_ack}",
+       "acknowledged_unallocated_fallback_waits_only_on_local_memory",
+       "lazy_claude_checks_memory_after_waiting_for_cold_start_until_it_really_spawns")
+relate("execute/tests", pressure_checks,
+       f"{allocated} allocated_primary_and_fallback_keep_their_permit_through_completion",
+       "execute_holds_its_claim_when_memory_rises_after_primary_harness_start",
+       "execute_holds_its_claim_when_memory_rises_after_fallback_harness_start")
+relate("execute/tests", pressure_checks,
+       f"{allocated} pressure_during_grant_releases_the_slot_and_honors_stop",
+       "fallback_start_waits_again_when_pressure_arrives_after_its_grant")
+
+publication_cases = "src/jobs/worktrees/memory/publication/tests"
+relate("gittests", publication_cases, "dirty_memory_retries_a_rejected_push_without_stashing",
+       "a_dirty_checkout_still_catches_up_pushes_its_memory_commit_and_keeps_its_edit")
+relate("gittests", publication_cases, "dirty_catch_up_keeps_an_ignored_file_newly_tracked_by_main",
+       "a_dirty_catch_up_never_overwrites_an_ignored_local_file_the_upstream_now_tracks")
+relate("gittests", publication_cases, "dirty_catch_up_names_staged_paths_and_keeps_both_versions",
+       "a_catch_up_held_by_staged_changes_names_them_and_merges_nothing")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

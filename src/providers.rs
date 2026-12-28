@@ -180,6 +180,9 @@ impl Adapter {
         );
         self.mcp =
             crate::integrations::mcp::Launch::prepare(runtime, &self.settings, lease, home, cmd)?;
+        if self.runtime == Runtime::Claude {
+            self.claude_environment(cmd);
+        }
         Ok(())
     }
 

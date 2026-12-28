@@ -275,7 +275,52 @@ impl Usage {
     }
 }
 
+// Claude uses its own default window unless the turn supplies a positive
+// token count. Keep integer precision before truncating fractional numbers.
+fn compact_window(value: &Value) -> Option<i64> {
+    let tokens = match value {
+        Value::String(raw) => raw.trim().parse().ok()?,
+        Value::Bool(true) => 1,
+        _ => value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|n| n as i64))?,
+    };
+    (tokens > 0).then_some(tokens)
+}
+
 impl Adapter {
+    fn claude_memory_dir(&self) -> Option<&str> {
+        self.settings["memory_dir"]
+            .as_str()
+            .filter(|path| !path.trim().is_empty())
+    }
+
+    pub(super) fn claude_environment(&self, cmd: &mut tokio::process::Command) {
+        const DISABLE_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+        if self.claude_memory_dir().is_some() {
+            cmd.env_remove(DISABLE_MEMORY);
+        } else {
+            cmd.env(DISABLE_MEMORY, "1");
+        }
+        if let Some(tokens) = compact_window(&self.settings["compact_at"]) {
+            cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", tokens.to_string());
+        }
+    }
+
+    // A second --settings would replace the first. Keep the wire order and
+    // spacing stable, with serde handling all escaping of user-supplied text.
+    fn claude_settings(&self) -> String {
+        let mut fields = vec![r#""showThinkingSummaries": true"#.to_owned()];
+        if let Some(dir) = self.claude_memory_dir() {
+            fields.push(format!(r#""autoMemoryDirectory": {}"#, json!(dir)));
+        }
+        let style = self.setting("output_style", "Default");
+        if !style.eq_ignore_ascii_case("default") {
+            fields.push(format!(r#""outputStyle": {}"#, json!(style)));
+        }
+        format!("{{{}}}", fields.join(", "))
+    }
+
     pub(super) fn claude_args(&self) -> Vec<String> {
         let mut args = [
             "-p",
@@ -325,14 +370,7 @@ impl Adapter {
         if self.settings["thinking_display"] == true {
             args.extend(["--thinking-display".into(), "summarized".into()]);
         }
-        let mut flags = json!({"showThinkingSummaries":true});
-        copy_nonempty(&mut flags, "outputStyle", &self.settings["output_style"]);
-        copy_nonempty(
-            &mut flags,
-            "autoMemoryDirectory",
-            &self.settings["memory_dir"],
-        );
-        args.extend(["--settings".into(), flags.to_string()]);
+        args.extend(["--settings".into(), self.claude_settings()]);
         if !self.confirmed
             && let Some(source) = self.settings["fork_from"].as_str()
         {

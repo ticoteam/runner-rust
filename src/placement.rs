@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, sleep, timeout_at},
 };
 use uuid::Uuid;
@@ -202,7 +202,10 @@ impl Claims {
 /// A synthetic Linux reading shared by all the engine's workers. Missing
 /// readings fail open without resetting hysteresis. Never sample the host.
 #[derive(Default)]
-pub struct Pressure(Mutex<Reading>);
+pub struct Pressure {
+    reading: Mutex<Reading>,
+    recovered: Notify,
+}
 
 #[derive(Default)]
 struct Reading {
@@ -213,7 +216,8 @@ struct Reading {
 
 impl Pressure {
     pub fn sample(&self, reading: MemoryReading) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.reading.lock().unwrap();
+        let held = state.waiting.is_some();
         let memory = reading.mem_pct.filter(|v| v.is_finite());
         let psi = reading.psi_some10.filter(|v| v.is_finite());
         if let Some(value) = memory {
@@ -227,10 +231,13 @@ impl Pressure {
         } else {
             None
         };
+        if held && state.waiting.is_none() {
+            self.recovered.notify_waiters();
+        }
     }
 
     pub fn waiting(&self) -> Option<u8> {
-        self.0.lock().unwrap().waiting
+        self.reading.lock().unwrap().waiting
     }
 }
 
@@ -281,20 +288,41 @@ impl Start {
         Ok(())
     }
 
-    async fn report_wait(&self, hub: &Hub, path: &str, percent: u8) -> Result<()> {
-        if self.managed {
-            let waiting = json!({"waiting":format!("computer busy: memory {percent}%")});
-            match hub.post(path, &waiting, "").await {
-                Err(e) if e.downcast_ref::<Refusal>().is_some_and(|r| r.status == 422) => {
-                    hub.post(path, &json!({"waiting":"pre-start requirements"}), "")
-                        .await?;
-                }
-                other => {
-                    other?;
-                }
+    /// Acknowledgement already consumed the grant. A delayed first spawn
+    /// (including a replacement for a failed spawn) retains its running slot.
+    pub(crate) async fn ready_after_ack(
+        &self,
+        pressure: &Pressure,
+        control: &mut watch::Receiver<Control>,
+    ) -> bool {
+        loop {
+            let recovered = pressure.recovered.notified();
+            if *control.borrow() != Control::Run {
+                return false;
+            }
+            if self.allocated || pressure.waiting().is_none() {
+                return true;
+            }
+            tokio::select! {
+                _ = control.wait_for(|v| *v != Control::Run) => return false,
+                _ = recovered => (),
             }
         }
-        Ok(())
+    }
+
+    async fn report_wait(&self, hub: &Hub, path: &str, percent: u8) -> Result<bool> {
+        if !self.managed {
+            return Ok(true);
+        }
+        let waiting = json!({"waiting":format!("computer busy: memory {percent}%")});
+        let reply = match hub.post(path, &waiting, "").await {
+            Err(e) if e.downcast_ref::<Refusal>().is_some_and(|r| r.status == 422) => {
+                hub.post(path, &json!({"waiting":"pre-start requirements"}), "")
+                    .await?
+            }
+            other => other?,
+        };
+        Ok(reply["stop"] != true)
     }
 
     pub async fn acquire(
@@ -310,7 +338,9 @@ impl Start {
             }
             if let Some(pct) = engine.pressure.waiting().filter(|_| !self.allocated) {
                 self.release();
-                self.report_wait(&engine.hub, &path, pct).await?;
+                if !self.report_wait(&engine.hub, &path, pct).await? {
+                    return Ok(false);
+                }
             } else {
                 if self.slot.is_none() {
                     self.slot = Some(tokio::select! {
@@ -336,6 +366,11 @@ impl Start {
                 }
                 if place.reserved {
                     self.grant = Some(sent);
+                    // Pressure can change while the hub is deciding. Give
+                    // the place back before permitting a first allocation.
+                    if !self.allocated && engine.pressure.waiting().is_some() {
+                        continue;
+                    }
                     return Ok(true);
                 }
                 self.release();

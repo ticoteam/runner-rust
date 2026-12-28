@@ -1,5 +1,7 @@
 # Task checkout preservation
 
+This record covers the original local commit and explicit task operations. Subsequent [managed main checkout publication](dirty_catchup.md) adds a file-only push and one retry after a stale push. Linked task publication remains unchanged.
+
 The reference for this slice is [gittests.rs lines 816–1900 at c4cf6bd113](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L816-L1900). All examples use temporary sealed Git fixtures. They need no account, installed runner or external Git server.
 
 ## Behavior

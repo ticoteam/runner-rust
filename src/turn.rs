@@ -1183,11 +1183,19 @@ impl Engine {
                         return self.unstarted(id, &control).await;
                     }
                     acknowledged = true;
-                    if *control.borrow() != Control::Run {
-                        report.outcome = "interrupted";
-                        report.error = Value::Null;
-                        break;
+                }
+                if acknowledged
+                    && !admission
+                        .start
+                        .ready_after_ack(&self.pressure, &mut control)
+                        .await
+                {
+                    report.outcome = "interrupted";
+                    report.error = Value::Null;
+                    if let Control::Stop(reason) = &*control.borrow() {
+                        report.text.clone_from(reason);
                     }
+                    break;
                 }
                 match Worker::launch(&paths, &settings, &relay, self.python_pi, adapter, home) {
                     Ok(worker) => worker,

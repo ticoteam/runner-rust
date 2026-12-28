@@ -134,7 +134,10 @@ async fn claude_argv_preserves_placeholders_and_obeys_managed_policy() -> Result
     for runtime in ["claude", "claude-code"] {
         let mut config = settings(runtime);
         config["thread_id"] = json!("saved");
+        config["compact_at"] = json!(300_000);
         let launch = prepare(home.path(), config.clone(), &hub).await?;
+        assert_eq!(launch.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
+        assert_eq!(launch.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "300000");
         let args = launch.provider.args();
         assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
         let raw = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];

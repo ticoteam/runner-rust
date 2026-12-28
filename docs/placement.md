@@ -32,7 +32,7 @@ The existing runner and pressure suites cover the full worker path for single-sl
 ## Differences and evidence gaps
 
 - Claim capacity uses the supervisor's count of live workers with a two-per-place ceiling while negotiating managed lanes. This is more conservative than the reference when a physical slot is free despite many parked leases. Routine limits still use the existing local permit pool.
-- The shared fixture takes injected memory readings. Host sampling, allocation-specific lazy Claude launch, OS-user contention, and checkout priority under concurrent maintenance are unproved. The synthetic worker launches its provider before the start acknowledgment, including Claude. It reports actual allocation.
+- The shared fixture takes injected memory readings. Cold Claude launches without maintenance wait for start acknowledgement. [Memory rechecks](pressure_recheck.md) cover delayed grants and replacement launches. Host sampling, OS-user contention and checkout priority under concurrent maintenance remain unproved.
 - At cb616bd renewal shared the supervisor runtime. A follow-up adds an independent Tokio worker and client for renewals. Salvage of buffered output after lease loss and contention within the renewal worker remain unproved. Short synthetic leases cap the safety margin at one quarter of the lease. The normal initial and renewed margins are 15 and 10 seconds.
 - The scripts use only disposable state, loopback HTTP and fake identities. No live account, production deployment or external artifact is required.
 

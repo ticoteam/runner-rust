@@ -34,6 +34,8 @@ struct Data {
     pending_renewals: usize,
     refuse_first_post: bool,
     pending_posts: usize,
+    finish_workspace: Option<std::path::PathBuf>,
+    stopped_capture: Option<Value>,
     slow_input_posts: usize,
     input_timed_out: bool,
     delta_during_poll: bool,
@@ -152,6 +154,25 @@ async fn route(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if path == "attempts/stop-held/inputs" {
+        let (workspace, release) = {
+            let mut h = shared.lock().unwrap();
+            h.slow_input_posts += 1;
+            (
+                h.finish_workspace.take().unwrap(),
+                h.release_pending.clone(),
+            )
+        };
+        // Let the provider finish while this request remains outstanding.
+        let mut children = std::fs::read_dir(workspace).unwrap();
+        let folder = children.next().unwrap().unwrap().path();
+        assert!(children.next().is_none());
+        std::fs::write(folder.join(".finish-synthetic-turn"), b"").unwrap();
+        timeout(Duration::from_secs(6), release.notified())
+            .await
+            .expect("stop was not consumed");
+        return Json(json!({"messages":[{"id":"followup","from_actor":"human:test","body":"Also add July."}]})).into_response();
+    }
     if path == "attempts/slow-input/inputs" {
         let delta = {
             let mut h = shared.lock().unwrap();
@@ -339,6 +360,24 @@ async fn route(
                 hub.acks.push(id.to_string());
             }
             json!({})
+        }
+        ["attempts", "stop-held", "capture"] => {
+            assert!(hub.stopped_capture.replace(body).is_none());
+            json!({})
+        }
+        ["attempts", "stop-held", "renew"] => {
+            let stop = hub.events.get("stop-held").is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["kind"] == "message" && row["payload"]["final"] == true)
+            });
+            if stop {
+                hub.pending_renewals += 1;
+                // The second renewal proves the first stop reply was processed.
+                if hub.pending_renewals == 2 {
+                    hub.release_pending.notify_one();
+                }
+            }
+            json!({"lease_seconds":1.5,"stop":stop})
         }
         ["attempts", "lease-pending", "renew"] => {
             if hub.saved.contains_key("complete:lease-pending") {
@@ -1684,6 +1723,50 @@ async fn a_held_inputs_request_cannot_block_the_first_provider_delta() -> Result
     assert!(hub.delta_during_poll);
     assert!(!hub.input_timed_out);
     assert_eq!(hub.saved["complete:slow-input"]["text"], "Synthetic reply");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_input_returning_after_the_reply_and_stop_is_carried_once() -> Result<()> {
+    let mut row = attempt("stop-held", "codex", "buffered-finish");
+    row["lease_seconds"] = json!(1.5);
+    row["config"]["capture_stream"] = json!("on");
+    let fixture = Fixture::new(vec![row]).await?;
+    let state = fixture.root.path().join("runner-state");
+    fixture.hub.lock().unwrap().finish_workspace = Some(state.join("work"));
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    assert_eq!(hub.slow_input_posts, 1);
+    assert!(hub.pending_renewals >= 2);
+    assert!(hub.acks.is_empty());
+    let body = &hub.saved["complete:stop-held"];
+    assert_eq!(body["text"], "Synthetic reply");
+    assert_eq!(body["outcome"], "interrupted");
+    assert_eq!(body["undelivered"], json!(["followup"]));
+    let capture = hub.stopped_capture.as_ref().unwrap();
+    assert_eq!(capture["truncated"], false);
+    let frames: Vec<_> = capture["frames"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<_, _>>()?;
+    let calls: Vec<_> = frames
+        .iter()
+        .filter(|row| row["dir"] == "out")
+        .filter_map(|row| row["frame"]["method"].as_str())
+        .filter(|method| method.starts_with("turn/"))
+        .collect();
+    assert_eq!(calls, ["turn/start"]);
+    let db = rusqlite::Connection::open_with_flags(
+        state.join("runner.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (phase, stored): (String, String) = db.query_row(
+        "SELECT inputs.phase, attempts.completion FROM inputs JOIN attempts ON attempts.id=inputs.attempt_id WHERE attempts.id='stop-held' AND inputs.message_id='followup'",
+        [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!(phase, "carried");
+    assert_eq!(serde_json::from_str::<Value>(&stored)?, *body);
     Ok(())
 }
 

@@ -1,11 +1,12 @@
 //! Commit only the two documented memory folders in a sealed fixture.
-use super::{Tree, git, inside, other_operation, revision};
+use super::{Repository, Tree, git, inside, other_operation, revision};
 use crate::jobs::process::git_with_index;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs::File, io, path::Path};
 use tempfile::TempPath;
 
+mod publication;
 #[cfg(test)]
 mod tests;
 
@@ -135,64 +136,77 @@ impl Tree {
         if self.repo.ancestor(&incoming, &head).await? {
             return Ok(());
         }
-        let staged = git(
-            &self.dir,
-            &["diff", "--cached", "--name-only", "--no-renames"],
-        )
-        .await?;
-        ensure!(staged.is_empty(), "staged changes block catch-up: {staged}");
-
-        // Resolve divergence in the object store. A conflict never installs
-        // markers or an unmerged index in the active task checkout.
-        let target = if self.repo.ancestor(&head, &incoming).await? {
-            incoming
-        } else {
-            let tree = git(&self.dir, &["merge-tree", "--write-tree", &head, &incoming]).await?;
-            git(
-                &self.dir,
-                &[
-                    "commit-tree",
-                    revision(&tree)?,
-                    "-p",
-                    &head,
-                    "-p",
-                    &incoming,
-                    "-m",
-                    "Merge synthetic source changes",
-                ],
-            )
-            .await?
-        };
-        // Include ignored files in this check. A new tracked directory can
-        // collide with an untracked file at any component of its name.
-        let local = self.paths(&["ls-files", "--others", "-z"]).await?;
-        let changed = self
-            .paths(&["diff", "--name-only", "--no-renames", "-z", &head, &target])
-            .await?;
-        for name in changed {
-            let prefix = format!("{name}/");
-            let below = local
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|path| path.starts_with(&prefix));
-            let above = Path::new(&name)
-                .ancestors()
-                .filter_map(Path::to_str)
-                .any(|path| local.contains(path));
-            ensure!(!above && !below, "local file blocks catch-up");
-        }
+        let target = prepare_update(&self.repo, &self.dir, &head, incoming).await?;
         ensure!(self.verify().await? == head, "task branch changed");
         available(&self.registration()?)?;
+        apply_update(&self.dir, &target).await
+    }
+}
+
+async fn prepare_update(
+    repo: &Repository,
+    dir: &Path,
+    head: &str,
+    incoming: String,
+) -> Result<String> {
+    let staged = git(dir, &["diff", "--cached", "--name-only", "--no-renames"]).await?;
+    ensure!(staged.is_empty(), "staged changes block catch-up: {staged}");
+
+    // Resolve divergence in the object store. A conflict never installs
+    // markers or an unmerged index in the active checkout.
+    let target = if repo.ancestor(head, &incoming).await? {
+        incoming
+    } else {
+        let tree = git(dir, &["merge-tree", "--write-tree", head, &incoming]).await?;
         git(
-            &self.dir,
+            dir,
             &[
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                revision(&target)?,
+                "commit-tree",
+                revision(&tree)?,
+                "-p",
+                head,
+                "-p",
+                &incoming,
+                "-m",
+                "Merge synthetic source changes",
             ],
         )
-        .await?;
-        Ok(())
+        .await?
+    };
+    // Include ignored files in this check. A new tracked directory can
+    // collide with an untracked file at any component of its name.
+    let local = git(dir, &["ls-files", "--others", "-z"]).await?;
+    let local: BTreeSet<_> = local.split_terminator('\0').map(str::to_owned).collect();
+    let changed = git(
+        dir,
+        &["diff", "--name-only", "--no-renames", "-z", head, &target],
+    )
+    .await?;
+    for name in changed.split_terminator('\0') {
+        let prefix = format!("{name}/");
+        let below = local
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&prefix));
+        let above = Path::new(name)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|path| local.contains(path));
+        ensure!(!above && !below, "local file blocks catch-up: {name}");
     }
+    Ok(target)
+}
+
+async fn apply_update(dir: &Path, target: &str) -> Result<()> {
+    git(
+        dir,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            revision(target)?,
+        ],
+    )
+    .await?;
+    Ok(())
 }

@@ -135,12 +135,17 @@ impl Fixture {
         Ok((plan.report, head))
     }
 
+    pub(crate) async fn publish(&self, head: &str) -> Result<()> {
+        self.repo.publish_main(head).await
+    }
+}
+
+impl Repository {
     /// The fixture source is a normal working copy. Fetch the exact commit
     /// into it, then fast-forward a clean main branch under the repository lock.
-    pub(crate) async fn publish(&self, head: &str) -> Result<()> {
-        let repo = &self.repo;
-        repo.verify()?;
-        let source = &repo.source;
+    pub(super) async fn publish_main(&self, head: &str) -> Result<()> {
+        self.verify()?;
+        let source = &self.source;
         main_branch(source).await?;
         ensure!(
             git(source, &["status", "--porcelain", "--ignored", "-z"])
@@ -149,8 +154,8 @@ impl Fixture {
             "source has local work"
         );
         ensure!(
-            repo.ancestor(revision(head)?, "refs/heads/main").await?,
-            "refresh no longer on main"
+            self.ancestor(revision(head)?, "refs/heads/main").await?,
+            "commit no longer on main"
         );
         git(
             source,
@@ -158,7 +163,7 @@ impl Fixture {
                 "fetch",
                 "--no-tags",
                 "--no-write-fetch-head",
-                text(&repo.base)?,
+                text(&self.base)?,
                 head,
             ],
         )
@@ -168,12 +173,12 @@ impl Fixture {
             &["merge", "--ff-only", "--no-overwrite-ignore", head],
         )
         .await?;
-        repo.sync().await?;
-        let upstream = repo
+        self.sync().await?;
+        let upstream = self
             .resolve("refs/remotes/origin/main")
             .await?
             .context("missing synchronized fixture")?;
-        ensure!(repo.ancestor(head, &upstream).await?, "refresh unpublished");
+        ensure!(self.ancestor(head, &upstream).await?, "commit unpublished");
         Ok(())
     }
 }
