@@ -183,7 +183,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn count(store: &Store) -> Result<usize> {
+    fn count(store: &Store) -> Result<i64> {
         Ok(open(&store.0)?.query_row(
             "SELECT count(*) FROM attempts WHERE phase IN ('claimed','running')",
             [],

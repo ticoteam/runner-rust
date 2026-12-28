@@ -11,7 +11,7 @@ All times UTC on 2026-12-28 unless stated. The reference is [Tico c4cf6bd113](ht
 | 11:21 | [Second checkpoint](https://github.com/ticoteam/runner-rust/actions/runs/52284421424) at 27976e8. Chose an append-only journal with an in-flight range recorded before HTTP, a bounded queue and an independent per-attempt lock. The SSE reader retains only complete cursors. | Dependency resolution was offline. Replaced the initial YAML dependency with yaml-rust2 so quoted and unquoted scalars can follow the legacy YAML rules. CI reads the pinned current and retained wire fixtures and harness TOML, without installing any CLI. |
 | 11:21:44 | Goal meter showed 386,877 tokens and 472 seconds. | Snapshot of the goal counter. Inclusion of all agent usage, cache reads, cache writes, uncached input, output, model time, cost and cumulative agent hours unknown. |
 
-## Open work
+## Work planned at the first checkpoint
 
 Connect the child-process driver to claims, renewals, completion recovery, session fences, side services and development-only integrations. Verify each provider and normalized replay. Freeze the functional baseline before the independently measured retry change. Track skipped checks and unverified behavior separately from passing evidence.
 
