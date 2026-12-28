@@ -4,7 +4,7 @@ The [pinned capability list](https://github.com/ticoteam/tico/blob/c4cf6bd11319f
 
 ## Evidence to collect
 
-All three tests are **pending hosted verification** at handoff. Use the coordinated trusted public GitHub Actions run and its revision for outcomes. No local compilation, tests or formatting were run.
+All three tests passed at [919fcdc](https://github.com/ticoteam/runner-rust/actions/runs/52316571136). Use the coordinated trusted public GitHub Actions run and its revision for outcomes. No local compilation, tests or formatting were run.
 
 | Test | Contract and observations |
 | --- | --- |

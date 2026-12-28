@@ -6,13 +6,16 @@ use tokio::time::{Instant, timeout};
 
 /// Only synthetic subscriptions and captured fixture replies are accepted.
 /// The provider gets no credentials, executable path, environment or tools.
-pub fn rewrite_result(job: &Value) -> Option<String> {
+pub(super) fn valid_rewrite(job: &Value) -> Option<&str> {
     let sub = &job["subscription"];
     if sub["synthetic"] != true
-        || sub
-            .as_object()?
-            .keys()
-            .any(|key| !matches!(key.as_str(), "synthetic" | "runtime" | "id" | "kind"))
+        || sub.as_object()?.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "synthetic" | "runtime" | "id" | "kind" | "billing"
+            )
+        })
+        || (!sub["billing"].is_null() && sub["billing"] != "subscription")
     {
         return None;
     }
@@ -32,7 +35,8 @@ pub fn rewrite_result(job: &Value) -> Option<String> {
         return None;
     }
     serde_json::from_str::<Value>(source).ok()?;
-    let valid = match string(&sub["runtime"]) {
+    let runtime = string(&sub["runtime"]);
+    let valid = match runtime {
         "codex" => ["gpt-", "codex-", "o1-", "o3-", "o4-"]
             .iter()
             .any(|p| model.starts_with(*p)),
@@ -40,9 +44,16 @@ pub fn rewrite_result(job: &Value) -> Option<String> {
         "claude" => model.starts_with("claude-"),
         _ => false,
     };
-    let reply = &job["synthetic_reply"];
-    if !valid
-        || reply["type"] != "result"
+    valid.then_some(runtime)
+}
+
+pub fn rewrite_result(job: &Value) -> Option<String> {
+    valid_rewrite(job)?;
+    claude_result(&job["synthetic_reply"])
+}
+
+pub(super) fn claude_result(reply: &Value) -> Option<String> {
+    if reply["type"] != "result"
         || reply["subtype"] != "success"
         || reply.get("is_error").is_some_and(|e| *e != false)
         || !reply["api_error_status"].is_null()

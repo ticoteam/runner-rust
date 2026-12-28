@@ -1,4 +1,5 @@
 //! Local-only compute jobs and Git fixtures for the synthetic hub.
+mod burst;
 mod process;
 mod repositories;
 mod side;

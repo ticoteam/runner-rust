@@ -11,6 +11,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
         return Ok(());
     }
     let mut thread = Uuid::new_v4().to_string();
+    if matches!(runtime, "claude" | "claude-code") && case == "plan-resume" {
+        // The adapter puts its own session last, after any parent fork ID.
+        let args: Vec<_> = std::env::args().skip(4).collect();
+        let target = args
+            .windows(2)
+            .rev()
+            .find(|pair| matches!(pair[0].as_str(), "--session-id" | "--resume"))
+            .ok_or_else(|| anyhow::anyhow!("missing Claude fixture session"))?;
+        thread = Uuid::parse_str(&target[1])?.to_string();
+    }
     let mut turn = String::new();
     let mut pi_round = 0;
     let mut busy_round = 0;

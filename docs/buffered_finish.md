@@ -14,10 +14,10 @@ The prior rewrite cancelled the whole attempt on a renewal loss, ignored input p
 
 | Test | Additional observations | Hosted outcome |
 | --- | --- | --- |
-| `refused_renewal_keeps_the_answer_without_more_goal_or_input_reads` | An active goal was read before renewal loss. One final message and the completed reply survive. | Pending |
-| `refused_inputs_stop_polling_and_renewal_while_output_drains` | The input poll loses the lease before the next renewal. The reply still completes. | Pending |
-| `refused_goal_read_keeps_the_answer` | A stale goal monitor response starts the same bounded read. | Pending |
-| `partial_output_alone_expires_and_reports_the_loss` | No marker is released. The hub receives an expiry diagnostic, no final message and an interrupted completion with empty text after at least ten seconds. The test bounds the process wait at sixteen seconds after refusal. | Pending |
+| `refused_renewal_keeps_the_answer_without_more_goal_or_input_reads` | An active goal was read before renewal loss. One final message and the completed reply survive. | [Passed](https://github.com/ticoteam/runner-rust/actions/runs/52315989421) |
+| `refused_inputs_stop_polling_and_renewal_while_output_drains` | The input poll loses the lease before the next renewal. The reply still completes. | [Passed](https://github.com/ticoteam/runner-rust/actions/runs/52315989421) |
+| `refused_goal_read_keeps_the_answer` | A stale goal monitor response starts the same bounded read. | [Passed](https://github.com/ticoteam/runner-rust/actions/runs/52315989421) |
+| `partial_output_alone_expires_and_reports_the_loss` | No marker is released. The hub receives an expiry diagnostic, no final message and an interrupted completion with empty text after at least ten seconds. The test bounds the process wait at sixteen seconds after refusal. | [Passed](https://github.com/ticoteam/runner-rust/actions/runs/52315989421) |
 
 Run `cargo test --locked --test buffered_finish` on a trusted public GitHub-hosted worker through the coordinated workflow. These are real elapsed-time checks. They use synthetic traffic and exercise the rewrite only.
 

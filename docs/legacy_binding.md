@@ -8,7 +8,7 @@ The rewrite's binding includes more information than the old row. A digest in `c
 
 ## Evidence
 
-The following cases in [legacy_binding.rs](../tests/legacy_binding.rs) use disposable SQLite fixtures and synthetic identifiers. All seven await hosted verification at handoff.
+The following cases in [legacy_binding.rs](../tests/legacy_binding.rs) use disposable SQLite fixtures and synthetic identifiers. All seven passed at [7d84b67](https://github.com/ticoteam/runner-rust/actions/runs/52315989421).
 
 | Test | Property |
 | --- | --- |

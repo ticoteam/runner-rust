@@ -59,6 +59,7 @@ struct Data {
     start_bodies: Vec<Value>,
     places: Vec<Value>,
     offer_probe: bool,
+    computer: bool,
     beats: Vec<Value>,
     reject_indices: bool,
     claim_seen: Arc<tokio::sync::Notify>,
@@ -418,6 +419,9 @@ impl Fixture {
         let app = Router::new()
             .route("/api/v2/{*path}", post(route))
             .route("/api/v2/attempts/lease-pending/complete",post(held_result))
+            .route("/api/v2/config",get(|State(shared):State<Shared>|async move {
+                Json(json!({"computer_logins_v1":shared.lock().unwrap().computer}))
+            }))
             .route("/api/v2/runner-logins",get(||async {
                 Json(json!({"logins":[{"id":"fixture-login","runtime":"codex","kind":"sign_out"}]}))
             }))
@@ -1738,10 +1742,12 @@ async fn heartbeat_offers_follow_managed_features_in_wire_order() -> Result<()> 
             "make_page",
             "fork_session_v1",
             "fresh_session_v1",
+            "plan_switch_resume_v1",
             "voice_sessions_v1",
             "push_hints_v1",
             "voice_inputs_v1",
             "relay_hints_v1",
+            "burst_preparation_v1",
         ]);
         if cfg!(target_os = "linux") {
             names.push("compute_jobs_v1");
@@ -1786,6 +1792,49 @@ async fn allocation_is_reported_at_the_provider_boundary() -> Result<()> {
             );
         }
         assert_eq!(hub.saved["complete:wait"]["outcome"], "completed");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn computer_login_needs_server_and_every_live_assignment() -> Result<()> {
+    for (server, mixed) in [(false, false), (true, true), (true, false)] {
+        let agreed = server && !mixed;
+        let mut row = attempt("computer", "codex", "ok");
+        row["profile"] = json!("absent");
+        row["computer_logins_v1"] = json!(agreed);
+        let f = Fixture::new(vec![row]).await?;
+        let mut config = Config::open(&f.root.path().join("runner.json"))?;
+        let mut profile = runner_rust::state::Profile::default();
+        profile.runtimes.insert("codex".into(), true);
+        config.profiles.insert("own".into(), profile);
+        config.default_profile = Some("own".into());
+        config.save()?;
+        {
+            let mut hub = f.hub.lock().unwrap();
+            hub.computer = server;
+            hub.assignments = Some(json!([
+                {"bot":"old","state":"archived"},
+                {"bot":"ops","computer_logins_v1":false},
+                {"bot":"ops","config":{"runtime":"codex"},"computer_logins_v1":true},
+                {"bot":"other","config":{"runtime":"codex"},"computer_logins_v1":!mixed}
+            ]));
+        }
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        let first = &hub.beats[0];
+        let offers = first["capabilities"].as_array().unwrap();
+        assert_eq!(offers.contains(&json!("computer_logins_v1")), agreed);
+        assert_eq!(
+            first["readiness"]["computer_profile"].as_str(),
+            agreed.then_some("own")
+        );
+        assert!(first["readiness"]["bots"].get("old").is_none());
+        assert_eq!(hub.starts.len(), usize::from(agreed));
+        assert_eq!(
+            hub.saved["complete:computer"]["outcome"],
+            if agreed { "completed" } else { "interrupted" }
+        );
     }
     Ok(())
 }

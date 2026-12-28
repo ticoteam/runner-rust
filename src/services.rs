@@ -1,5 +1,6 @@
 //! Services consume synthetic assignments and a loopback-only Hub.
 //! Only fixed fixture operations are performed on this machine.
+pub mod inbox;
 mod prompts;
 mod skills;
 mod watchers;
@@ -340,7 +341,7 @@ impl Services {
             );
         }
         let end = self.searches.observe(assignments);
-        let rewrites = if assignments["inbox_rewrites"] == true {
+        let rewrites = if self.workers.is_none() && assignments["inbox_rewrites"] == true {
             drain_rewrites(&self.hub).await?
         } else {
             0

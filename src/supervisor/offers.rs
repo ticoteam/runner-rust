@@ -7,51 +7,69 @@ enum Gate {
     Base,
     Logins,
     Linux,
+    Inbox,
+    Computer,
     Burst,
 }
 use Gate::*;
 
 // Keep the two orders together. Lower rollback ranks go first.
 const OFFERS: &[(&str, Gate, i8)] = &[
-    ("task_lanes_v2", Base, 22),
-    ("session_roots_v1", Base, 21),
-    ("task_goals_v1", Base, 20),
-    ("capacity_continue_v1", Base, 15),
-    ("source_continue_v1", Base, 16),
-    ("model_sign_out_v1", Logins, 19),
-    ("model_remove_v1", Logins, 18),
-    ("model_connect_v1", Logins, 17),
-    ("turns_at_once_v1", Base, 14),
-    ("private_lanes_v1", Base, 13),
-    ("model_subscriptions_v1", Base, 12),
-    ("model_subscription_activation_v1", Base, 11),
-    ("threads_v1", Base, 10),
-    ("harness_allocation_v1", Base, 9),
-    ("make_page", Base, 8),
-    ("fork_session_v1", Base, 7),
-    ("fresh_session_v1", Base, 6),
-    ("voice_sessions_v1", Base, 4),
-    ("push_hints_v1", Base, 3),
-    ("voice_inputs_v1", Base, 2),
-    ("relay_hints_v1", Base, 1),
-    ("compute_jobs_v1", Linux, 0),
-    ("plan_usage_v1", Base, 5),
-    ("burst_lease_v1", Burst, -1),
+    ("task_lanes_v2", Base, 41),
+    ("session_roots_v1", Base, 40),
+    ("task_goals_v1", Base, 39),
+    ("capacity_continue_v1", Base, 32),
+    ("source_continue_v1", Base, 33),
+    ("model_sign_out_v1", Logins, 36),
+    ("model_remove_v1", Logins, 35),
+    ("model_connect_v1", Logins, 34),
+    ("turns_at_once_v1", Base, 31),
+    ("private_lanes_v1", Base, 30),
+    ("model_subscriptions_v1", Base, 29),
+    ("inbox_rewrites_v1", Inbox, 5),
+    ("inbox_rewrites_v2", Inbox, 4),
+    ("model_subscription_activation_v1", Base, 27),
+    ("threads_v1", Base, 26),
+    ("harness_allocation_v1", Base, 25),
+    ("make_page", Base, 24),
+    ("fork_session_v1", Base, 22),
+    ("fresh_session_v1", Base, 21),
+    ("plan_switch_resume_v1", Base, 18),
+    ("voice_sessions_v1", Base, 17),
+    ("push_hints_v1", Base, 16),
+    ("voice_inputs_v1", Base, 14),
+    ("relay_hints_v1", Base, 13),
+    ("burst_preparation_v1", Base, 7),
+    ("compute_jobs_v1", Linux, 3),
+    ("plan_usage_v1", Base, 20),
+    ("computer_logins_v1", Computer, 37),
+    ("burst_lease_v1", Burst, 1),
 ];
 
-pub(super) fn advertised(logins: bool, burst: bool) -> Vec<&'static str> {
-    OFFERS
-        .iter()
-        .filter_map(|&(name, gate, _)| {
-            match gate {
-                Base => true,
-                Linux => cfg!(target_os = "linux"),
-                Logins => logins,
-                Burst => burst,
-            }
-            .then_some(name)
-        })
-        .collect()
+pub(super) struct Enabled {
+    pub logins: bool,
+    pub inbox: bool,
+    pub computer: bool,
+    pub burst: bool,
+}
+
+impl Enabled {
+    pub fn advertised(&self) -> Vec<&'static str> {
+        OFFERS
+            .iter()
+            .filter_map(|&(name, gate, _)| {
+                match gate {
+                    Base => true,
+                    Linux => cfg!(target_os = "linux"),
+                    Logins => self.logins,
+                    Inbox => self.inbox,
+                    Computer => self.computer,
+                    Burst => self.burst,
+                }
+                .then_some(name)
+            })
+            .collect()
+    }
 }
 
 pub(super) fn newest(sent: &Value) -> Option<&Value> {
@@ -61,4 +79,57 @@ pub(super) fn newest(sent: &Value) -> Option<&Value> {
         .filter_map(|&(name, _, rank)| sent.iter().find(|v| *v == name).map(|v| (rank, v)))
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, value)| value)
+}
+
+/// Read only the handshake bit. A fresh missing or malformed config never
+/// grants a new profile selection. Reprobe on an SSE config hint.
+#[derive(Default)]
+pub(super) struct ComputerLogin {
+    supported: bool,
+    next: Option<tokio::time::Instant>,
+}
+
+impl ComputerLogin {
+    pub fn refresh(&mut self) {
+        self.next = None;
+    }
+
+    pub async fn allowed(&mut self, hub: &crate::hub::Hub, rows: &Value) -> bool {
+        let now = tokio::time::Instant::now();
+        if self.next.is_none_or(|next| now >= next) {
+            self.supported = hub
+                .get("config")
+                .await
+                .is_ok_and(|value| value["computer_logins_v1"] == true);
+            self.next = Some(now + std::time::Duration::from_secs(60));
+        }
+        self.supported
+            && rows
+                .get("assignments")
+                .unwrap_or(rows)
+                .as_array()
+                .is_some_and(|list| list.iter().all(|row| row["computer_logins_v1"] == true))
+    }
+}
+
+/// Keep the final live entry per bot. Archived repositories must not
+/// trigger checkout setup, readiness or background maintenance.
+pub(super) fn candidates(mut response: Value) -> Value {
+    let rows = if response.is_object() {
+        &mut response["assignments"]
+    } else {
+        &mut response
+    };
+    if let Some(rows) = rows.as_array_mut() {
+        let mut by_bot = std::collections::BTreeMap::new();
+        for row in rows.drain(..) {
+            if row["state"] != "archived"
+                && let Some(name) = row["bot"].as_str()
+            {
+                by_bot.insert(name.to_owned(), row);
+            }
+        }
+        rows.extend(by_bot.into_values());
+    }
+    response
 }

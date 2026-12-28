@@ -183,6 +183,9 @@ fn database(store: &Store) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS prompts(
            slot TEXT PRIMARY KEY REFERENCES bindings(slot) ON DELETE CASCADE,
            digests TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS claude_plans(
+           slot TEXT PRIMARY KEY REFERENCES bindings(slot) ON DELETE CASCADE,
+           account TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS by_room ON bindings(room);
          CREATE INDEX IF NOT EXISTS by_attempt ON bindings(owner);",
     )?;
@@ -266,22 +269,52 @@ fn pi_slot(
         }
     }
     if let Some(old) = candidate {
-        // The existing prompts foreign key has no ON UPDATE action. Defer
-        // its check until both rows have moved in this same transaction.
-        tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
-        ensure!(
-            tx.execute(
-                "UPDATE bindings SET slot=?1 WHERE slot=?2 AND owner IS NULL",
-                params![canonical, old],
-            )? == 1,
-            "session is still in use"
-        );
-        tx.execute(
-            "UPDATE prompts SET slot=?1 WHERE slot=?2",
-            params![canonical, old],
-        )?;
+        move_slot(tx, &old, &canonical)?;
     }
     Ok(canonical)
+}
+
+fn move_slot(tx: &Connection, old: &str, canonical: &str) -> Result<()> {
+    // The existing prompts foreign key has no ON UPDATE action. Defer
+    // its check until both rows have moved in this same transaction.
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
+    ensure!(
+        tx.execute(
+            "UPDATE bindings SET slot=?1 WHERE slot=?2 AND owner IS NULL",
+            params![canonical, old],
+        )? == 1,
+        "session is still in use"
+    );
+    tx.execute(
+        "UPDATE prompts SET slot=?1 WHERE slot=?2",
+        params![canonical, old],
+    )?;
+    Ok(())
+}
+
+// Only the selected Claude grant may vary. Keep the full account digest
+// for process isolation and for looking up this plan's pre-switch binding.
+fn shared_claude_session(binding: &Value, settings: &Value) -> Option<(String, bool)> {
+    if !matches!(text(&settings["runtime"]), "claude" | "claude-code")
+        || settings["source"] != "subscription"
+        || text(&settings["subscription"]).is_empty()
+    {
+        return None;
+    }
+    let mut room = binding.clone();
+    let mut grants = room["subscriptions"]
+        .as_array_mut()?
+        .iter_mut()
+        .filter(|grant| grant["runtime"] == "claude");
+    let selected = grants.next()?;
+    if selected["id"] != settings["subscription"] || grants.next().is_some() {
+        return None;
+    }
+    let revision_known = selected["revision"].is_u64();
+    *selected = json!({"runtime":"claude"});
+    let mut shared = settings.clone();
+    shared["subscription"] = Value::Null;
+    Some((state::session(&room, &shared), revision_known))
 }
 
 #[derive(Default)]
@@ -414,7 +447,32 @@ impl Plan {
         // result. Leave eligible legacy history for the next ordinary turn.
         let preserve_legacy = release && prior.is_some() && !reset;
         let mut persist = !scope.disposable && !preserve_legacy;
-        let slot = if side {
+        let mut claude_account = None;
+        let slot = if persist
+            && let Some((session, revision_known)) = shared_claude_session(&binding, settings)
+        {
+            let shared = slot_for(session);
+            let own = slot_for(state::session(&binding, settings));
+            // Older synthetic runners stored one slot per plan. Never
+            // guess another plan's old slot or replace a shared history.
+            if !side
+                && scope.fence.unwrap_or_default() == 0
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bindings WHERE slot=?1)
+                     AND NOT EXISTS(SELECT 1 FROM bindings WHERE slot=?2)",
+                    params![own, shared],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                if release {
+                    persist = false;
+                } else {
+                    move_slot(&tx, &own, &shared)?;
+                }
+            }
+            claude_account = Some((own, revision_known));
+            shared
+        } else if side {
             // Side sessions never retain a process. A source continuation
             // must still match the job's original effort as well as its id.
             slot_for(state::session_with_effort(
@@ -490,11 +548,31 @@ impl Plan {
             return Err(LostThread.into());
         }
         if persist {
+            // A Claude thread survives a change of payer. Its worker and
+            // synthetic HOME do not. Rotate even on A -> B -> A so a stale
+            // worker cannot continue from before B's turn. An activation
+            // without a revision gives us no proof of process identity.
+            if let Some((account, known)) = &claude_account
+                && (!known
+                    || !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM claude_plans WHERE slot=?1 AND account=?2)",
+                        params![slot, account],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            {
+                key = Uuid::new_v4().to_string();
+            }
             tx.execute(
                 "INSERT INTO bindings(slot,room,side,nonce,owner) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(slot) DO UPDATE SET owner=excluded.owner,nonce=excluded.nonce",
                 params![slot, scope.room, side, key, id],
             )?;
+            if let Some((account, _)) = claude_account {
+                tx.execute(
+                    "INSERT OR REPLACE INTO claude_plans(slot,account) VALUES(?1,?2)",
+                    params![slot, account],
+                )?;
+            }
         }
         tx.commit()?;
         let why = if forked {

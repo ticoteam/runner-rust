@@ -1,4 +1,5 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
+mod burst;
 mod heartbeat;
 mod idle;
 mod offers;
@@ -122,6 +123,9 @@ struct Supervisor {
     publications: JoinSet<Result<()>>,
     backlog_pending: bool,
     logins: crate::profiles::Logins,
+    computer: offers::ComputerLogin,
+    inbox: Option<services::inbox::Inbox>,
+    burst: burst::Preparation,
     report_compute: bool,
     disk: Option<crate::disk_cleanup::DiskCleanup>,
     disk_details: bool,
@@ -224,9 +228,14 @@ impl Supervisor {
         forced: bool,
     ) -> Result<()> {
         let hub = &self.engine.hub;
+        let mut full = full;
         self.faults.report(hub).await;
         if let Some(answer) = self.update.poll(hub).await? {
             let features = &answer["features"];
+            if self.burst.configure(features) {
+                full = true;
+                polls.hinted(Instant::now());
+            }
             self.engine.thread_features(features);
             *self.engine.usage_features.lock().unwrap() = crate::meter::Features {
                 usage_requests: features["usage_requests"] == true,
@@ -275,7 +284,8 @@ impl Supervisor {
         });
         let refreshed = if full && let Ok(rows) = hub.get("runners/assignments").await {
             polls.synced(Instant::now());
-            self.assignments = rows;
+            self.assignments = offers::candidates(rows);
+            self.burst.refresh(hub).await;
             true
         } else {
             false
@@ -298,7 +308,13 @@ impl Supervisor {
                 });
             }
         }
-        let mut readiness = services::readiness(&self.assignments);
+        let mut readiness = self.burst.readiness(&self.assignments, &self.jobs).await;
+        let computer =
+            self.computer.allowed(hub, &self.assignments).await && self.burst.computer_logins();
+        if computer {
+            readiness["computer_profile"] =
+                json!(local.default_profile.as_deref().unwrap_or_default());
+        }
         self.engine.catalog.readiness(&mut readiness);
         if let Some(bots) = readiness["bots"].as_object_mut() {
             let assignments = self
@@ -366,16 +382,28 @@ impl Supervisor {
         if self.report_compute {
             readiness["compute"] = work["readiness"]["compute"].clone();
         }
+        if let Some(inbox) = &mut self.inbox {
+            inbox.pause(self.update.draining());
+            if !self.update.draining() {
+                inbox.poll().await;
+            }
+        }
         let updates = self.services.tick(&self.assignments).await?;
         self.engine.integrations.set_screen(local.screen);
         if let Some(screen) = self.engine.integrations.screen_status() {
             readiness["screen"] = screen;
         }
+        let offers = offers::Enabled {
+            logins: logins_enabled,
+            computer,
+            inbox: self.inbox.is_some(),
+            burst: self.clock.burst_managed(),
+        };
         let mut body = json!({"version":"0.5.4","capacity":self.config.capacity,
             "platform":std::env::consts::OS,"readiness":readiness,
             "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
             "profiles":profiles,
-            "capabilities":offers::advertised(logins_enabled, self.clock.burst_managed())});
+            "capabilities":offers.advertised()});
         if self.report_compute {
             body["compute_running"] = work["compute_running"].clone();
         }
@@ -392,6 +420,9 @@ impl Supervisor {
         }
         let actions = if polls.should_post(Instant::now(), full || forced, &body) {
             let actions = self.check_in(body.clone(), updates["more"] == true).await?;
+            if burst::wakes_claim(&body["readiness"]["bots"]) {
+                polls.hinted(Instant::now());
+            }
             polls.posted(Instant::now(), body);
             actions
         } else {
@@ -683,11 +714,18 @@ impl Supervisor {
             if self.closing && !*self.report_shutdown.borrow() {
                 self.report_shutdown.send_replace(true);
                 self.services.cancel_watchers();
+                if let Some(inbox) = &mut self.inbox {
+                    inbox.close();
+                }
                 self.jobs.close(true);
             }
             let busy = !self.active.is_empty()
                 || !self.assigned.is_empty()
                 || self.services.watchers_busy()
+                || self
+                    .inbox
+                    .as_ref()
+                    .is_some_and(services::inbox::Inbox::busy)
                 || self.side.busy()
                 || !self.publications.is_empty()
                 || !self.refreshes.is_empty();
@@ -732,6 +770,8 @@ impl Supervisor {
                     idle=false;
                 },
                 _=self.services.watcher_finished(),if self.services.watchers_busy()=>(),
+                _=self.burst.completed(),if !self.closing=>{heartbeat=Instant::now();force=true;idle=false;},
+                _=async { if let Some(inbox) = &mut self.inbox { inbox.finished().await; } },if self.inbox.as_ref().is_some_and(services::inbox::Inbox::busy)=>(),
                 Some(result)=self.publications.join_next()=>{
                     if result?.is_err() {
                         self.engine.store.flight("files.deferred",json!({}))?;
@@ -786,6 +826,7 @@ impl Supervisor {
                         self.engine.pushed(bots);
                     }
                     self.engine.integrations.notice(&hint).await?;
+                    if hint.channels.contains(&"config") { self.computer.refresh(); }
                     if hint.channels.contains(&"refresh") {self.refresh_due=true;}
                     if hint.channels.contains(&"importers") {self.side.hint();}
                     if hint.channels.contains(&"claim"){
@@ -832,6 +873,11 @@ pub async fn run_with_faults(
     let mut runner = Supervisor {
         faults,
         limit: config.capacity,
+        burst: Default::default(),
+        computer: Default::default(),
+        inbox: (config.integrations["inbox_rewrites"] == true)
+            .then(|| services::inbox::Inbox::new(config.root(), engine.hub.clone()))
+            .transpose()?,
         config,
         engine,
         jobs,

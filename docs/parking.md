@@ -27,7 +27,7 @@ A fresh restore uses a checkout without populated files, writes working and loos
 
 ## Evidence
 
-Hosted targets are `cargo test --locked --test parking` and `cargo test --locked --lib jobs::worktrees::session::tests`. No tests, builds, lint or formatting ran locally. All rows await coordinated hosted results.
+Hosted targets are `cargo test --locked --test parking` and `cargo test --locked --lib jobs::worktrees::session::tests`. All seven passed at [7d84b67](https://github.com/ticoteam/runner-rust/actions/runs/52315989421).
 
 | Reference lines | Synthetic test | Behavior covered |
 | --- | --- | --- |

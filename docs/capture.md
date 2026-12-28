@@ -12,7 +12,7 @@ The [settlement sequence](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd04
 
 ## Evidence
 
-The following tests await trusted hosted Verify on Ubuntu 24.04 x64.
+All four passed in [hosted x64 verification at 7d84b67](https://github.com/ticoteam/runner-rust/actions/runs/52315989421).
 
 | Test | Observation to check |
 | --- | --- |
