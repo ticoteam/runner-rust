@@ -4,8 +4,8 @@ test "${RUNNER_ENVIRONMENT}" = github-hosted
 test "$RUNNER_OS-$RUNNER_ARCH" = Linux-X64
 cd "$(dirname "$0")/.."
 root=$PWD
-test "$(git -C rust rev-parse HEAD)" = 49dc9b140c92899d8d9e3d5d6b7ec0cc1822e458
-test "$(git -C blood rev-parse HEAD)" = 1de93d1d51e129da2cdb754e220086bfc0f010fd
+test "$(git -C rust rev-parse HEAD)" = c10612f597df11025cf7ea3414bdce96b41347b7
+test "$(git -C blood rev-parse HEAD)" = 4c2e391835399b202e399f77e825210274062d54
 if [[ $1 = rust ]]; then
   # The Rust launcher embeds its single synthetic Pi peer at compile time.
   cp common-pi/pi.py rust/tests/fixtures/pi_rpc.py
