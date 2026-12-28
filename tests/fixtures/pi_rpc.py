@@ -41,13 +41,21 @@ def main():
     args = sys.argv[1:]
     assert args[:4] == ["--mode", "rpc", "--provider", "openrouter"]
     assert args[4] == "--model" and args[5] in ("fixture", "synthetic")
-    assert args[6:11] == ["--thinking", "low", "--tools",
+    level = args[7]
+    assert level in ("low", "high", "max")
+    assert args[6:11] == ["--thinking", level, "--tools",
                          "read,bash,edit,write,grep,find,ls,tool_search", "--session-id"]
     assert args[11] and args[12:] == ["--session-dir", ".", "--approve"]
     held = False
     for line in sys.stdin:
         frame = json.loads(line)
         op = frame["type"]
+        if op == "set_thinking_level":
+            assert not held and set(frame) == {"type", "level"}
+            assert frame["level"] in ("low", "high", "max") and frame["level"] != level
+            level = frame["level"]
+            send(type="response", command=op, success=True)
+            continue
         if op == "clear_queue":
             send(type="response", command=op, id=frame.get("id"), success=True)
             continue
@@ -74,6 +82,8 @@ def main():
             send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "Synthetic "})
             continue
         answer = "Synthetic reply"
+        if "fixture-effort" in frame["message"]:
+            answer = f"Synthetic effort {level}"
         if "fixture-history-count" in frame["message"]:
             # A valid-looking message containing invalid UTF-8 must be discarded.
             sys.stdout.buffer.write(b'{"type":"agent_settled","reason":"\xff"}\n')

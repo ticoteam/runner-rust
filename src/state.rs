@@ -173,6 +173,17 @@ impl Store {
     }
 }
 pub fn session(attempt: &Value, config: &Value) -> String {
+    // A retained Pi can change its thinking level in place. Keep the
+    // original key format for all other providers.
+    let effort = if config["runtime"] == "pi" {
+        &Value::Null
+    } else {
+        &config["reasoning_effort"]
+    };
+    session_with_effort(attempt, config, effort)
+}
+
+pub(crate) fn session_with_effort(attempt: &Value, config: &Value, effort: &Value) -> String {
     let scope = json!([
         attempt["bot"],
         attempt["lane"],
@@ -187,7 +198,7 @@ pub fn session(attempt: &Value, config: &Value) -> String {
         config["source"],
         config["subscription"],
         attempt["subscriptions"],
-        config["reasoning_effort"],
+        effort,
         config["synthetic_case"],
         attempt["principal"]
     ]);

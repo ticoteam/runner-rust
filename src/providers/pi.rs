@@ -148,17 +148,30 @@ fn model_error(reason: &str, gateway: bool) -> Value {
 }
 
 impl Adapter {
+    fn pi_level(&self) -> &'static str {
+        match self.effort().to_ascii_lowercase().as_str() {
+            "xhigh" | "max" => "max",
+            "high" => "high",
+            _ => "low",
+        }
+    }
+
+    /// Refresh the next turn's settings on a retained process. Defer writes
+    /// until begin so the driver can gate them with the prompt or compaction.
+    pub fn refresh_pi_effort(&mut self, settings: &Value) {
+        if self.runtime == Runtime::Pi && !self.active() {
+            for key in ["reasoning_effort", "effort"] {
+                self.settings[key] = settings[key].clone();
+            }
+        }
+    }
+
     pub(super) fn pi_args(&self) -> Vec<String> {
         let name = model(self.setting("model", "default"));
         let provider = if name.starts_with("tico-") {
             "tico"
         } else {
             "openrouter"
-        };
-        let effort = match self.effort().to_ascii_lowercase().as_str() {
-            "xhigh" | "max" => "max",
-            "high" => "high",
-            _ => "low",
         };
         let mut args = [
             "--mode",
@@ -168,7 +181,7 @@ impl Adapter {
             "--model",
             &name,
             "--thinking",
-            effort,
+            self.pi_level(),
             "--tools",
             "read,bash,edit,write,grep,find,ls,tool_search",
             "--session-id",
@@ -189,8 +202,15 @@ impl Adapter {
     }
 
     pub(super) fn pi_begin(&mut self, text: &str) {
-        self.connected = true;
         self.emit("status", json!({"state":"active"}));
+        let level = self.pi_level();
+        if self.connected && self.pi_thinking != Some(level) {
+            // Pi accepts this command without an id. Even a refusal is an
+            // unrelated response and cannot confirm or fail the prompt.
+            self.write(json!({"type":"set_thinking_level","level":level}));
+        }
+        self.pi_thinking = Some(level);
+        self.connected = true;
         self.turn.pi.manual = text == "/compact";
         self.pi_send(text);
     }

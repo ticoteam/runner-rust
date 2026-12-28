@@ -948,6 +948,7 @@ impl Engine {
                 && w.skills == skill_dir
                 && w.child.try_wait()?.is_none()
             {
+                w.adapter.refresh_pi_effort(&settings);
                 reused = true;
                 warm.take().unwrap()
             } else {

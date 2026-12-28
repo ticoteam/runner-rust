@@ -1248,3 +1248,40 @@ async fn renewal_spans_unaccepted_completion_and_stops_before_the_next_turn() ->
     assert_eq!(hub.late_renewals, 0);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn retained_interpreter_changes_pi_thinking_before_the_next_prompt() -> Result<()> {
+    let cases = [
+        ("begin", "high", "high"),
+        ("raise", "xhigh", "max"),
+        ("same", "max", "max"),
+        ("lower", "medium", "low"),
+    ];
+    let mut queue = vec![];
+    for (id, effort, _) in cases {
+        let mut row = attempt(id, "pi", "ok");
+        row["lane"] = json!("session");
+        row["config"]["reasoning_effort"] = json!(effort);
+        row["message"]["body"] = json!("fixture-effort");
+        queue.push(row);
+    }
+    let fixture = Fixture::new(queue).await?;
+    let mut config = Config::open(&fixture.root.path().join("runner.json"))?;
+    config.integrations = json!({"python_pi_fixture":true});
+    config.save()?;
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    assert_eq!(hub.start_bodies.len(), cases.len());
+    for (index, (id, _, expected)) in cases.into_iter().enumerate() {
+        let result = &hub.saved[&format!("complete:{id}")];
+        assert_eq!(result["outcome"], "completed");
+        assert_eq!(result["text"], format!("Synthetic effort {expected}"));
+        assert_eq!(result["timings"]["warm"], index != 0);
+        assert_eq!(
+            hub.start_bodies[index]["thread_id"],
+            hub.start_bodies[0]["thread_id"]
+        );
+    }
+    Ok(())
+}

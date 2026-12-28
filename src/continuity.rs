@@ -197,6 +197,71 @@ fn observe(db: &Connection, scope: &Scope) -> Result<bool> {
     Ok(clear)
 }
 
+// Old Pi slots hashed the raw effort string (including "" for the default).
+// Prefer an exact old binding or a unique known candidate. Never guess among
+// several histories or move a reservation that is awaiting settlement.
+fn pi_slot(
+    tx: &rusqlite::Transaction<'_>,
+    canonical: String,
+    required: &str,
+    effort: &str,
+    old_slot: impl Fn(&str) -> String,
+) -> Result<String> {
+    let thread = |slot: &str| {
+        tx.query_row(
+            "SELECT coalesce(thread,'') FROM bindings WHERE slot=?1",
+            [slot],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    };
+    let current = thread(&canonical)?;
+    if current.is_some() && (required.is_empty() || current.as_deref() == Some(required)) {
+        return Ok(canonical);
+    }
+    let mut candidate = None;
+    let known = [
+        "", "low", "medium", "high", "xhigh", "max", "minimal", "none", "off",
+    ];
+    for level in std::iter::once(effort).chain(known) {
+        let old = old_slot(level);
+        let Some(saved) = thread(&old)? else {
+            continue;
+        };
+        if !required.is_empty() && saved != required {
+            continue;
+        }
+        if current.is_some() {
+            // An explicit continuation can still name a different old thread.
+            return Ok(old);
+        }
+        if candidate.is_some() {
+            return Ok(canonical);
+        }
+        candidate = Some(old);
+        if level == effort {
+            break;
+        }
+    }
+    if let Some(old) = candidate {
+        // The existing prompts foreign key has no ON UPDATE action. Defer
+        // its check until both rows have moved in this same transaction.
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
+        ensure!(
+            tx.execute(
+                "UPDATE bindings SET slot=?1 WHERE slot=?2 AND owner IS NULL",
+                params![canonical, old],
+            )? == 1,
+            "session is still in use"
+        );
+        tx.execute(
+            "UPDATE prompts SET slot=?1 WHERE slot=?2",
+            params![canonical, old],
+        )?;
+    }
+    Ok(canonical)
+}
+
 #[derive(Default)]
 struct Saved {
     prompt: PromptState,
@@ -288,20 +353,43 @@ impl Plan {
             fields.remove(name);
         }
         fields.insert("reasoning_effort".into(), json!(effort));
-        let account = state::session(&binding, settings);
         let chat_side = side && !scope.task;
-        let slot = digest(json!([
-            account,
-            side,
-            harness,
-            attempt["worktree"],
-            chat_side.then_some(if job.is_empty() { id.as_str() } else { job })
-        ]));
+        let slot_for = |account: String| {
+            digest(json!([
+                account,
+                side,
+                harness,
+                attempt["worktree"],
+                chat_side.then_some(if job.is_empty() { id.as_str() } else { job })
+            ]))
+        };
         let job = descriptor.as_ref().map(|_| digest(json!(job)));
         let mut db = database(store)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let clear = observe(&tx, &scope)?;
         let persist = !once;
+        let slot = if side {
+            // Side sessions never retain a process. A source continuation
+            // must still match the job's original effort as well as its id.
+            slot_for(state::session_with_effort(
+                &binding,
+                settings,
+                &json!(effort),
+            ))
+        } else {
+            let slot = slot_for(state::session(&binding, settings));
+            if persist && runtime == "pi" {
+                pi_slot(&tx, slot, required, &effort, |level| {
+                    slot_for(state::session_with_effort(
+                        &binding,
+                        settings,
+                        &json!(level),
+                    ))
+                })?
+            } else {
+                slot
+            }
+        };
         let mut old = Saved::default();
         let mut key = Uuid::new_v4().to_string();
         if persist {

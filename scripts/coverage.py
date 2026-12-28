@@ -633,6 +633,169 @@ LINKS[("files_publish.rs", "uploads_send_the_bytes_under_the_outbox_key_and_a_re
     ("tests/publish_dates.rs", "twentieth_retryable_failure_reports_once_and_releases_the_folder"))
 
 
+# Reviewed in docs/current_crosswalk.md. A provider adapter can check a frame
+# or a turn outcome without establishing the lifetime of the pinned child.
+codex_frames = "codex_refused_skill_roots_then_archived_resume_review_stop_and_compact"
+relate("hosts/codex", "tests/ordered_frames", codex_frames,
+       "the_app_server_gets_the_turns_skill_root_once_and_a_refusal_still_runs_the_turn",
+       "a_thread_is_started_resumed_and_forked_at_the_turns_effort")
+LINKS[("hosts/codex.rs", "an_archived_thread_is_unarchived_and_resumed")].append(
+    ("tests/ordered_frames.rs", codex_frames))
+claude_frames = "claude_warm_turn_accepts_only_its_echo_and_its_interrupt_response"
+relate("hosts/claude", "tests/ordered_frames", claude_frames,
+       "a_steer_waits_for_the_running_command_and_moves_a_running_subagent_to_the_background")
+for original in (
+    "what_a_kept_claude_says_before_it_echoes_the_messages_own_id_is_not_the_turns",
+    "a_stop_asks_claude_to_interrupt_and_the_turn_ends_on_its_answer",
+):
+    LINKS[("hosts/claude.rs", original)].append(("tests/ordered_frames.rs", claude_frames))
+
+acp = "acp_resume_recovers_model_and_effort_before_prompt"
+relate("hosts/antigravity", "tests/extra_frames", acp,
+       "a_conversation_resumed_without_its_options_still_runs_on_the_bots_model_and_effort",
+       "a_stopped_turn_is_cancelled_in_agy_and_its_process_kept")
+relate("hosts/antigravity", "tests/extra_frames", "acp_unconfirmed_resume_never_guesses_and_load_history_is_ignored",
+       "a_model_agy_takes_without_naming_its_options_does_not_run_on_a_guessed_effort")
+relate("hosts/antigravity", "tests/extra_frames", "acp_old_agent_does_not_steer_and_questions_never_authorize_tools",
+       "an_agy_older_than_1_5_is_never_steered")
+relate("hosts/antigravity", "tests/extra_frames", "acp_quota_notice_preserves_reset_and_quoted_warning_is_plain_text",
+       "only_agys_own_quota_notices_are_read_as_one",
+       "agys_quota_notice_as_reply_text_fails_the_turn_on_its_usage_limit")
+
+pi_stop = "pi_queued_work_runs_once_and_old_interrupt_cannot_abort_a_warm_turn"
+relate("hosts/pi", "tests/extra_frames", pi_stop,
+       "a_stop_whose_turn_settles_before_pi_answers_never_aborts_the_next_turn",
+       "a_message_for_a_turn_being_stopped_is_refused_so_the_runner_carries_it")
+for original in (
+    "a_message_for_a_running_turn_is_a_steer_and_one_pi_had_not_used_runs_on_in_the_same_turn",
+    "a_stop_clears_pis_queue_before_its_abort_so_no_queued_steer_starts_a_turn",
+):
+    LINKS[("hosts/pi.rs", original)].append(("tests/extra_frames.rs", pi_stop))
+relate("hosts/pi", "tests/extra_frames", "pi_manual_compaction_ignores_automatic_completion_and_prices_one_request",
+       "compact_is_pis_compact_and_ends_at_its_compaction_end",
+       "models_efforts_usage_and_keys_follow_the_python_host")
+relate("hosts/pi", "tests/extra_frames", "pi_final_text_stops_at_tool_boundary_and_extension_dialogs_are_cancelled",
+       "a_tool_call_discards_pi_s_pre_tool_text")
+relate("hosts/pi", "tests/extra_frames", "pi_gateway_classification_needs_a_matching_http_status_and_error_code",
+       "a_tico_model_runs_on_the_gateway_and_its_cap_reads_as_gateway_cap_reached",
+       "a_company_out_of_credit_reads_plainly_and_is_a_limit_so_the_bot_falls_back",
+       "every_gateway_code_reads_plainly_and_keeps_its_classification")
+
+relate("gateway_relay", "tests/relay_lifecycle", "stalled_headers_and_request_and_response_bodies_time_out",
+       "a_head_split_across_reads_is_found_and_a_stalled_one_times_out")
+relate("tool_relay", "tests/relay_lifecycle", "stream_slots_are_per_turn_and_return_on_completion_or_disconnect",
+       "more_open_calls_than_one_turn_may_have_leave_room_for_another")
+streams = "lease_drop_cuts_open_streams_without_disturbing_a_neighbor"
+relate("tool_relay", "tests/relay_lifecycle", streams,
+       "an_answer_cut_short_is_an_error_to_the_caller_not_a_short_answer")
+relate("model_exit/tests", "tests/relay_lifecycle", streams,
+       "model_exit_swaps_headers_and_streams_only_completed_responses",
+       "codex_exit_tracks_inference_and_compaction_but_refuses_all_other_requests")
+relate("model_exit/tests", "tests/integrations", relay,
+       "claude_message_targets_allow_only_the_exact_beta_query")
+
+canonical = "canonical_utf8_and_whole_bundle_limits"
+repair_skills = "concurrent_requests_share_verified_bytes_and_repair_in_place"
+receipts = "failures_are_isolated_and_receipt_waits_for_its_own_attempt"
+relate("company_skills", "tests/skill_delivery", canonical, "the_sha_matches_the_servers_canonical_json")
+relate("company_skills", "tests/skill_delivery", repair_skills,
+       "a_link_in_the_way_is_never_written_through")
+relate("company_skills", "tests/skill_delivery", f"{repair_skills} {receipts}",
+       "staging_lays_out_claude_skills_in_one_folder_per_bot_and_skill_set")
+relate("company_skills", "tests/skill_delivery", receipts,
+       "any_failure_runs_the_turn_without_company_skills")
+for original, check in [
+    ("unsafe_paths_and_bundles_are_refused", canonical),
+    ("a_bundle_that_does_not_match_its_sha_is_refused", receipts),
+    ("prepare_fetches_verifies_caches_stages_and_reports", repair_skills),
+    ("prepare_fetches_verifies_caches_stages_and_reports", receipts),
+]:
+    LINKS[("company_skills.rs", original)].append(("tests/skill_delivery.rs", check))
+relate("goals", "tests/skill_delivery", "readiness_discovers_local_commands_before_company_skills",
+       "repository_skills_and_commands_follow_the_builtins")
+
+shorter = "accepted_context_shortens_only_unchanged_sections"
+restored = "restoring_after_compaction_updates_receipts_and_forces_a_full_next_turn"
+history = "warm_history_carries_only_eligible_messages_since_the_cursor"
+relate("prompt", "tests/prompt_parity", "task_sources_and_personal_data_are_scoped",
+       "task_context_is_bounded_metadata_for_twenty_sources",
+       "the_assistant_gets_only_a_one_line_page_pointer",
+       "a_proxied_tool_is_one_prompt_line_naming_its_variables",
+       "a_turn_carries_the_finance_lines_it_is_handed_as_standing_lines",
+       "a_chat_turn_carries_what_its_bot_learned_and_the_company_layer_only_in_the_owners_chat")
+relate("prompt", "tests/prompt_parity", history,
+       "a_resumed_thread_sees_what_was_posted_in_its_name_outside_its_turns")
+relate("prompt", "tests/prompt_parity", shorter,
+       "a_resumed_thread_that_holds_its_standing_lines_and_task_gets_one_line_for_each",
+       "a_change_to_the_standing_lines_agent_md_or_the_task_sends_that_part_again")
+relate("prompt", "tests/prompt_parity", f"{shorter} {restored} only_an_accepted_goal_revision_can_be_held",
+       "a_turn_reports_each_notes_list_as_given_held_or_retracted")
+for original, check in [
+    ("the_servers_word_on_which_own_messages_this_session_wrote_decides", history),
+    ("a_session_is_not_told_what_some_reader_of_its_thread_may_not_read", history),
+    ("notes_come_on_entering_a_pipeline_or_stage_once_a_session_and_never_touch_the_cached_prefix", shorter),
+    ("the_run_header_is_this_turns_own_and_a_resumed_thread_keeps_its_cached_prefix", shorter),
+]:
+    LINKS[("prompt.rs", original)].append(("tests/prompt_parity.rs", check))
+relate("execute/tests", "tests/prompt_parity", restored,
+       "a_compaction_that_gives_back_the_notes_a_turn_held_reports_them_as_given")
+relate("execute/tests", "tests/prompt_parity", "uncertain_usage_or_compaction_keeps_full_prompts",
+       "a_session_near_its_compact_at_or_of_unknown_size_gets_the_whole_prompt")
+
+# These fixtures check retention, removal, and requests using supplied facts
+# for processes, publication, locks, mounts and free space.
+daily = "daily_respects_allowlist_and_newest_descendant_then_low_shortens_cutoff"
+rates = "rates_are_independent_and_empty_sweeps_preserve_readiness"
+task_caches = "task_links_require_consensus_and_clean_checkout_and_retry_only_requested_links"
+returned = "newly_held_reassigned_and_unverified_repositories_survive"
+unknown = "unknown_process_inventory_and_unknown_assignments_fail_closed"
+protected = "keep_mount_credentials_links_and_in_use_are_bounded_and_redacted"
+maintenance = "maintenance_is_managed_bounded_and_stops_before_idle_sessions_at_headroom"
+relate("disk_clean", "tests/disk_cleanup", rates,
+       "low_mark_is_fifteen_percent_or_ten_gb_capped",
+       "the_daily_sweep_fires_once_a_day_between_the_low_mark_and_35_percent")
+relate("disk_clean", "tests/disk_cleanup", daily,
+       "the_daily_sweep_takes_old_temp_entries_and_home_caches_alone",
+       "an_old_scratch_clone_in_the_temp_folder_goes_at_the_low_mark_and_in_the_daily_sweep",
+       "old_runner_temp_names_are_kept",
+       "low_sweep_reclaims_six_hour_scratch_clone_while_daily_keeps_it_and_two_hour_stays_in_both")
+relate("disk_clean", "tests/disk_cleanup", f"{daily} {returned} {unknown}",
+       "home_caches_on_the_allowlist_go_when_unheld_and_stay_when_held",
+       "orphaned_bot_data_is_removed_only_when_unassigned_old_unheld_and_safe")
+relate("disk_clean", "tests/disk_cleanup", task_caches,
+       "a_person_owned_or_kept_tree_keeps_its_whole_folder",
+       "a_folder_the_server_lists_nothing_for_or_only_a_removed_link_on_an_open_task_is_left",
+       "finished_task_caches_go_and_open_tasks_and_running_turns_folders_stay",
+       "an_ignored_cache_in_a_clean_pushed_checkout_goes_and_one_git_tracks_stays",
+       "a_turn_that_starts_after_the_folder_was_locked_stops_its_removal",
+       "a_low_disk_retries_only_finished_worktrees_the_server_asked_to_clean")
+relate("disk_clean", "tests/disk_cleanup", returned,
+       "a_bare_repository_in_a_departed_bots_folder_outlives_the_checkouts_beside_it",
+       "orphan_data_reclaims_clean_nested_git_and_keeps_dirty_stashed_or_ignored")
+relate("disk_clean", "tests/disk_cleanup", protected,
+       "a_loose_token_or_key_file_in_the_temp_folder_outside_a_clone_stays",
+       "a_browser_profile_keeps_an_old_temp_entry",
+       "the_report_names_each_volume_once_and_never_more_than_the_server_takes")
+relate("disk_clean", "tests/disk_cleanup", f"{rates} {protected}",
+       "the_report_names_each_class_and_whether_the_disk_is_still_low")
+relate("disk_clean", "tests/disk_cleanup", "links_into_and_out_of_the_fixture_are_never_followed",
+       "symlinks_out_of_the_workspace_are_never_followed_or_removed")
+relate("disk_clean", "tests/disk_cleanup", "checksum_exceptions_need_matching_bytes_and_never_cover_browser_data",
+       "cache_reclaims_checksum_verified_package_files_and_protects_signins")
+relate("disk_clean", "tests/disk_cleanup", "generated_caches_resume_in_batches_after_assignment_loss_or_wake",
+       "departed_generated_folders_go_oldest_first_in_bounded_passes")
+relate("disk_clean", "tests/disk_cleanup", maintenance,
+       "git_maintenance_only_prunes_and_only_in_tico_base_clones",
+       "docker_build_cache_prune_command_is_bounded_and_only_prunes_stale_build_cache")
+relate("disk_clean", "tests/disk_cleanup", f"{maintenance} {protected}",
+       "low_disk_docker_prunes_1h_only_on_dedicated_builder")
+idle_sessions = "builder_timeout_falls_through_to_idle_session_cleanup"
+relate("disk_clean", "tests/disk_cleanup", f"{maintenance} {idle_sessions}",
+       "a_disk_still_low_takes_idle_session_worktrees_and_says_so_in_the_report")
+relate("sessions", "tests/disk_cleanup", idle_sessions,
+       "a_low_disk_retries_finished_sessions_before_open_sessions_idle_a_day")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
@@ -747,8 +910,9 @@ def main():
           "a shared assertion only. Results are for individual rewrite checks. "
           "No reference tests ran here. A passing check establishes neither a full match nor parity. "
           f"See [scope and gaps]({base}/docs/coverage.md), "
-          f"[assertion limits]({base}/docs/crosswalk.md) and "
-          f"[additional assertion limits]({base}/docs/iteration_crosswalk.md).\n")
+          f"[assertion limits]({base}/docs/crosswalk.md), "
+          f"[additional assertion limits]({base}/docs/iteration_crosswalk.md) and "
+          f"[current assertion limits]({base}/docs/current_crosswalk.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:

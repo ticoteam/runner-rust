@@ -347,6 +347,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("antigravity" | "agy", "session/cancel") => {
                 send(json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"cancelled"}}))?
             }
+            ("pi", "set_thinking_level") => {
+                anyhow::ensure!(
+                    frame.get("id").is_none()
+                        && matches!(frame["level"].as_str(), Some("low" | "high" | "max"))
+                );
+                send(json!({"type":"response","command":method,"success":true}))?;
+            }
             ("pi", "compact") => {
                 if case == "compact-refusal" {
                     send(
