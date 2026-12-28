@@ -2,6 +2,8 @@
 
 This layer exercises loopback HTTP contracts and local state transitions. It never acquires real credentials, connects to advertised model, browser or MCP sites, or opens the machine's display. The only upstream is the synthetic hub. Real browser, voice, screen, isolation and provider interoperability remain unproved.
 
+The [post-freeze browser tests](browser.md) add history, focus, outlines, input actions, stale references and permission revocation. The table below describes the original checkpoint.
+
 ## Activation
 
 An assignment can opt in through its config. Empty config starts no listener.

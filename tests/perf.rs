@@ -295,18 +295,20 @@ fn separate_container_scopes() {
             usage,
         ))
     };
-    let mut frame = Frame::default();
-    frame.resources = Resources {
-        platform: docker("500", "50000 100000", "usage_usec 0"),
-        cores: 2,
-        host: Memory {
-            total: 1000,
-            used: 700,
-            ..Memory::default()
+    let mut frame = Frame {
+        resources: Resources {
+            platform: docker("500", "50000 100000", "usage_usec 0"),
+            cores: 2,
+            host: Memory {
+                total: 1000,
+                used: 700,
+                ..Memory::default()
+            },
+            memory_pressure: "some avg10=5.53".into(),
+            io_pressure: "full avg300=2.08".into(),
+            ..Resources::default()
         },
-        memory_pressure: "some avg10=5.53".into(),
-        io_pressure: "full avg300=2.08".into(),
-        ..Resources::default()
+        ..Frame::default()
     };
     let mut sampler = Sampler::default();
     assert!(sampler.sample(seconds(0), 0, &frame).is_none());

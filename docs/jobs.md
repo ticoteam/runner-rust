@@ -27,7 +27,11 @@ The caller owns heartbeat sequencing, start acknowledgment, lease renewal and re
 
 Call `worktree` with `seed` and a row like `{"repo":"owner/repo","files":{"demo":"sample"}}`, followed by `sync` and `add`. A row may include `task_id`, `link_id`, `branch`, `path` and `setup_command`. Additional operations are `refresh`, `prepare`, `setup`, `attach`, `inspect`, `edit`, `commit`, `backup`, `remove` and `restore`. The fixtures use Git directly. No user checkout, remote service, helper or account participates.
 
-## Remaining gaps
+## Subsequent evidence
+
+[Compute recovery](compute_recovery.md) adds a start handshake, receipt retransmission after a hard exit, pending report registration and Linux parent-death handling. [Git recovery](git_recovery.md) adds merge recovery and preservation of ignored files. The gaps below describe the earlier checkpoint.
+
+## Remaining gaps at the freeze
 
 - Platform enforcement is unproved. The owner-only temporary directory and synthetic inputs are trusted. No attempt is made to isolate hostile code, protect against concurrent hostile filesystem changes or sweep processes after a hard machine crash. Unix process groups do not cover detached sessions. Linux cgroup memory enforcement, process-tree accounting, actual daemon probes, compose label cleanup, volume cleanup, lost ACL maps and UID borrowing from checkout_groups.rs remain untested. Windows and macOS behavior are unverified.
 - Compute service retries and assignment refusal belong to the coordinator integration. Job records use a new local schema and deterministic assignment keys. The registry covers execution, excluding post-return uploads. The tests inject lease loss and cancellation, without process-level power loss or disk faults. Limits for archive entry count and expanded input are fixture-specific. The reference's arbitrary shell, Python runner_support, Close key discovery, live importers and Docker access are excluded from this experiment. No removal from production is proposed.

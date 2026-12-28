@@ -189,6 +189,7 @@ impl Negotiation {
                 }
                 "readiness" => {
                     if let Some(field) = keys.next()
+                        && keys.next().is_none()
                         && let Some(&name) = READINESS.iter().find(|&&p| p == field)
                     {
                         parts.push(Part::Readiness(name));

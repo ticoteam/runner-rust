@@ -321,6 +321,27 @@ LINKS[("jobs.rs", "an_end_is_kept_until_the_hub_has_it_and_its_command_never_run
     ("tests/runner.rs", "compute_outage_then_process_kill_reuses_end_without_second_start"))
 
 
+relate("flight", "src/state/flight/writer", "rollover_and_recovery_keep_the_latest_five_generations",
+       "a_failed_rotation_drops_the_record", "the_file_rotates_and_keeps_five")
+relate("flight", "tests/flight", "clocks_are_scoped_to_a_claim_and_to_a_directory",
+       "a_turns_timings_carry_its_marks_and_facts_until_it_ends")
+relate("flight", "tests/flight", "slow_calls_and_export_reveal_only_their_own_fields",
+       "a_scrub_git_call_records_its_verb_and_folder_never_its_arguments")
+relate("lanes", "src/supervisor/heartbeat", "indexed_refusals_keep_the_other_features_until_reprobe",
+       "only_a_refusal_of_the_capabilities_themselves_drops_one")
+relate("lanes", "src/supervisor/heartbeat", "profile_account_and_source_fields_follow_the_last_answer",
+       "an_older_server_loses_only_the_field_it_refuses")
+for current, original in [
+    ("instant_load_and_interval_reports", "high_level_snapshot_needs_no_cpu_baseline_and_names_no_processes"),
+    ("snapshot_opt_in_and_capability", "snapshots_require_diagnostics_and_server_support"),
+    ("swap_by_platform", "raw_mac_swap_does_not_enter_diagnostic_fields"),
+    ("executable_groups_and_ranking", "process_names_are_base_names_and_never_arguments"),
+    ("linux_counters_and_pressure", "proc_stat_cpu_and_meminfo_parse"),
+    ("mac_counters_and_pages", "mac_ps_and_vm_stat_parse"),
+]:
+    relate("perf", "tests/perf", current, original)
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

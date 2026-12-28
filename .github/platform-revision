@@ -1,1 +1,1 @@
-Retest concurrent SQLite visibility after keeping supervisor connection open.
+Verify watcher children, compute receipt replay, heartbeat rollback and diagnostic reports.

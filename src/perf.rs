@@ -22,7 +22,10 @@ fn tenth(n: f64) -> f64 {
 fn counter(text: &str, field: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
-        (parts.next()? == field).then(|| parts.next()?.parse().ok())?
+        if parts.next()? != field {
+            return None;
+        }
+        parts.next()?.parse().ok()
     })
 }
 
@@ -95,21 +98,19 @@ pub struct Cpu {
 impl Cpu {
     pub fn linux(stat: &str) -> Option<Self> {
         let mut header = stat.lines().next()?.split_whitespace();
-        if header.next()? != "cpu" {
+        if header.next()? != "cpu" || header.clone().nth(3).is_none() {
             return None;
         }
         let mut cpu = Self::default();
-        let mut fields = 0;
         // Ignore guest counters, which duplicate time already counted in user and nice.
         for (i, token) in header.take(8).enumerate() {
-            fields += 1;
             let ticks = token.parse::<u64>().ok()?;
             cpu.total = cpu.total.checked_add(ticks)?;
             if !matches!(i, 3 | 4) {
                 cpu.busy = cpu.busy.checked_add(ticks)?;
             }
         }
-        (fields >= 4).then_some(cpu)
+        Some(cpu)
     }
 }
 

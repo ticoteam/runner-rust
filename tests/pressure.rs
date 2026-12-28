@@ -260,6 +260,8 @@ async fn heartbeat_halves_then_negotiates_and_retries_only_the_unanswered_claim(
             json!({"error":{"code":"validation","detail":"body.readiness.isolated"}}),
         ),
         (200, json!({"start_places":true})),
+        // The runner immediately offers the three files shed during 413 recovery.
+        (200, json!({"start_places":true})),
         (503, json!({})),
         (429, json!({})),
         (
@@ -275,9 +277,10 @@ async fn heartbeat_halves_then_negotiates_and_retries_only_the_unanswered_claim(
     )
     .await??;
     let trace = f.trace.lock().unwrap();
-    assert_eq!(trace.posts.len(), 8);
-    let (beats, claims) = trace.posts.split_at(4);
-    for (beat, names) in beats.iter().zip(["abcd", "ab", "a", "a"]) {
+    assert_eq!(trace.posts.len(), 9);
+    let (beats, claims) = trace.posts.split_at(5);
+    assert!(beats[4].body["readiness"].get("isolated").is_none());
+    for (beat, names) in beats.iter().zip(["abcd", "ab", "a", "a", "bcd"]) {
         assert_eq!(beat.path, "runners/heartbeat");
         let agents = beat.body["agent_instructions"].as_object().unwrap();
         assert_eq!(agents.keys().cloned().collect::<Vec<_>>().concat(), names);
