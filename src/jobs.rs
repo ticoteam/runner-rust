@@ -2,6 +2,7 @@
 mod burst;
 mod process;
 mod repositories;
+mod resources;
 mod side;
 mod side_compat;
 mod storage;
@@ -15,6 +16,7 @@ pub(crate) use worktrees::{Checkout, Checkouts};
 
 use anyhow::{Result, bail, ensure};
 use process::{Group, Tail, drain, log};
+use resources::{Reservation, Resources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,6 +97,7 @@ struct Activity {
     docker: bool,
     quota: Option<u64>,
     cutoff: Mutex<Option<&'static str>>,
+    reservation: Reservation,
 }
 
 #[derive(Default)]
@@ -103,7 +106,7 @@ struct Registry {
     active: BTreeMap<String, Arc<Activity>>,
     listed: Option<BTreeMap<String, Listed>>,
     reporting: BTreeMap<String, String>,
-    probes: Probes,
+    resources: Resources,
 }
 
 impl Registry {
@@ -174,10 +177,6 @@ impl Jobs {
             root: directory(&root, "jobs")?,
             registry: Arc::default(),
         })
-    }
-
-    pub fn probes(&self, readings: Probes) {
-        self.registry.lock().unwrap().probes = readings;
     }
 
     pub fn busy(&self) -> bool {
@@ -254,7 +253,6 @@ impl Jobs {
 
     pub fn report(&self) -> Value {
         let state = self.registry.lock().unwrap();
-        let p = state.probes;
         let held: BTreeMap<_, _> = state
             .active
             .iter()
@@ -267,13 +265,7 @@ impl Jobs {
             .map(|(id, at)| json!({"id":id,"assigned_at":at}))
             .collect();
         json!({
-            "readiness":{"compute":{
-                "plain":p.work_bytes.is_some(),
-                "why":if p.work_bytes.is_some() {""} else {"synthetic limits not supplied"},
-                "work_bytes":p.work_bytes,
-                "docker":p.docker_bytes.is_some() && p.residue == 0,
-                "docker_bytes":p.docker_bytes, "residue":p.residue,"closing":state.closing
-            }},
+            "readiness":{"compute":state.resources.report(state.closing)},
             "compute_running":running
         })
     }
@@ -466,9 +458,8 @@ impl Jobs {
                     return Ok(end);
                 }
                 if prior.restartable && prior.docker {
-                    let p = self.registry.lock().unwrap().probes;
                     ensure!(
-                        p.docker_bytes.is_some() && p.residue == 0,
+                        self.registry.lock().unwrap().resources.docker(),
                         "Docker cleanup pending"
                     );
                 }
@@ -498,7 +489,7 @@ impl Jobs {
                         .as_ref()
                         .is_some_and(|v| v["failure_kind"] != "runner_restart"));
         }
-        let task = Arc::new(Activity {
+        let mut task = Activity {
             assignment: job.assigned_at.clone(),
             started: AtomicBool::new(false),
             stop: Notify::new(),
@@ -508,22 +499,21 @@ impl Jobs {
             docker: job.docker == Some(true),
             quota: job.disk_gb.map(|n| (n * ((1u64 << 30) as f64)) as u64),
             cutoff: Mutex::default(),
-        });
-        {
+            reservation: Reservation::default(),
+        };
+        let task = {
             let mut state = self.registry.lock().unwrap();
             // A complete list may have changed while the record was read.
             ensure!(state.stopped(&job)? == stopped, "assignment changed");
             ensure!(!state.closing || !task.blocks_restart, "runner is closing");
-            if task.docker && !stopped && job.assigned_at.is_some() {
-                ensure!(
-                    state.probes.docker_bytes.is_some() && state.probes.residue == 0,
-                    "Docker unavailable"
-                );
-                ensure!(!state.active.values().any(|a| a.docker), "Docker occupied");
-            }
             ensure!(!state.active.contains_key(id), "already running");
+            if !stopped && job.assigned_at.is_some() {
+                task.reservation = state.reserve(&job)?;
+            }
+            let task = Arc::new(task);
             state.active.insert(id.to_owned(), task.clone());
-        }
+            task
+        };
         let _registration = Registration(self, id);
         let folder = self.folder(id)?;
         if replace_folder {
@@ -611,6 +601,10 @@ impl Jobs {
     }
 
     async fn execute(&self, job: &Job, folder: &Path, task: &Activity) -> Result<Value> {
+        ensure!(
+            !task.reservation.scope_failed,
+            "It did not start: its computer could not keep it to its memory limit"
+        );
         let work = inside(folder, "work")?;
         let out = inside(folder, "out")?;
         let duration = Duration::try_from_secs_f64(job.hours.unwrap_or(1.) * 3600.)?;

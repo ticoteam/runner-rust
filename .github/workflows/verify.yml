@@ -88,10 +88,7 @@ jobs:
       - name: Stage the synthetic display transport dependencies for review
         run: |
           sed -i 's/^axum = "0.8"$/axum = { version = "0.8", features = ["ws"] }/' Cargo.toml
-          python3 scripts/sample.py resolve cargo tree --depth 1
-          version=$(awk '/^name = "tokio-tungstenite"$/ {getline; split($3,a,"\""); print a[1]}' Cargo.lock)
-          test -n "$version"
-          echo "Using axum companion version $version"
+          version=0.29.0
           sed -i "/^axum =/a tokio-tungstenite = \"$version\"" Cargo.toml
           python3 scripts/sample.py transport cargo tree --depth 1
           git diff --stat

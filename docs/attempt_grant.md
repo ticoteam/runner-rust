@@ -56,14 +56,16 @@ conflicts at `/started`.
 
 | Development test | Expected observation | Result at handoff |
 | --- | --- | --- |
-| [Marker tests](../src/turn/grant.rs) | Check supported kinds, projection, ordinary subscriptions, rejection of unsolicited fields and mismatched bindings | Pending |
-| [Paid admission](../tests/attempt_grant.rs) | A matched Claude turn replies. A rate limit stops the turn despite the configured Codex fallback | Pending |
-| [Refused grants](../tests/attempt_grant.rs) | Missing, mismatched, malformed, stale or disabled grants cause zero starts and one interrupted completion | Pending |
-| [Payer return](../tests/attempt_grant.rs) | `payer_wait` causes one start request, zero events and zero completions even after reopening the journal | Pending |
-| [Burst drain](../tests/attempt_grant.rs) | `burst_draining` ends claiming and yields one interrupted completion | Pending |
+| [Marker tests](../src/turn/grant.rs) | Check supported kinds, projection, ordinary subscriptions, rejection of unsolicited fields and mismatched bindings | Passed |
+| [Paid admission](../tests/attempt_grant.rs) | A matched Claude turn replies. A rate limit stops the turn despite the configured Codex fallback | Passed |
+| [Refused grants](../tests/attempt_grant.rs) | Missing, mismatched, malformed, stale or disabled grants cause zero starts and one interrupted completion | Passed |
+| [Payer return](../tests/attempt_grant.rs) | `payer_wait` causes one start request, zero events and zero completions even after reopening the journal | Passed |
+| [Burst drain](../tests/attempt_grant.rs) | `burst_draining` ends claiming and yields one interrupted completion | Passed |
 
 Coverage is limited to fake providers. Only Claude is exercised end to end
 here. API key billing, Pi payers, production credential delivery, per-attempt
 credential files and cleanup, refresh, external login helpers, and routed
 model exits remain outside this fixture. Simultaneous paid turns, revocation
 after admission, and a crash during the refusal itself remain unproved.
+
+At 8d5be66 [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52319948773) and [both ARM jobs](https://github.com/ticoteam/runner-rust/actions/runs/52319948832) passed.

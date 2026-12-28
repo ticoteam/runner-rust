@@ -17,6 +17,7 @@ use std::{
 use uuid::Uuid;
 
 pub mod antigravity;
+pub mod claude;
 mod storage;
 mod subscriptions;
 use subscriptions::{Grant, Pending, Projection, RefreshPoll};

@@ -16,7 +16,9 @@ At [919fcdc](https://github.com/ticoteam/runner-rust/actions/runs/52316571136), 
 
 At ad14952 the offer table added two base names and three gated offers. It sends 21 by default and at most 29, with 12 held out of the implementation and no extras. Nine withheld names belong to the base list and three to conditional offers. The new managed cases passed in the [ad14952 x64 test phase](https://github.com/ticoteam/runner-rust/actions/runs/52317677414). That job later failed Clippy. Rollback ranks now use the reference position directly.
 
-[Current offer changes](../src/supervisor/offers.rs) add voice recovery and three gated names. This puts the proposed set at 22 default, up to 33 including Linux and opt-in fixtures. Five base entries and three conditional names remain withheld. These additions await a separate hosted run.
+[Current offer changes](../src/supervisor/offers.rs) add voice recovery and three gated names. This puts the proposed set at 22 default, up to 33 including Linux and opt-in fixtures. Five base entries and three conditional names remain withheld. These additions passed [522 x64 checks at 8d5be66](https://github.com/ticoteam/runner-rust/actions/runs/52319948773).
+
+Opt-in plan relay and compute fixtures bring the maximum to 35 on Linux. The relay carries a synthetic revision. Compute requires both a server feature and a local resource fixture. Four base and two conditional capabilities remain withheld.
 
 ## Offers and evidence
 
@@ -42,7 +44,7 @@ position in the actual posted array.
 | 6 | 36 | `model_sign_out_v1` | Gate on profile logins | [Profile queue][login] signs out before the first heartbeat and prevents the turn. The pin offers this unconditionally. |
 | 7 | 35 | `model_remove_v1` | Gate on profile logins | [Confirmed removal](../tests/profiles.rs#L290) retains other tools and cleans assignments. The pin offers this unconditionally. |
 | 8 | 34 | `model_connect_v1` | Gate on profile logins | [Connect retry](../tests/profiles.rs#L428) uses a fixed marker. The pin offers this unconditionally. Actual provider sign-in is outside the fixture. |
-| 9 | 19 | `claude_login_v1` | Omit | [Filtered identity and usage](../tests/accounts.rs#L141) leave per-turn credential files, leased refresh, distribution and crash recovery unproved. |
+| 9 | 19 | `claude_login_v1` | Gate on claude_login | [Managed rotation and inbox wake](../tests/managed_login.rs) and [relay fixtures](claude_login.md) cover revision markers, leased refresh, usage and simulated restart. Credential files and immediate token delivery remain unproved. |
 | 10 | 31 | `turns_at_once_v1` | Send | [Concurrent providers][concurrent], [one local slot][serial] and [paused claims][paused] exercise scheduling. Changing limits mid-turn remains unproved. |
 | 11 | 30 | `private_lanes_v1` | Send | [Private placement](../tests/placement.rs#L23) preserves task isolation. The pin keeps this compatibility marker without a separate dispatch branch. |
 | 12 | 29 | `model_subscriptions_v1` | Send | [Revision and capacity fencing](../tests/accounts.rs#L113) and [managed calls](../tests/voice_turns.rs#L224) use synthetic grants. Actual plan homes remain outside scope. |
@@ -73,7 +75,7 @@ position in the actual posted array.
 | 37 | 23 | `browser_v1` | Omit | The pin requires a browser able to show a window. [Synthetic browser actions](../tests/browser.rs) use fixture elements. |
 | 38 | 20 | `plan_usage_v1` | Send | [Weekly reports](../tests/subscription_lifecycle.rs#L417) exercise Claude plan usage and retry from a saved reading. Live usage queries remain outside scope. |
 | 39 | 37 | `computer_logins_v1` | Gate on config and every live candidate | [Computer profile selection](../tests/runner.rs) after the server handshake. Also checks duplicate and archived assignments and an incompatible second bot. |
-| 40 | 2 | `compute_jobs_v2` | Omit | [Probe fixtures](../tests/jobs.rs#L110) cannot establish the [Linux, server and plain-job gates](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/job_probes.rs#L72-L74). The memory slice and Docker exclusion remain unproved. |
+| 40 | 2 | `compute_jobs_v2` | Gate on Linux, server and fixture | [Managed compute cases](../tests/compute_offer.rs) use simulated resource readings and Docker access. Jobs reserve a share of the work budget. OS isolation and a Docker daemon remain unproved. |
 | 41 | 1 | `burst_lease_v1` | Gate on managed burst | [Burst cutoff][burst] exercises a received lease. The [lease clock](../src/drain.rs) records a grant from a heartbeat or claim before this name can appear. |
 
 [lane]: https://github.com/ticoteam/runner-rust/blob/4a3d4aa53a75e2bd5fda052e7e4d05af770540d8/tests/runner.rs#L1480

@@ -30,7 +30,7 @@ preserves an established thread for recovery.
 
 Run on a trusted standard GitHub-hosted worker with `cargo test --locked --test voice_resume`,
 `cargo test --locked --lib turn::voice` and `cargo test --locked --test voice_turns`.
-Hosted results were pending at handoff.
+These checks passed on the hosted 8d5be66 revision.
 
 | Check | Evidence sought |
 | --- | --- |
@@ -60,3 +60,5 @@ test writing reached handoff by 14:47:40 UTC. The parent coordinates formatting,
 hosted compilation, tests and retries. No local verification ran for this slice.
 The exact start, first successful compile, working turn, wait time, aggregate
 usage, cache splits and cost were unknown at handoff.
+
+At 8d5be66 [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52319948773) and [both ARM jobs](https://github.com/ticoteam/runner-rust/actions/runs/52319948832) passed.

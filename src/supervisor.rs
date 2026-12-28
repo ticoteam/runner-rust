@@ -10,7 +10,7 @@ use crate::{
     drain::{Clock, Gate, Wake},
     follow::Policy,
     hub::{Heartbeat, Hub, Listing, Refusal, segment},
-    jobs::{Jobs, Probes, SideJobs, assignment_key},
+    jobs::{Jobs, SideJobs, assignment_key},
     placement::{self, Lane},
     services::{self, Services},
     state::Config,
@@ -130,6 +130,8 @@ struct Supervisor {
     publications: JoinSet<Result<()>>,
     backlog_pending: bool,
     logins: crate::profiles::Logins,
+    plans: Option<crate::accounts::claude::Logins>,
+    next_plan_poll: Instant,
     computer: offers::ComputerLogin,
     inbox: Option<services::inbox::Inbox>,
     burst: burst::Preparation,
@@ -280,6 +282,7 @@ impl Supervisor {
             || local.integrations["accounts"] != self.config.integrations["accounts"]
         {
             self.engine.accounts = crate::accounts::Accounts::open(&local)?;
+            self.plans = None;
             self.config.profiles.clone_from(&local.profiles);
             self.config
                 .default_profile
@@ -400,7 +403,35 @@ impl Supervisor {
         }
         if let Some(inbox) = &mut self.inbox {
             inbox.pause(self.update.draining());
-            if !self.update.draining() {
+        }
+        if local.integrations["claude_login"] != true {
+            self.plans = None;
+        } else if self.plans.is_none() {
+            self.plans = Some(crate::accounts::claude::Logins::new(
+                local.root(),
+                self.engine.accounts.clone(),
+            )?);
+            self.next_plan_poll = Instant::now();
+        }
+        if !self.update.draining() {
+            if let Some(plans) = &mut self.plans {
+                let now = Instant::now();
+                let ask = self.refresh_due || now >= self.next_plan_poll;
+                if ask {
+                    self.next_plan_poll = now + Duration::from_secs(60);
+                }
+                if plans
+                    .poll(hub, ask, || {
+                        if let Some(inbox) = &mut self.inbox {
+                            inbox.trigger();
+                        }
+                    })
+                    .await
+                    .is_err()
+                {
+                    self.engine.store.flight("plans.deferred", json!({}))?;
+                }
+            } else if let Some(inbox) = &mut self.inbox {
                 inbox.poll().await;
             }
         }
@@ -411,6 +442,8 @@ impl Supervisor {
         }
         let offers = offers::Enabled {
             logins: logins_enabled,
+            claude: self.plans.is_some(),
+            plain: self.report_compute && self.jobs.offers_plain(),
             computer,
             inbox: self.inbox.is_some(),
             antigravity,
@@ -923,11 +956,7 @@ pub async fn run_with_faults(
     // per-turn connections can otherwise race with the last close.
     let _database = crate::shared::open(&engine.store.0)?;
     let jobs = Jobs::new(&engine.store.0)?;
-    jobs.probes(Probes {
-        work_bytes: Some(32 << 30),
-        docker_bytes: None,
-        residue: 0,
-    });
+    jobs.configure_compute(&config.integrations["compute_jobs_v2"])?;
     let services = Services::new(&engine.store.0, engine.hub.clone())?.background_watchers();
     let side = SideJobs::new(&engine.store.0)?;
     let update = Policy::new(&config)?;
@@ -936,6 +965,8 @@ pub async fn run_with_faults(
         limit: config.capacity,
         burst: Default::default(),
         computer: Default::default(),
+        plans: None,
+        next_plan_poll: Instant::now(),
         inbox: (config.integrations["inbox_rewrites"] == true)
             .then(|| services::inbox::Inbox::new(config.root(), engine.hub.clone()))
             .transpose()?,
