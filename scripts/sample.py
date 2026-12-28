@@ -52,7 +52,7 @@ def sample(phase, command, *, stdin=None, capture=False, control=False):
                         print("FAILED_LOCATION",phase,match[1],flush=True)
                     elif "linked state file" in line or "database is locked" in line:
                         print("FAILED_REASON",phase,"state links" if "linked state file" in line else "database lock",flush=True)
-                    elif re.fullmatch(r"Error: (?:deadline has elapsed|pinned reader integration failed|upload lease lost)",line):
+                    elif re.fullmatch(r"Error: (?:deadline has elapsed|pinned reader integration failed|upload lease lost|another runner owns this state|resource busy|action never read the current link|heartbeat never took the action|fixture checkout remains)",line):
                         print("FAILED_REASON",phase,line,flush=True)
             raise subprocess.CalledProcessError(record["exit_code"], phase)
         if output is not None:
