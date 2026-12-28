@@ -2,7 +2,7 @@ use runner_rust::{
     meter::{Features, Meter, billing_for},
     providers::{Adapter, Effect},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 const ALL: Features = Features {
     usage_requests: true,

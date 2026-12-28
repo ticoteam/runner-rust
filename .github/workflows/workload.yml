@@ -35,6 +35,11 @@ jobs:
         env:
           ROUND: ${{ matrix.round }}
         run: python3 scripts/idle.py
+      - name: Check concurrent synthetic providers with the release runner
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/turns.py
       - name: Measure each load and check every row
         if: success() || (failure() && steps.build.outcome == 'success')
         env:

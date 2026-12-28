@@ -34,6 +34,9 @@ class Idle(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/api/v2/runners/desired":
+            self.server.record["desired"] += 1
+            return self.reply(b'{"version":"0.5.4","features":{}}')
         if self.path == "/api/v2/runners/assignments":
             self.server.record["assignments"] += 1
             return self.reply(b"[]")
@@ -123,7 +126,7 @@ def main():
     row = dict(round=int(os.environ["ROUND"]), revision=os.environ["GITHUB_SHA"],
                run=os.environ["GITHUB_RUN_ID"], job=os.environ["GITHUB_JOB"],
                heartbeats=0, first_heartbeat_ms=None, starts=0, claims=0,
-               assignments=0, streams=0, errors=0, term_sent=False, timed_out=False,
+               assignments=0, desired=0, streams=0, errors=0, term_sent=False, timed_out=False,
                idle_rss_kib=None, idle_hwm_kib=None, exit_code=None, verified=False)
     try:
         with tempfile.TemporaryDirectory() as root, Hub(("127.0.0.1", 0), Idle) as hub:
