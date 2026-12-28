@@ -22,6 +22,7 @@ mod late;
 mod lifecycle;
 mod memory;
 mod report;
+mod restore;
 mod retired;
 mod session;
 pub(crate) use session::departed::SessionSweep;
@@ -562,13 +563,8 @@ impl Tree {
     }
 
     async fn add(&mut self, op: &str, input: &Value) -> Result<()> {
-        if op == "attach" {
-            ensure!(!self.known, "already registered");
-            let head = self.verify().await?;
-            self.marker.expected_head = head.clone();
-            self.marker.checkout_target = head;
-            self.transition("ready")?;
-            return Ok(());
+        if op == "restore" {
+            self.clear_restore_path(input).await?;
         }
         if op == "restore" && matches!(self.marker.checkout_state.as_str(), "ready" | "removing") {
             if !self.dir.try_exists()? {
@@ -600,7 +596,7 @@ impl Tree {
                     op == "restore" && self.known,
                     "worktree path already occupied"
                 );
-                if self.dir.join(".git").try_exists()? {
+                if restore::holds_checkout(&self.dir)? {
                     ensure!(self.verify().await? == target, "existing checkout moved");
                 } else {
                     self.move_aside()?;
@@ -635,6 +631,8 @@ impl Tree {
                     )
                     .await?;
                 }
+            } else if op == "restore" {
+                self.finish_creation().await?;
             }
             let current = self.verify().await?;
             ensure!(
@@ -680,13 +678,6 @@ impl Tree {
         setup(&self.dir, row["setup_command"].as_str().unwrap_or_default()).await?;
         ensure!(self.verify().await? == head, "setup moved HEAD");
         self.transition("ready")
-    }
-
-    fn move_aside(&mut self) -> Result<()> {
-        plain_folder(&self.dir)?;
-        let slot = self.kept_slot()?;
-        fs::rename(&self.dir, &slot)?;
-        self.record_slot(&slot)
     }
 
     async fn ignored(&self) -> Result<Vec<String>> {
@@ -946,6 +937,9 @@ impl Tree {
 
 impl Jobs {
     pub async fn worktree(&self, operation: &str, input: &Value) -> Result<Value> {
+        if operation == "attach" {
+            return self.attach_worktree(input).await;
+        }
         if operation == "backup" {
             // Never hold a checkout while its repository may be stalled.
             self.copy_worktree(input).await?;
@@ -1006,7 +1000,7 @@ impl Jobs {
         let stamped = tree.marker.report.stamp(input);
         let previous_slots = tree.marker.kept_folders.len();
         match operation {
-            "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
+            "add" | "prepare" | "restore" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
             "finish" | "catch_up" => tree.finish(operation, input).await?,
             "remove" => {

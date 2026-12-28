@@ -151,6 +151,13 @@ impl Default for Versions {
 }
 
 impl Versions {
+    pub fn broken(&self) -> Vec<&str> {
+        self.exclusions
+            .iter()
+            .map(|rule| rule.label.as_str())
+            .collect()
+    }
+
     fn too_old(&self, key: &[u64]) -> Option<&str> {
         self.minimum
             .as_ref()

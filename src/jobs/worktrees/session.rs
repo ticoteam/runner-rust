@@ -187,6 +187,13 @@ pub(super) async fn open(
     if tree.marker.parking.is_some() {
         tree.resume_parking().await?;
     }
+    if matches!(
+        tree.marker.checkout_state.as_str(),
+        "ready" | "initializing"
+    ) && tree.dir.try_exists()?
+    {
+        tree.finish_creation().await?;
+    }
     if tree.marker.checkout_state == "ready" {
         tree.verify().await?;
         return Ok(session);
@@ -307,6 +314,7 @@ impl Tree {
             self.known && self.marker.checkout_state == "ready" && self.marker.parking.is_none(),
             "session not ready"
         );
+        self.finish_creation().await?;
         let admin = self.idle(root)?;
         let original = identity(&self.dir)?;
         let data = Snapshot::capture(self).await?;

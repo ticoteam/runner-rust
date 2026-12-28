@@ -628,6 +628,25 @@ async fn failure_details_and_limit_resets_are_negotiated_separately() -> Result<
 }
 
 #[tokio::test]
+async fn managed_codex_separates_standing_lines_but_leaves_editable_data_in_the_turn() -> Result<()>
+{
+    for release in ["release-0.170.0", "release-0.171.0"] {
+        let mut turn = attempt("context", "codex", release);
+        turn["learned"] = json!({"strategy":"Editable station plan"});
+        // A claim cannot override the locally loaded release rules.
+        turn["config"]["broken_versions"] = json!([">=0.1.0"]);
+        let fixture = Fixture::new(vec![turn]).await?;
+        fixture.run(true).await?;
+        let hub = fixture.hub.lock().unwrap();
+        assert_eq!(
+            hub.saved["complete:context"]["outcome"], "completed",
+            "{release}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
     let fixture = Fixture::new(vec![
         attempt("retry", "codex", "ok"),
@@ -647,16 +666,19 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
         .iter()
         .filter(|row| row["kind"] == "delta")
         .collect();
-    assert_eq!(deltas.len(), 2);
-    assert_eq!(deltas[0]["payload"]["text"], "Synthetic ");
-    assert_eq!(deltas[1]["payload"]["text"], "reply");
+    // The scheduler may make the second independent write ready before
+    // the reader polls. Both boundaries are valid for this child.
+    let texts: Vec<_> = deltas
+        .iter()
+        .map(|row| row["payload"]["text"].as_str().unwrap())
+        .collect();
+    assert!(texts == ["Synthetic ", "reply"] || texts == ["Synthetic reply"]);
     let pi: Vec<_> = h.events["three"]
         .iter()
         .filter(|row| row["kind"] == "delta")
         .map(|row| row["payload"]["text"].as_str().unwrap())
         .collect();
-    assert_eq!(pi.first(), Some(&"Syn"));
-    assert_eq!(pi.concat(), "Synthetic reply");
+    assert_eq!(pi, ["Synthetic reply"]);
     assert_eq!(
         h.saved["complete:retry"]["last_seq"],
         h.events["retry"].len()

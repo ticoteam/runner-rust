@@ -3,6 +3,9 @@
 use super::{Report, Stream, Value, json, segment};
 use anyhow::Result;
 
+mod sessions;
+pub(super) use sessions::{confirm, describe, may_move, save};
+
 /// Report each transition with its origin, cause and destination.
 pub(super) async fn transition(
     stream: &Stream,

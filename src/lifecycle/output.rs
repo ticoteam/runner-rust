@@ -1,6 +1,8 @@
 //! Keep draining the same buffered pipe across turn boundaries. A pending
 //! read belongs to Lines, so cancelling the idle poll preserves a split line.
 use crate::providers::{Adapter, CodexPark, CodexPlan};
+use crate::turn::late_reply::{Handoff, Late};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -21,7 +23,7 @@ const REPLY_WAIT: Duration = Duration::from_secs(5);
 
 enum Activity {
     Codex(HashSet<String>, CodexPlan, Box<CodexPark>),
-    Acp(HashSet<String>),
+    Acp(HashSet<String>, Option<Box<Late>>),
     Claude,
     Pi,
     Quiet,
@@ -30,7 +32,10 @@ enum Activity {
 impl Activity {
     fn busy(&self) -> bool {
         match self {
-            Self::Codex(open, ..) | Self::Acp(open) => !open.is_empty(),
+            Self::Codex(open, ..) => !open.is_empty(),
+            Self::Acp(open, late) => {
+                !open.is_empty() || late.as_ref().is_some_and(|watch| watch.holding())
+            }
             Self::Claude | Self::Pi | Self::Quiet => false,
         }
     }
@@ -39,7 +44,7 @@ impl Activity {
         // Skip the hot text-delta path. Escaped method names still need JSON decoding.
         let relevant = match self {
             Self::Codex(..) => line.contains("item/started") || line.contains("item/completed"),
-            Self::Acp(_) => line.contains("tool_call"),
+            Self::Acp(..) => line.contains("tool_call"),
             Self::Claude | Self::Pi | Self::Quiet => return,
         };
         if !relevant && !line.contains('\\') {
@@ -86,7 +91,7 @@ impl Activity {
                     }
                 }
             }
-            Self::Acp(open) if frame["method"] == "session/update" => {
+            Self::Acp(open, _) if frame["method"] == "session/update" => {
                 let update = &frame["params"]["update"];
                 if !matches!(
                     update["sessionUpdate"].as_str(),
@@ -119,6 +124,11 @@ impl Activity {
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
             return Action::Ignore;
         };
+        if let Self::Acp(_, Some(late)) = self
+            && late.receive(&frame)
+        {
+            return Action::Ignore;
+        }
         if matches!(self, Self::Pi) {
             return crate::providers::Adapter::pi_extension_reply(&frame)
                 .map_or(Action::Ignore, Action::Reply);
@@ -155,10 +165,10 @@ impl Activity {
         // No attempt owns a parked child. Never send a grant or consult
         // the active turn's adapter, even when the session ID matches.
         let result = match (self, method) {
-            (Self::Acp(_), "session/request_permission") => {
+            (Self::Acp(..), "session/request_permission") => {
                 json!({"outcome":{"outcome":"cancelled"}})
             }
-            (Self::Acp(_), "elicitation/create" | "session/elicitation")
+            (Self::Acp(..), "elicitation/create" | "session/elicitation")
             | (Self::Codex(..), "mcpServer/elicitation/request") => json!({"action":"cancel"}),
             (Self::Codex(..), "item/permissions/requestApproval") => {
                 json!({"permissions":{},"scope":"turn"})
@@ -226,6 +236,14 @@ enum Step<W> {
 
 impl<R: AsyncBufRead + Unpin, W> Pipe<R, W> {
     fn poll_idle(&mut self, cx: &mut std::task::Context<'_>, reclaim: bool) -> Poll<Step<W>> {
+        if let Activity::Acp(_, Some(late)) = &mut self.activity
+            && let Poll::Ready(frame) = late.poll(cx)
+        {
+            return Poll::Ready(match self.input.take() {
+                Some(input) => Step::Write(input, frame),
+                None => Step::Stop,
+            });
+        }
         let mut stopping = false;
         if let Activity::Codex(_, _, park) = &mut self.activity {
             if reclaim {
@@ -303,7 +321,7 @@ where
     fn from_records(lines: Records<R>, runtime: &str, input: W) -> Self {
         let activity = match runtime {
             "codex" => Activity::Codex(HashSet::new(), CodexPlan::default(), Box::default()),
-            "antigravity" | "agy" => Activity::Acp(HashSet::new()),
+            "antigravity" | "agy" => Activity::Acp(HashSet::new(), None),
             "claude" | "claude-code" => Activity::Claude,
             "pi" => Activity::Pi,
             _ => Activity::Quiet,
@@ -349,6 +367,11 @@ where
         })
     }
 
+    /// Poll once. A partial line stays with this reader for the next poll.
+    pub(crate) fn ready_line(&mut self) -> Option<io::Result<Option<String>>> {
+        self.next_line().now_or_never()
+    }
+
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.resume();
         let pipe = self.active.as_mut().expect("resumed pipe");
@@ -357,6 +380,21 @@ where
             pipe.activity.observe(line);
         }
         Ok(line)
+    }
+
+    pub(crate) fn watch_late(&mut self, watch: Late) {
+        if let Some(pipe) = &mut self.active
+            && let Activity::Acp(_, late) = &mut pipe.activity
+        {
+            *late = Some(Box::new(watch));
+        }
+    }
+
+    pub(crate) fn take_late(&mut self) -> Option<Handoff> {
+        let Activity::Acp(_, late) = &mut self.active.as_mut()?.activity else {
+            return None;
+        };
+        Some(late.take()?.finish())
     }
 
     pub fn park_with_adapter(&mut self, adapter: &mut Adapter) {
@@ -459,5 +497,31 @@ where
             adapter.resume_codex(*std::mem::take(park));
             adapter.absorb_parked_limits(std::mem::take(updates));
         }
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+    use tokio::io::{BufReader, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_drain_stops_at_a_partial_frame_without_advancing_time() -> io::Result<()> {
+        for runtime in ["codex", "pi"] {
+            let (mut child, pipe) = duplex(128);
+            let mut reader = SessionOutput::with_input(BufReader::new(pipe), runtime, sink());
+            child.write_all(b"a\nb\nc\nd\npar").await?;
+            let start = tokio::time::Instant::now();
+            assert_eq!(reader.next_line().await?.as_deref(), Some("a"));
+            for word in ["b", "c", "d"] {
+                assert_eq!(reader.ready_line().unwrap()?.as_deref(), Some(word));
+            }
+            assert!(reader.ready_line().is_none());
+            assert_eq!(tokio::time::Instant::now(), start);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            child.write_all(b"tial\n").await?;
+            assert_eq!(reader.next_line().await?.as_deref(), Some("partial"));
+        }
+        Ok(())
     }
 }

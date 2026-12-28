@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, time::timeout};
+use uuid::Uuid;
 
 fn adapter(level: &str) -> Adapter {
     Adapter::new(
@@ -333,7 +334,7 @@ async fn managed_selection_failure_retires_the_worker_and_preserves_the_binding(
             let mut hub = state.lock().unwrap();
             assert_eq!(hub.completed[0]["outcome"], "completed");
             let saved = hub.started[0].clone();
-            assert!(saved.is_string());
+            Uuid::parse_str(saved.as_str().unwrap())?;
             let mut required = claim("required");
             required["continue_thread"] = saved.clone();
             let mut resume = claim("resume");
@@ -347,9 +348,8 @@ async fn managed_selection_failure_retires_the_worker_and_preserves_the_binding(
         run().await?;
         server.abort();
         let hub = state.lock().unwrap();
-        assert_eq!(hub.started.len(), 3);
-        assert_eq!(hub.started[2], saved);
-        assert_eq!(hub.started[1] != saved, case == "acp-refuse-replacement");
+        // A replacement changes the provider conversation, not the thread.
+        assert_eq!(hub.started, [saved.clone(), saved.clone(), saved]);
         assert_eq!(hub.completed.len(), 3);
         for (index, result) in hub.completed.iter().enumerate().skip(1) {
             assert_eq!(result["outcome"], "failed");

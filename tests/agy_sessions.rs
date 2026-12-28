@@ -293,7 +293,8 @@ async fn managed_settings_changes_resume_cold_and_broken_steps_require_new_histo
                 db.query_row("SELECT thread,refusal FROM bindings", [], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?;
-            assert_eq!(row, (None, "resume_failed".to_owned()));
+            let thread = shared.lock().unwrap().starts[0].as_str().map(str::to_owned);
+            assert_eq!(row, (thread, "resume_failed".to_owned()));
         }
         run().await?;
         server.abort();
@@ -301,7 +302,7 @@ async fn managed_settings_changes_resume_cold_and_broken_steps_require_new_histo
         assert_eq!(hub.results.len(), 10);
         assert_eq!(hub.results[7]["outcome"], "interrupted");
         assert_eq!(hub.starts[7], hub.starts[0]);
-        assert_ne!(hub.starts[8], hub.starts[0]);
+        assert_eq!(hub.starts[8], hub.starts[0]);
         assert_eq!(hub.results[8]["outcome"], "completed");
         assert_eq!(hub.results[8]["session"]["why"], "resume_failed");
         assert_eq!(hub.results[9]["outcome"], "completed");

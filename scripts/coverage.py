@@ -2490,6 +2490,143 @@ supplement("repositories", "tests/mirror_races", "a_quiet_source_query_still_all
 relate("hosts/mod", "tests/acp_boundaries", "blank_text_opens_no_paragraph_and_an_empty_chunk_keeps_the_next_break",
        "a_new_message_starts_a_paragraph_and_pieces_of_one_message_join_with_nothing")
 
+relate("execute/tests", "src/turn/held/sessions", "only_tools_reservations_and_busy_answers_keep_a_limited_turn",
+       "a_tool_the_drive_saw_before_it_failed_keeps_the_turn_from_any_fallback")
+relate("execute/tests", "src/turn/held/sessions", "only_tools_reservations_and_busy_answers_keep_a_limited_turn",
+       "a_turn_at_capacity_after_it_acted_keeps_its_thread_and_the_next_turn_continues_it")
+relate("execute/tests", "src/turn/held/sessions", "only_an_interrupted_primary_treats_a_failed_save_as_fatal",
+       "a_completed_turn_is_not_replayed_on_fallback_when_local_session_state_cannot_be_saved")
+supplement("execute/tests", "tests/fallback_sessions", "a_tool_before_the_limit_ends_the_turn_and_a_notice_does_not",
+       "a_turn_whose_tool_ran_before_its_quota_ran_out_never_falls_back")
+relate("execute/tests", "tests/fallback_sessions", "a_tool_before_the_limit_ends_the_turn_and_a_notice_does_not",
+       "a_turn_whose_tool_ran_never_takes_the_companys_fallback_either")
+supplement("execute/tests", "tests/fallback_sessions", "a_finished_turn_survives_each_failed_session_save_without_a_replay",
+       "a_completed_turn_is_not_replayed_on_fallback_when_local_session_state_cannot_be_saved")
+supplement("execute/tests", "tests/fallback_sessions", "a_task_keeps_one_side_session_per_fallback_model",
+       "a_tasks_next_limit_fallback_on_the_same_model_resumes_its_side_session")
+supplement("execute/tests", "tests/fallback_sessions", "a_task_keeps_one_side_session_per_fallback_model",
+       "a_fallback_hop_leaves_the_primarys_saved_session_for_its_next_turn")
+relate("execute/tests", "tests/fallback_sessions", "a_limit_mid_turn_resumes_the_side_session_a_held_turn_used",
+       "a_primary_out_of_quota_mid_turn_resumes_the_tasks_side_session_on_its_fallback")
+supplement("execute/tests", "tests/fallback_sessions", "a_limit_mid_turn_resumes_the_side_session_a_held_turn_used",
+       "a_fallback_hop_leaves_the_primarys_saved_session_for_its_next_turn")
+relate("execute/tests", "tests/fallback_sessions", "compacting_first_replaces_only_the_side_session",
+       "a_limit_fallback_told_to_compact_first_begins_a_new_side_session")
+relate("execute/tests", "tests/fallback_sessions", "a_lost_cleared_or_chat_side_session_starts_again_as_a_fallback",
+       "a_limit_fallback_begins_a_new_side_session_when_its_last_one_cannot_serve")
+relate("hosts/claude", "tests/claude_wait", "an_answered_turn_hands_over_its_shell_when_the_wait_ends",
+       "an_answered_turn_waiting_only_on_its_shell_ends_and_the_shell_runs_on")
+relate("hosts/claude", "tests/claude_wait", "model_work_and_subagents_outlast_the_wait",
+       "a_turn_still_working_or_running_a_subagent_waits_as_before")
+supplement("hosts/claude", "tests/claude_wait", "a_shell_that_ends_in_time_completes_the_turn_without_a_wait",
+       "the_turn_ends_when_its_background_work_does")
+relate("hosts/claude", "tests/claude_wait", "a_follow_up_restarts_the_wait_until_expiry_and_is_refused_after_it",
+       "a_follow_up_sent_while_the_wait_ends_is_refused_for_the_next_turn_not_lost")
+relate("hosts/claude", "tests/claude_wait", "a_stop_or_an_exit_during_the_lookup_hands_over_no_shell",
+       "a_turn_cut_short_while_its_wait_looks_for_shells_leaves_nothing_running")
+relate("hosts/claude", "tests/claude_wait", "only_a_shell_with_its_own_output_file_is_retained",
+       "a_turn_ended_on_its_wait_keeps_its_shell_and_stops_the_rest")
+relate("hosts/claude", "tests/claude_wait", "only_a_plain_ci_watch_is_recorded",
+       "only_a_bare_ci_watch_is_one")
+supplement("hosts/claude", "tests/claude_wait", "a_managed_subagent_outlasts_the_wait_and_reads_a_follow_up",
+       "a_follow_up_is_answered_while_background_work_runs")
+relate("execute/tests", "tests/session_notes", "each_short_prompt_opens_with_its_own_run_until_context_may_be_gone",
+       "a_resumed_claude_turn_is_given_its_standing_lines_again_only_after_they_may_be_gone")
+relate("execute/tests", "tests/session_notes", "a_session_without_room_repeats_everything_except_the_rules_it_holds",
+       "a_compaction_during_a_turn_gives_back_the_repo_rules_it_left_out_after_each_boundary")
+supplement("execute/tests", "tests/session_notes", "a_session_without_room_repeats_everything_except_the_rules_it_holds",
+       "a_session_near_its_compact_at_or_of_unknown_size_gets_the_whole_prompt")
+relate("execute/tests", "tests/session_notes", "a_failed_turn_never_counts_as_giving_the_rules",
+       "a_turn_that_does_not_complete_leaves_its_repo_rules_to_be_given_again")
+relate("execute/tests", "tests/session_notes", "a_command_sends_only_its_text_and_gives_nothing_to_the_session",
+       "a_command_turn_does_not_count_as_giving_the_session_its_repo_rules")
+supplement("execute/tests", "tests/session_notes", "receipts_follow_the_text_each_session_received",
+       "a_turn_tells_tico_which_notes_lists_its_prompt_gave")
+supplement("execute/tests", "tests/session_notes", "receipts_follow_the_text_each_session_received",
+       "a_compaction_that_gives_back_the_notes_a_turn_held_reports_them_as_given")
+relate("execute/tests", "tests/session_notes", "a_replacement_gets_the_whole_prompt_with_notes_ahead_of_the_card",
+       "a_replacement_prompt_is_a_new_sessions_whole_prompt_whatever_the_thread_was_told")
+supplement("execute/tests", "tests/session_notes", "a_replacement_gets_the_whole_prompt_with_notes_ahead_of_the_card",
+       "a_new_sessions_notes_go_before_the_run_header_which_ends_the_prompt")
+relate("execute/tests", "tests/session_notes", "a_replacement_gets_the_whole_prompt_with_notes_ahead_of_the_card",
+       "a_session_the_provider_refuses_on_the_new_plan_is_replaced_and_says_so")
+supplement("execute/tests", "tests/session_notes", "a_fallback_session_holds_its_own_notes_and_leaves_the_primarys_rules",
+       "a_resumed_fallback_side_session_is_not_given_unchanged_notes_again")
+supplement("gittests", "tests/task_lifecycle", "attached_checkout_replays_its_first_proof_and_closing_saves_the_draft",
+       "an_attached_worktree_is_registered_and_certified_ready")
+relate("gittests", "tests/task_lifecycle", "attached_checkout_replays_its_first_proof_and_closing_saves_the_draft",
+       "an_attached_worktree_is_certified_then_saved_to_a_wip_branch_when_its_task_closes")
+supplement("gittests", "tests/task_lifecycle", "attach_refuses_incomplete_pending_and_already_owned_checkouts",
+       "an_attached_worktree_is_registered_and_certified_ready")
+supplement("gittests", "tests/task_lifecycle", "a_task_reopened_after_its_backup_keeps_the_checkout_until_it_closes_again",
+       "an_attached_worktree_is_certified_then_saved_to_a_wip_branch_when_its_task_closes")
+relate("gittests", "tests/task_lifecycle", "closing_clears_rebuildable_scratch_and_keeps_notes_and_unsaved_checkouts",
+       "a_finished_tasks_rebuildable_scratch_goes_and_its_notes_and_unsaved_checkouts_stay")
+supplement("gittests", "tests/task_lifecycle", "scratch_waits_for_other_checkouts_and_outside_folders_are_left_alone",
+       "a_finished_tasks_rebuildable_scratch_goes_and_its_notes_and_unsaved_checkouts_stay")
+relate("gittests", "tests/task_lifecycle", "a_reserved_checkout_reports_each_phase_and_resumes_after_a_lost_report",
+       "a_worktree_reserved_for_a_waiting_task_is_checked_out_set_up_and_reported_ready")
+supplement("gittests", "tests/task_lifecycle", "a_failed_setup_is_recorded_once_and_waits_for_an_explicit_retry",
+       "a_failed_setup_is_kept_until_worktree_setup_runs_it_again")
+supplement("gittests", "tests/task_lifecycle", "a_reservation_refuses_low_space_occupied_paths_and_edits_before_setup",
+       "a_worktree_reserved_for_a_waiting_task_is_checked_out_set_up_and_reported_ready")
+relate("gittests", "tests/task_lifecycle", "only_a_whole_checkout_loses_its_stale_creation_lock",
+       "a_stopped_checkout_is_never_handed_to_a_turn_or_removed")
+relate("gittests", "tests/task_lifecycle", "only_a_whole_checkout_loses_its_stale_creation_lock",
+       "a_whole_checkout_left_locked_initializing_is_unlocked_and_removed_when_finished")
+supplement("gittests", "tests/task_lifecycle", "closing_unlocks_a_whole_checkout_and_respects_a_persons_lock",
+       "a_whole_checkout_left_locked_initializing_is_unlocked_and_removed_when_finished")
+relate("gittests", "tests/task_lifecycle", "a_pipe_in_place_of_the_lock_never_delays_a_session",
+       "a_fifo_in_place_of_a_worktrees_lock_file_never_holds_up_its_turn")
+supplement("gittests", "tests/restore_checkout", "reopening_moves_a_plain_folder_aside_whole_and_names_it",
+       "a_reopened_task_gets_its_checkout_back_and_keeps_a_leftover_folders_files_beside_it")
+relate("gittests", "tests/restore_checkout", "a_dead_git_pointer_and_an_unsaved_edit_are_kept_byte_for_byte",
+       "a_leftover_folder_with_a_broken_git_file_and_an_edit_is_kept_unchanged_while_the_checkout_comes_back")
+relate("gittests", "tests/restore_checkout", "a_blocked_move_leaves_every_file_in_place",
+       "a_restore_that_cannot_move_the_leftover_folder_aside_moves_and_deletes_nothing")
+relate("gittests", "tests/restore_checkout", "a_link_or_a_file_at_the_path_stays_as_it_is",
+       "a_restore_path_that_is_a_symlink_or_a_file_is_left_as_it_is")
+relate("gittests", "tests/restore_checkout", "an_unrelated_working_repository_is_never_moved",
+       "a_restore_path_holding_a_working_git_checkout_is_never_moved")
+relate("gittests", "tests/restore_checkout", "repeating_a_finished_restore_keeps_the_checkout_and_the_same_note",
+       "a_restore_retried_after_its_checkout_was_made_keeps_it_and_still_names_the_kept_folder")
+relate("gittests", "tests/restore_checkout", "a_retry_after_a_failed_checkout_still_names_the_moved_folder",
+       "a_restore_that_failed_after_the_move_names_the_kept_folder_when_a_later_try_succeeds")
+relate("gittests", "tests/restore_checkout", "low_disk_cleanup_of_a_finished_task_skips_kept_folders",
+       "finished_task_cleanup_leaves_folders_a_restore_kept_untouched")
+relate("afterwatch", "tests/afterwatch", "one_masked_report_follows_the_last_command",
+       "without_a_restart_the_output_is_sent_scrubbed")
+relate("afterwatch", "tests/afterwatch", "a_restart_reports_unfinished_commands_as_interrupted_without_output",
+       "after_a_restart_a_turn_that_held_secrets_gets_one_wake_with_its_output_withheld")
+relate("afterwatch", "tests/afterwatch", "only_a_signal_after_the_limit_counts_as_stopped_by_it",
+       "the_run_limit_ends_a_kept_commands_whole_workload_and_nothing_else")
+relate("afterwatch", "tests/afterwatch", "the_next_prompt_names_only_masked_commands_that_still_run",
+       "a_restored_legacy_watch_names_no_raw_description_in_the_next_turns_prompt")
+relate("hosts/codex", "tests/codex_context", "only_a_retaining_release_takes_instructions_out_of_the_prompt",
+       "standing_lines_go_to_codex_as_additional_context_in_entries_it_does_not_cut")
+supplement("hosts/codex", "tests/codex_context", "entries_end_at_a_paragraph_then_a_line_then_a_character",
+       "standing_lines_go_to_codex_as_additional_context_in_entries_it_does_not_cut")
+relate("hosts/codex", "tests/codex_context", "cached_instructions_follow_the_attempt_and_the_running_release",
+       "cached_instructions_go_only_to_a_codex_that_takes_them_now")
+supplement("hosts/codex", "tests/codex_context", "managed_skills_and_instructions_are_negotiated_separately",
+       "the_app_server_gets_the_turns_skill_root_once_and_a_refusal_still_runs_the_turn")
+relate("hosts/codex", "tests/codex_context", "a_broken_release_is_refused_before_a_session_opens",
+       "a_known_broken_codex_is_refused_when_its_session_opens")
+supplement("hosts/codex", "tests/codex_context", "only_a_listed_release_or_an_invalid_list_is_refused",
+       "a_known_broken_codex_is_refused_when_its_session_opens")
+supplement("hosts/codex", "src/providers/codex/frames", "a_new_skill_folder_and_new_instructions_reach_a_warm_process",
+       "a_turns_own_company_skills_folder_keeps_the_app_server_and_is_given_to_it")
+relate("execute/tests", "tests/runner", "managed_codex_separates_standing_lines_but_leaves_editable_data_in_the_turn",
+       "a_codex_turn_sends_its_standing_lines_as_additional_context")
+supplement("prompt", "tests/runner", "managed_codex_separates_standing_lines_but_leaves_editable_data_in_the_turn",
+       "standing_lines_leave_editable_data_in_the_turn_text")
+supplement("prompt", "tests/session_notes", "a_command_sends_only_its_text_and_gives_nothing_to_the_session",
+       "a_turn_reports_each_notes_list_as_given_held_or_retracted")
+relate("execute/tests", "tests/claude_restore", "a_managed_turn_restores_history_and_an_acknowledged_follow_up",
+       "a_resumed_session_found_missing_restarts_with_a_new_sessions_whole_prompt")
+supplement("hosts/claude", "tests/claude_wait", "a_managed_shell_outlives_the_turn_and_reports_once_after_acceptance",
+       "an_answered_turn_waiting_only_on_its_shell_ends_and_the_shell_runs_on")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

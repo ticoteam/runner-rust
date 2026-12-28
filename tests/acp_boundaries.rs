@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, sync::Notify, time::timeout};
+use uuid::Uuid;
 
 const NOTICE: &str = "⚠ Weekly quota reached. Resets in 1h";
 
@@ -440,6 +441,7 @@ async fn handle(
         ["attempts", _, "events"] => {
             let rows = body["events"].as_array().unwrap();
             for row in rows.iter().filter(|row| row["kind"] == "delta") {
+                assert_eq!(row["payload"]["thread_id"], *record.started.last().unwrap());
                 let text = row["payload"]["text"].as_str().unwrap();
                 record.deltas.push(text.to_owned());
                 if text == "Synthetic partial" {
@@ -456,9 +458,27 @@ async fn handle(
     })
 }
 
-/// Run each case in its own runner process against one private root. The
-/// limited case must be last, because it parks the synthetic login.
-async fn managed(cases: &[&str]) -> Result<(Record, Vec<Option<String>>)> {
+const SEED: &str = "Seed ACP fixture";
+const LOAD: &str = "Require ACP load";
+
+/// The hub's thread and the provider conversation saved for each binding.
+type Saved = Vec<(Option<String>, Option<String>)>;
+
+fn saved(root: &std::path::Path) -> Result<Saved> {
+    let db = Connection::open(root.join("runner-state/continuity.sqlite"))?;
+    let mut query = db.prepare(
+        "SELECT b.thread, a.conversation FROM bindings b
+         LEFT JOIN acp_conversations a ON a.thread=b.thread",
+    )?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Run each message in its own runner process against one private root and
+/// read the saved sessions after each exit. A refusal must be last, because
+/// it parks the synthetic login. The case is part of the session's identity,
+/// so every message uses the same one.
+async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -481,13 +501,14 @@ async fn managed(cases: &[&str]) -> Result<(Record, Vec<Option<String>>)> {
         .route("/api/v2/runners/me/events", get(|| async { "" }))
         .with_state(hub.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for (index, case) in cases.iter().enumerate() {
+    let mut sessions = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
         let id = format!("turn-{index}");
         hub.record.lock().unwrap().queue.push_back(json!({
             "id":id,"lane":"main","bot":"test","lease_seconds":60,
             "config":{"runtime":"antigravity","model":"demo",
                 "reasoning_effort":"medium","synthetic_case":case},
-            "message":{"id":id,"from_actor":"human:test","body":"hello"},
+            "message":{"id":id,"from_actor":"human:test","body":body},
             "conversation":{"id":"room"}}));
         let mut runner = Command::new(env!("CARGO_BIN_EXE_tico-runner"))
             .env_clear()
@@ -498,7 +519,7 @@ async fn managed(cases: &[&str]) -> Result<(Record, Vec<Option<String>>)> {
             .arg(&config)
             .args(["run", "--once"])
             .spawn()?;
-        if *case == "acp-held-limit" {
+        if case == "acp-held-limit" && *body != SEED {
             // Refuse only after the partial text has reached the hub.
             timeout(Duration::from_secs(15), hub.partial.notified()).await?;
             for dir in fs::read_dir(root.path().join("runner-state/work"))? {
@@ -509,26 +530,29 @@ async fn managed(cases: &[&str]) -> Result<(Record, Vec<Option<String>>)> {
         }
         let status = timeout(Duration::from_secs(20), runner.wait()).await??;
         ensure!(status.success(), "{case}");
+        sessions.push(saved(root.path())?);
     }
     server.abort();
-    let db = Connection::open(root.path().join("runner-state/continuity.sqlite"))?;
-    let threads = db
-        .prepare("SELECT thread FROM bindings")?
-        .query_map([], |row| row.get::<_, Option<String>>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let record = std::mem::take(&mut *hub.record.lock().unwrap());
-    Ok((record, threads))
+    Ok((record, sessions))
 }
 
 #[tokio::test]
 async fn managed_refusals_keep_the_saved_binding_with_and_without_partial_text() -> Result<()> {
     for case in ["acp-held-limit", "acp-limited"] {
-        let (record, threads) = managed(&["ok", case]).await?;
+        let (record, sessions) = managed(case, &[SEED, LOAD]).await?;
         assert_eq!(record.completed.len(), 2, "{case}");
-        assert_eq!(record.completed[0]["outcome"], "completed");
-        let saved = record.started[0].as_str().unwrap();
-        assert_eq!(record.started, [saved, saved]);
-        assert_eq!(threads, [Some(saved.to_owned())]);
+        assert_eq!(record.completed[0]["outcome"], "completed", "{case}");
+        // The hub's thread is the runner's own. The fixture refuses the
+        // second process unless it loads the provider's conversation.
+        let thread = record.started[0].as_str().unwrap();
+        Uuid::parse_str(thread)?;
+        assert_eq!(record.started, [thread, thread]);
+        let pair = (
+            Some(thread.to_owned()),
+            Some("acp-fixture-provider".to_owned()),
+        );
+        assert_eq!(sessions, [vec![pair.clone()], vec![pair]], "{case}");
         let last = &record.completed[1];
         assert_eq!(last["outcome"], "failed");
         assert_eq!(last["limited"], true);
@@ -548,11 +572,16 @@ async fn managed_refusals_keep_the_saved_binding_with_and_without_partial_text()
 
 #[tokio::test]
 async fn a_managed_first_turn_refused_before_work_saves_no_conversation() -> Result<()> {
-    let (record, threads) = managed(&["acp-limited"]).await?;
+    let (record, sessions) = managed("acp-limited", &["hello"]).await?;
     assert_eq!(record.completed.len(), 1);
     assert_eq!(record.completed[0]["outcome"], "failed");
     assert_eq!(record.completed[0]["limited"], true);
     assert!(record.deltas.is_empty());
-    assert!(threads.iter().all(Option::is_none));
+    Uuid::parse_str(record.started[0].as_str().unwrap())?;
+    assert!(
+        sessions[0]
+            .iter()
+            .all(|(thread, conversation)| thread.is_none() && conversation.is_none())
+    );
     Ok(())
 }

@@ -1,4 +1,6 @@
+pub mod afterwatch;
 mod authority;
+pub(crate) mod background;
 mod capacity;
 mod capture;
 mod failed_tools;
@@ -7,6 +9,7 @@ mod grant;
 mod handoff;
 mod held;
 mod inputs;
+pub mod late_reply;
 mod leases;
 pub mod limits;
 mod observations;
@@ -399,6 +402,9 @@ impl Worker {
                     } else if let Some(account) = &report.account {
                         account.try_record(&event)?;
                     }
+                    if let Some(thread) = &report.logical_thread {
+                        event["thread_id"] = json!(thread);
+                    }
                     let kind = event
                         .as_object_mut()
                         .and_then(|obj| obj.remove("kind"))
@@ -436,8 +442,9 @@ impl Worker {
                             if self.adapter.confirmed()
                                 && let Some(thread) = self.adapter.thread_id()
                                 && let Some(first) = report.first_session.take()
+                                && let Some(text) = held::confirm(first, store, id, thread)
                             {
-                                first.remember(store, id, thread)?;
+                                stream.append("diagnostic", json!({"text":text})).await?;
                             }
                             if let Some(handoff) = &mut report.handoff {
                                 handoff.confirm(&self.adapter).await?;
@@ -502,10 +509,12 @@ fn starts_top_level_tool(event: &Value) -> bool {
 
 #[derive(Default)]
 struct Report {
+    logical_thread: Option<String>,
     first_session: Option<continuity::FirstSession>,
     handoff: Option<handoff::Handoff>,
     meter: crate::meter::Meter,
     provider_ended: bool,
+    ended_on_wait: bool,
     tokens_in: Option<u64>,
     tokens_out: Option<u64>,
     output_seen: bool,
@@ -585,6 +594,8 @@ impl Report {
 
 #[derive(Clone)]
 pub struct Engine {
+    pub(crate) shells: Option<background::Shells>,
+    pub(crate) codex_exclusions: Value,
     limits: limits::Limits,
     pub diagnostics: crate::perf::Diagnostics,
     pub(crate) usage_features: Arc<Mutex<crate::meter::Features>>,
@@ -627,6 +638,8 @@ impl Engine {
         }
         Ok(Self {
             limits,
+            shells: None,
+            codex_exclusions: Value::Null,
             diagnostics: Default::default(),
             usage_features: Default::default(),
             run_diagnostics: Default::default(),
@@ -915,6 +928,9 @@ impl Engine {
             _=authority.revoked()=>Err(LeaseLost.into()),
             result=work=>result,
         };
+        if let Some(shells) = &self.shells {
+            shells.settled(id, result.is_ok());
+        }
         supervisors.shutdown().await;
         flight::end(
             &self.store,
@@ -1221,6 +1237,9 @@ impl Engine {
             .skip(usize::from(held.is_some()))
             .collect::<std::collections::VecDeque<_>>();
         while let Some((index, mut settings)) = options.pop_front() {
+            if settings["runtime"] == "codex" {
+                settings["broken_versions"] = self.codex_exclusions.clone();
+            }
             let account = match self
                 .accounts
                 .activate(&self.hub, grant.as_ref().unwrap_or(attempt), &settings)
@@ -1280,6 +1299,8 @@ impl Engine {
             let mut call = voice::Call::from_attempt(attempt);
             if let Some(call) = &mut call {
                 call.bind(&self.store, &placed, &mut settings)?;
+            } else {
+                plan.assign_thread();
             }
             admission.resumable = plan.resumable() || call.is_some();
             flight::mark(&self.store, id, "placed");
@@ -1521,6 +1542,16 @@ impl Engine {
                     return self.unstarted(id, &control, held.is_some()).await;
                 }
             }
+            let mut late_text = String::new();
+            if let Some(previous) = worker.output.take_late() {
+                for reply in previous.replies {
+                    if *control.borrow() != Control::Run {
+                        break;
+                    }
+                    worker.send(&reply).await?;
+                }
+                late_text = previous.text;
+            }
             worker.skills = skill_dir;
             // Flight facts retain the first observation. Only the child
             // which will receive this prompt determines the warm result.
@@ -1528,7 +1559,20 @@ impl Engine {
             let opening = match &call {
                 Some(_) if !worker.claude => worker.adapter.open_voice(),
                 Some(c) => worker.adapter.begin(&c.primer(true)),
-                None => worker.adapter.begin(&plan.prompt(&placed)),
+                None => {
+                    let mut prompt = plan.prompt(&placed);
+                    if worker.claude
+                        && let Some(shells) = &self.shells
+                        && let Some(thread) = worker.adapter.thread_id()
+                        && let Some(note) = shells
+                            .watch
+                            .note(attempt["bot"].as_str().unwrap_or_default(), thread)?
+                    {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(&note);
+                    }
+                    worker.adapter.begin_codex(&prompt, &plan.standing())
+                }
             };
             let prepared = tokio::select! {
                 biased;
@@ -1556,7 +1600,12 @@ impl Engine {
                 }
                 Some(_) => {
                     report.outcome = "failed";
-                    report.error = json!("Provider session could not be opened");
+                    report.error = json!(
+                        worker
+                            .adapter
+                            .codex_refusal()
+                            .unwrap_or("Provider session could not be opened")
+                    );
                     break;
                 }
             };
@@ -1569,10 +1618,12 @@ impl Engine {
                 worker
                     .adapter
                     .acp_replacement_prompt(&mut effects, || plan.replacement_prompt(&placed));
+                if !late_text.is_empty() && worker.adapter.active() {
+                    effects.extend(worker.adapter.acp_prefix(late_text));
+                }
             }
             if first {
-                let started =
-                    json!({"thread_id":original.as_deref().or_else(||worker.adapter.thread_id())});
+                let started = json!({"thread_id":original.as_deref().or_else(||plan.thread(worker.adapter.thread_id()))});
                 if !acknowledged
                     && !self
                         .start(id, &started, &mut admission, &mut control)
@@ -1597,7 +1648,8 @@ impl Engine {
                 delivery.landed().await;
             }
             report = Report {
-                first_session: if call.is_none() {
+                logical_thread: plan.thread(None).map(str::to_owned),
+                first_session: if call.is_none() && !plan.keeps_thread() {
                     plan.first_session()
                 } else {
                     None
@@ -1732,7 +1784,9 @@ impl Engine {
             }
             if report.outcome == "completed" {
                 let (context, compacted) = worker.adapter.prompt_context();
-                plan.context(context, compacted);
+                // A replacement confirms the binding, but its first resumed prompt
+                // must repeat all instructions before we can shorten one again.
+                plan.context(context, compacted || worker.adapter.claude_restored());
             }
             if worker.adapter.restored() {
                 plan.refreshed();
@@ -1747,10 +1801,10 @@ impl Engine {
             } else {
                 None
             };
-            if report.outcome == "failed" && worker.adapter.acp_broken() {
-                plan.stage_broken_acp()?;
-            } else {
-                plan.stage_with_drain(thread, report.outcome, &report.error, drained_goal)?;
+            let broken = report.outcome == "failed" && worker.adapter.acp_broken();
+            let unsaved = held::save(&mut plan, thread, &report, broken, drained_goal)?;
+            if let Some(text) = unsaved {
+                stream.append("diagnostic", json!({"text":text})).await?;
             }
             notes = plan.notes();
             if index == 0 {
@@ -1758,7 +1812,7 @@ impl Engine {
             } else {
                 fallback = Some(settings["harness"].clone());
             }
-            session = plan.session(reused);
+            session = held::describe(&plan, reused);
             if worker.adapter.voice_resumed() {
                 session = json!({"kind":"resumed","why":null,"detail":null});
             } else if compacted && session["kind"] == "resumed" {
@@ -1769,6 +1823,7 @@ impl Engine {
             let features = *self.threads.lock().unwrap();
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
             if !lost
+                && unsaved.is_none()
                 && features.source
                 && ((report.limit && (report.used_tool || has_text))
                     || (features.capacity && after_action))
@@ -1776,6 +1831,7 @@ impl Engine {
                 source_continuation = plan.source(thread);
             }
             report.continues = !lost
+                && unsaved.is_none()
                 && features.capacity
                 && after_action
                 && report.outcome == "failed"
@@ -1790,18 +1846,32 @@ impl Engine {
                 && thread.is_some()
                 && report.undelivered.is_empty();
             if !lost
+                && unsaved.is_none()
                 && keep
                 && (report.outcome == "completed" || ended_interrupt)
+                && !report.ended_on_wait
                 && worker.adapter.codex_parkable()
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
             {
+                if first
+                    && !plan.is_side()
+                    && matches!(settings["runtime"].as_str(), Some("antigravity" | "agy"))
+                    && let Some(provider) = worker.adapter.thread_id()
+                {
+                    worker.output.watch_late(late_reply::Late::new(
+                        self.hub.clone(),
+                        attempt,
+                        provider,
+                        &worker.relay_keys,
+                    )?);
+                }
                 worker.capture = None;
                 worker.last_attempt = id.to_owned();
                 parked = Some((key, worker));
             }
             if lost
-                || !continuity::may_fallback(attempt, report.limit, report.used_tool, has_text)
+                || !held::may_move(attempt, &report, source_continuation.is_some())
                 || report.meter.full()
             {
                 break;
@@ -1979,6 +2049,7 @@ impl Engine {
         let (id, mut effects, authority, mut relaunch) = request;
         let mut inbox = inputs::Inbox::default();
         let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
+        let mut companion = None;
         let mut carrying = false;
         let mut poll = inputs::Cadence::new();
         let mut checking_goal = false;
@@ -2190,7 +2261,18 @@ impl Engine {
                 effects = Vec::new();
                 continue;
             }
-            let claude_due = worker.adapter.claude_deadline();
+            let shell_due = worker.adapter.claude_wait_deadline();
+            if shell_due.is_some()
+                && companion.is_none()
+                && self.shells.is_some()
+                && relaunch.settings["synthetic_case"] == "claude-shell"
+            {
+                companion = Some(background::launch()?);
+            }
+            let claude_due = worker
+                .adapter
+                .claude_deadline()
+                .filter(|due| shell_due.is_none_or(|shell| *due < shell));
             let acp_due = worker.adapter.acp_silence_deadline();
             let codex_due = worker.adapter.codex_retry_deadline();
             effects = tokio::select! {
@@ -2199,6 +2281,31 @@ impl Engine {
                 },
                 _=async{if let Some(at)=acp_due{sleep_until(at).await}},if grace.is_none() && acp_due.is_some()=>{
                     worker.adapter.acp_silence()
+                },
+                _=async{if let Some(at)=shell_due{sleep_until(at).await}},if grace.is_none() && shell_due.is_some()=>{
+                    if *control.borrow()!=Control::Run {continue;}
+                    let Some(mut held) = worker.adapter.claude_wait_expired() else {continue;};
+                    let until=authority.deadline();
+                    if let Some(child)=companion.as_mut()
+                        && child.try_wait()?.is_none()
+                        && let Some(pid)=child.id()
+                        && let Some(shell)=held.shells.iter_mut().find(|s|s.task_id=="fixture-job") {
+                        shell.retain(pid, "fixture/tasks/fixture-job.output");
+                    }
+                    let (mut events, kept)=worker.adapter.claude_wait_finish(held);
+                    report.ended_on_wait=true;
+                    if let (Some(shells), Some(held), Some(child))=(&self.shells,kept,companion.take())
+                        && held.shells.iter().any(|s|s.retained()) {
+                        shells.keep(relaunch.attempt, worker.adapter.thread_id().unwrap_or_default(), held.record(), until, child)?;
+                    }
+                    let remaining=until.saturating_duration_since(Instant::now());
+                    for event in &mut events {
+                        if let Effect::Event(row)=event && row["background_wait"].is_object() {
+                            row["background_wait"]["minutes_saved"]=json!(remaining.as_secs()/60);
+                            row["background_wait"]["until"]=json!((chrono::Utc::now()+remaining).to_rfc3339());
+                        }
+                    }
+                    events
                 },
                 _=async{if let Some(at)=claude_due{sleep_until(at).await}},if grace.is_none() && claude_due.is_some()=>{
                     if let Some(done) = worker.adapter.claude_summary_ready() {

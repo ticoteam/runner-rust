@@ -56,11 +56,9 @@ impl Worker {
         report: &mut Report,
         control: &mut watch::Receiver<Control>,
     ) -> Vec<Effect> {
-        // The first output has no earlier upload to hide the gather delay.
-        // Publish it before borrowing another frame from the child.
-        if !report.output_seen {
-            return batch;
-        }
+        // Match the ready queue drain even on first output. Never start a
+        // timed wait until an earlier row has already been published.
+        let wait = report.output_seen;
         let [first] = batch.as_slice() else {
             return batch;
         };
@@ -73,12 +71,16 @@ impl Worker {
         }
         let until = Instant::now() + WINDOW;
         while size < ROW_BYTES && Instant::now() < until && *control.borrow() == Control::Run {
-            let record = tokio::select! {
-                biased;
-                _ = control.changed() => break,
-                result = timeout_at(until,self.output.next_line()) => result,
+            let record = if wait {
+                tokio::select! {
+                    biased;
+                    _ = control.changed() => break,
+                    result = timeout_at(until,self.output.next_line()) => result.ok(),
+                }
+            } else {
+                self.output.ready_line()
             };
-            let Ok(Ok(Some(line))) = record else { break };
+            let Some(Ok(Some(line))) = record else { break };
             let next = self.line(store, id, &line);
             let mut boundary = false;
             for effect in &next {
@@ -146,6 +148,16 @@ mod tests {
                 Effect::Close,
                 word("b")
             ]
+        );
+    }
+
+    #[test]
+    fn separate_items_and_voice_frames_never_merge() {
+        let item = |id: &str| Effect::Event(json!({"kind":"delta","item_id":id,"text":"hello"}));
+        let voice = || Effect::Event(json!({"kind":"delta","voice_turn":3,"text":"hello"}));
+        assert_eq!(
+            joined(vec![item("a"), item("b"), voice(), voice()]),
+            vec![item("a"), item("b"), voice(), voice()]
         );
     }
 

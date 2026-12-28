@@ -1,7 +1,8 @@
 # Antigravity work and output boundaries
 
 Assignment 163 compares [the pinned Antigravity host](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/antigravity.rs)
-with the synthetic [ACP adapter](../src/providers/acp.rs).
+with the synthetic [ACP adapter](../src/providers/acp.rs). Assignment 174 adds
+the [logical thread](../src/continuity/acp.rs) used by managed sessions.
 
 Hosted verification is pending. Nothing here has been compiled or run.
 
@@ -28,6 +29,26 @@ These gaps were found by reading and changed in the adapter:
 The other rules in the table already matched by reading. They now have
 direct tests.
 
+## Logical thread and provider conversation
+
+The pin names a thread before Antigravity starts and records the agent's
+own conversation separately. The hub never sees the conversation id. The
+managed runner now does the same:
+
+- `bindings.thread` holds the logical thread, a new UUID on the first turn.
+  The hub sees it in the start receipt, events and source continuations.
+- `acp_conversations` maps that thread to the provider conversation. Both
+  are saved in the transaction that settles the accepted completion.
+- The adapter still receives and returns only the provider conversation.
+  Its frames, unmanaged use and strict replay do not change.
+- A replacement changes the conversation and keeps the thread.
+- A broken conversation is let go and its thread is kept. A turn that must
+  continue it stops. The next ordinary turn opens another conversation with
+  the history, under the same thread.
+- A binding without a row predates the split. Its saved id is used as the
+  conversation and stays the logical thread.
+- A Clear or a finished side session also removes the unused row.
+
 ## Evidence
 
 | New test | Pinned test |
@@ -44,25 +65,57 @@ direct tests.
 | `a_replacement_refused_before_work_gives_way_to_the_saved_conversation` | `a_replacement_refused_before_any_work_keeps_the_saved_record` |
 | `a_new_conversation_is_continued_only_after_work_or_success` | `a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded` |
 | `a_stopped_prompt_commits_its_conversation_only_with_a_result` | `a_stopped_turn_is_cancelled_in_agy_and_its_process_kept` (partial: process reuse is not checked) |
-| `managed_refusals_keep_the_saved_binding_with_and_without_partial_text` | `a_refusal_before_any_work_keeps_the_saved_conversation` (managed) |
+| `managed_refusals_keep_the_saved_binding_with_and_without_partial_text` | `a_refusal_before_any_work_keeps_the_saved_conversation`, `turn_launch_keeps_the_bot_identity_and_a_supervisor_only_record` (managed, thread and conversation ids only) |
 | `a_managed_first_turn_refused_before_work_saves_no_conversation` | `a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded` (managed) |
+| `managed_selection_failure_retires_the_worker_and_preserves_the_binding` in [acp_selection](../tests/acp_selection.rs) | `a_replacement_refused_before_any_work_keeps_the_saved_record` (partial: refused replacement case) |
+| `a_replacement_changes_the_conversation_and_never_the_thread` | `a_conversation_agy_did_not_resume_is_replaced_and_the_turn_runs_once` (saved ids only) |
+| `a_broken_conversation_is_let_go_and_its_thread_is_kept` | `a_thread_whose_conversation_has_a_broken_thinking_signature_goes_on_in_a_new_one_told_everything`, `a_turn_that_must_continue_its_conversation_stops_rather_than_start_another` (saved ids only) |
+| `a_binding_from_before_the_split_keeps_the_thread_the_hub_knows` | No exact pair. Covers this runner's older bindings |
+| `a_rejected_completion_or_clear_leaves_no_stray_conversation` | No exact pair. Covers settlement and Clear |
+| `a_fallback_is_offered_and_continued_by_its_thread` | No exact pair. Covers source continuations |
+
+The last five are unit tests in [the continuity module](../src/continuity/acp.rs).
 
 The managed tests start a separate synthetic runner process for each turn,
 use a loopback hub and read the saved binding from the temporary database.
+Selection tests run their last two turns in one process and check only the
+threads the hub receives.
+
+At revision `a3f1bf6` the managed refusal test failed. It seeded the session
+with a different `synthetic_case`, which is part of the session's identity,
+so the second turn could not find the first binding. Both turns now use one
+case. The message selects the fixture's behavior: `Seed ACP fixture`
+succeeds, and `Require ACP load` needs `session/load` with the exact id
+`acp-fixture-provider`.
 
 Targeted hosted command for a trusted revision on standard GitHub-hosted Ubuntu x64
 
 ```sh
-cargo test --locked --test acp_boundaries --test acp_interruptions --test acp_selection --test agy_usage --test agy_silence --test agy_sessions --test extra_frames --test providers --test providers_replay --test live_features
+cargo test --locked --lib continuity::
+cargo test --locked --test acp_boundaries --test acp_interruptions --test acp_selection --test agy_usage --test agy_silence --test agy_sessions --test extra_frames --test providers --test providers_replay --test live_features --test source_binding --test continuity
 ```
 
 ## Integration
 
-No hook in shared code is required. The adapter calls and driver paths
-already exist. The managed tests use the existing fixtures `ok`,
-`acp-held-limit` and `acp-limited`. No Git hook was added or needed.
+The adapter needs no change. The logical thread needs these shared edits,
+handed to the coordinator as one patch:
 
-These tests read no SQLite `INTEGER` column. The one query reads text.
+- [continuity.rs](../src/continuity.rs) declares the module, creates its table,
+  resolves the conversation after the required-thread check, carries the
+  thread in the plan, proposal and source descriptor, and settles both ids
+  together.
+- [turn.rs](../src/turn.rs) assigns the thread after `Plan::open` and uses it in
+  the start receipt and events.
+- [handoff.rs](../src/turn/handoff.rs) reserves a fallback under the thread and
+  posts no later identity for a primary.
+- [agy_sessions.rs](../tests/agy_sessions.rs) expects a broken conversation to
+  keep its thread. It previously expected a new one.
+
+The two refusal cases also need the seed and load behavior in
+[synthetic.rs](../src/synthetic.rs). No Git hook was added or needed.
+
+These tests read no SQLite `INTEGER` column. The new table and every new
+query use text only.
 
 ## Decisions
 
@@ -72,8 +125,19 @@ These tests read no SQLite `INTEGER` column. The one query reads text.
 - A chunk without text produces no event and does not start a message,
   even when it names one. The pin also ignores its text and message id.
 
+- The thread is assigned after `Plan::open`, so direct users of that API
+  keep one id for both roles.
+
 ## Differences and limits
 
+- The pin saves the conversation during the turn, once it is proved. This
+  runner saves it when the hub accepts the completion.
+- After a broken conversation, the next session is reported as `new` with
+  `resume_failed`. The pin resumes its logical thread and replays history.
+- A pinned installation keeps the conversation in a private file which this
+  runner does not read. An imported thread is tried as the conversation.
+- A runner from before the split would treat the logical thread as the
+  conversation after a downgrade.
 - The adapter has no time limit for a resume request. The pinned tests
   `any_other_resumed_turn_agy_does_not_confirm_begins_a_new_conversation_after_the_wait`
   and `a_resume_slower_than_other_requests_may_be_still_continues_the_conversation`
@@ -90,9 +154,15 @@ These tests read no SQLite `INTEGER` column. The one query reads text.
 - A managed failure sends its partial text as the completion text with
   the outcome `failed`. The adapter sends no `message` event for it.
 - The managed tests do not cover a stopped provisional conversation, a
-  managed replacement or a live service.
+  successful managed replacement or a live service. Unit tests cover the
+  ids saved after a replacement. Event thread ids have no direct test.
 
 UTC checkpoints on 2026-12-28: source review 18:29:17, call sites checked
 18:32:18, adapter edits and tests written by 18:34:31, this document
 after that. No delegated agents. The start time, token use, cost and
 hosted results are unknown.
+
+Assignment 174 UTC checkpoints on 2026-12-28: source review 18:49:23, call
+sites read 18:50:33, module and hooks drafted 18:53:03, consumers checked
+18:54:39, tests and this document after that. No delegated agents. Token
+use, cost and hosted results are unknown.

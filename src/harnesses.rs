@@ -64,6 +64,13 @@ pub struct Harnesses {
 }
 
 impl Harnesses {
+    pub(crate) fn codex_exclusions(&self) -> Value {
+        self.catalog
+            .runtime("codex")
+            .map(|spec| json!(spec.version.broken()))
+            .unwrap_or_default()
+    }
+
     pub fn open(config: &Config) -> Result<Option<Self>> {
         let Some(value) = config
             .integrations

@@ -6,6 +6,13 @@ use std::io::{BufRead, Write};
 use uuid::Uuid;
 
 pub fn child(runtime: &str, case: &str) -> Result<()> {
+    if runtime == "background" && case == "wait-for-completion" {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        anyhow::ensure!(input == "done\n");
+        println!("Synthetic command completed after the turn");
+        return Ok(());
+    }
     let plan = runtime == "antigravity" && crate::accounts::antigravity::child_slot(case)?;
     if plan && case == "check" {
         return crate::accounts::antigravity::check_child();
@@ -49,8 +56,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut acp_model = Value::Null;
     let mut waiting_for_cancel = false;
     let mut approval_cancelled = false;
-    let mut output = std::io::stdout().lock();
-    let mut send = |value: Value| -> Result<()> {
+    let send = |value: Value| -> Result<()> {
+        let mut output = std::io::stdout().lock();
         writeln!(output, "{value}")?;
         output.flush()?;
         Ok(())
@@ -73,6 +80,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("antigravity" | "agy", "initialize") => send(answer(
                 json!({"protocolVersion":1,"agentInfo":{"version":"1.5.0"},
                     "agentCapabilities":{"loadSession":true}}),
+            ))?,
+            ("codex", "initialize") if case.starts_with("release-") => send(answer(
+                json!({"userAgent":format!("tico-keeper/{} (Linux)", &case["release-".len()..])}),
             ))?,
             (_, "initialize") => send(answer(
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
@@ -141,6 +151,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("codex", "turn/start" | "review/start") => {
                 anyhow::ensure!(parked_goal.is_none(), "prompt before goal interruption");
+                if matches!(case, "release-0.170.0" | "release-0.171.0") {
+                    let body = p["input"][0]["text"].as_str().unwrap_or_default();
+                    let context = p["additionalContext"].to_string();
+                    let retained = case == "release-0.171.0";
+                    anyhow::ensure!(context.contains("an AI teammate at") == retained);
+                    anyhow::ensure!(body.contains("an AI teammate at") != retained);
+                    anyhow::ensure!(
+                        body.contains("Editable station plan")
+                            && !context.contains("Editable station plan")
+                    );
+                    anyhow::ensure!(body.ends_with("reply"));
+                }
                 if case == "named-assistant" {
                     let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
                     anyhow::ensure!(
@@ -364,7 +386,17 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         }}}),
                     )?;
                 }
-                if case == "limit" {
+                if matches!(case, "tool-then-limit" | "text-then-limit") {
+                    let item = if case == "tool-then-limit" {
+                        json!({"id":"act","type":"commandExecution","command":"echo synthetic","exitCode":0})
+                    } else {
+                        json!({"id":"notice","type":"agentMessage","text":"Synthetic notice"})
+                    };
+                    send(
+                        json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item}}),
+                    )?;
+                }
+                if matches!(case, "limit" | "tool-then-limit" | "text-then-limit") {
                     send(
                         json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":{"message":"Usage limit reached","codexErrorInfo":"usageLimitExceeded"}}}}),
                     )?;
@@ -630,8 +662,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         .unwrap_or_default();
                     let has_notes = body.contains("Synthetic station policy");
                     let extra = body.ends_with("Also the QA result.");
-                    if claude_resume {
+                    let has_rules = body.contains("Synthetic checkout policy");
+                    let full = body.contains("Confirm restored session");
+                    let short = body.contains("Check subsequent resume");
+                    if full || short {
+                        anyhow::ensure!(claude_resume && !body.contains("New session."));
+                        anyhow::ensure!(has_notes == full && has_rules == full);
+                        anyhow::ensure!(
+                            body.contains("Standing instructions and data are unchanged.") == short
+                        );
+                    } else if claude_resume {
                         if !extra {
+                            anyhow::ensure!(!has_rules);
                             anyhow::ensure!(!body.contains("New session.") && !has_notes);
                             anyhow::ensure!(
                                 body.contains("Current question")
@@ -652,10 +694,15 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         anyhow::ensure!(
                             body.contains("New session. The prior transcript is unavailable here.")
                                 && has_notes
+                                && has_rules
                         );
                         continue;
                     }
-                    anyhow::ensure!(extra || body.contains("Seed prior session") && has_notes);
+                    anyhow::ensure!(
+                        full || short
+                            || extra
+                            || body.contains("Seed prior session") && has_notes && has_rules
+                    );
                     send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
                     send(
                         json!({"type":"assistant","message":{"id":"fixture","usage":{"input_tokens":105,"output_tokens":3},"content":[{"type":"text","text":text}]}}),
@@ -674,6 +721,22 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     send(json!({"type":"user","message":{"content":[
                             {"type":"tool_result","tool_use_id":"check","is_error":true,
                              "content":"Exit code 2\nBearer private-sample-two\nOne case failed"}]}}))?;
+                }
+                if case == "claude-shell" {
+                    send(
+                        json!({"type":"assistant","message":{"id":"shell","content":[
+                        {"type":"tool_use","id":"task","name":"Bash","input":{"command":"echo fixture","run_in_background":true}}]}}),
+                    )?;
+                    send(
+                        json!({"type":"system","subtype":"task_started","task_id":"fixture-job","tool_use_id":"task","is_backgrounded":true}),
+                    )?;
+                    send(json!({"type":"system","subtype":"background_tasks_changed",
+                        "tasks":[{"task_id":"fixture-job","task_type":"local_bash","description":"Fixture shell"}]}))?;
+                    send(
+                        json!({"type":"result","subtype":"success","result":"Suite running.","stop_reason":"end_turn",
+                        "usage":{"input_tokens":2,"output_tokens":1}}),
+                    )?;
+                    continue;
                 }
                 if case == "claude-background" {
                     if frame["priority"].is_null() {
@@ -847,6 +910,15 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     }
                     thread = old.into();
                 }
+                if matches!(case, "acp-limited" | "acp-held-limit") {
+                    if method == "session/new" {
+                        thread = "acp-fixture-provider".to_owned();
+                    } else {
+                        anyhow::ensure!(
+                            method == "session/load" && p["sessionId"] == "acp-fixture-provider"
+                        );
+                    }
+                }
                 send(answer(json!({"sessionId":thread,"configOptions":[]})))?;
             }
             ("antigravity" | "agy", "session/set_config_option") => {
@@ -882,6 +954,20 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("antigravity" | "agy", "session/prompt")
                 if matches!(case, "acp-limited" | "acp-held-limit") =>
             {
+                let body = p["prompt"][0]["text"].as_str().unwrap_or_default();
+                if body.contains("Seed ACP fixture") {
+                    anyhow::ensure!(!resumed);
+                    send(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,
+                        "update":{"sessionUpdate":"agent_message_chunk","messageId":"a",
+                        "content":{"type":"text","text":"Synthetic reply"}}}}),
+                    )?;
+                    send(answer(json!({"stopReason":"end_turn"})))?;
+                    continue;
+                }
+                if body.contains("Require ACP load") {
+                    anyhow::ensure!(resumed && p["sessionId"] == "acp-fixture-provider");
+                }
                 if case == "acp-held-limit" {
                     send(
                         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,
@@ -1087,11 +1173,17 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     );
                 }
                 if case == "pi-fragments" && method == "prompt" {
+                    // One small pipe write, so all four frames are queued before
+                    // the reader can process the first one.
+                    let mut burst = Vec::new();
                     for delta in ["Syn", "the", "tic ", "reply"] {
-                        send(
-                            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":delta}}),
+                        writeln!(
+                            burst,
+                            "{}",
+                            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":delta}})
                         )?;
                     }
+                    std::io::stdout().lock().write_all(&burst)?;
                 }
                 if case == "side-notes" && method == "prompt" {
                     let prompt = frame["message"].as_str().unwrap_or_default();

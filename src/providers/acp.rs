@@ -248,6 +248,14 @@ impl Adapter {
         }
     }
 
+    pub(crate) fn acp_prefix(&mut self, text: String) -> Vec<Effect> {
+        self.turn.reply.clone_from(&text);
+        self.turn.acp.streamed = true;
+        self.turn.acp.paragraph = true;
+        self.emit("delta", json!({"delta_kind":"text","text":text}));
+        self.drain()
+    }
+
     pub(super) fn acp_begin(&mut self) {
         // The last turn opened this session, but the prompt was refused
         // before any work. Nothing proves it can be continued.

@@ -351,3 +351,60 @@ fn refused_initial_roots_are_optional_but_stale_roots_block_the_prompt() {
         assert!(answer(&mut warm, 5, json!({})).is_empty());
     }
 }
+
+fn instructed(settings: Value) -> (Adapter, Value) {
+    let mut host = Adapter::new("codex", settings).unwrap();
+    write(host.begin_codex("Rules\n\nFirst", &["Rules".to_owned()]));
+    let batch = answer(&mut host, 1, json!({"userAgent":"tico-keeper/0.172.0"}));
+    let Some(Effect::Write(next)) = batch.last() else {
+        panic!("missing request after initialization")
+    };
+    let next = next.clone();
+    (host, next)
+}
+
+#[test]
+fn a_replacement_session_divides_the_prompt_rendered_for_it() {
+    for (rendered, text, retained) in [
+        ("Rules\n\nReplayed", "Replayed", true),
+        ("Other rules\n\nReplayed", "Other rules\n\nReplayed", false),
+    ] {
+        let (mut host, resume) = instructed(json!({"thread_id":"gone"}));
+        assert_eq!(resume["method"], "thread/resume");
+        let missing = json!({"id":2,"error":{"message":"no rollout found for thread id"}});
+        let batch = host.receive(missing);
+        assert!(matches!(batch.last(), Some(Effect::Write(v)) if v["method"] == "thread/start"));
+        let mut batch = answer(&mut host, 3, json!({"thread":{"id":"main"}}));
+        host.codex_replacement_prompt(&mut batch, |_| rendered.to_owned());
+        let start = write(batch);
+        assert_eq!(start["params"]["input"][0]["text"], text);
+        assert_eq!(start["params"].get("additionalContext").is_some(), retained);
+        assert_eq!(host.turn.prompt, text);
+    }
+}
+
+#[test]
+fn a_new_skill_folder_and_new_instructions_reach_a_warm_process() {
+    let (mut host, root) = instructed(json!({"skill_roots":["first-folder"]}));
+    assert_eq!(root, roots(2, json!(["first-folder"])));
+    write(answer(&mut host, 2, json!({})));
+    write(answer(&mut host, 3, json!({"thread":{"id":"main"}})));
+    host.receive(started("main", "one"));
+    finish(&mut host, "one");
+
+    host.refresh_codex_skills(&json!({"skill_roots":["second-folder"]}));
+    let request = write(host.begin_codex("New rules\n\nSecond", &["New rules".to_owned()]));
+    assert_eq!(request, roots(5, json!(["second-folder"])));
+    let start = write(answer(&mut host, 5, json!({})));
+    assert_eq!(start["params"]["input"][0]["text"], "Second");
+    assert_eq!(
+        start["params"]["additionalContext"],
+        json!({"tico_instructions_01":{"kind":"application","value":"New rules"}})
+    );
+    host.receive(started("main", "two"));
+    finish(&mut host, "two");
+
+    // A resident call has its own primer and no attempt's instructions.
+    host.open_voice();
+    assert!(host.codex.standing.value().is_none());
+}

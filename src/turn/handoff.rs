@@ -37,7 +37,7 @@ impl Handoff {
         side: bool,
         original: Option<&str>,
     ) -> Result<Option<Self>> {
-        if !flags.thread || (side && !flags.source) {
+        if !flags.thread || (side && !flags.source) || (!side && plan.keeps_thread()) {
             return Ok(None);
         }
         let endpoint = format!("attempts/{id}/thread");
@@ -49,6 +49,7 @@ impl Handoff {
             }
             anyhow::bail!("missing prepared provider session");
         };
+        let prepared = plan.thread(Some(prepared)).unwrap_or(prepared);
         let (key, source) = if side {
             // The hub must retire the primary identity even for a hop
             // which cannot be resumed by a later job.

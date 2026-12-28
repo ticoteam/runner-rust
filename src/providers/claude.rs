@@ -5,6 +5,7 @@ use tokio::time::Instant;
 mod errors;
 mod failures;
 mod restore;
+mod wait;
 mod windows;
 
 pub(crate) use errors::ClaudeStderr;
@@ -15,7 +16,7 @@ pub(super) struct Stream {
     thought_at: Option<Instant>,
     progress: Option<Progress>,
     calls_by_task: HashMap<String, String>,
-    background: HashSet<String>,
+    background: Vec<wait::Task>,
     awaiting_summary: bool,
     summary_by: Option<Instant>,
     answered: Option<Answer>,
@@ -29,6 +30,7 @@ pub(super) struct Stream {
     auth_failed: bool,
     usage: Usage,
     restore: restore::Restore,
+    wait: wait::Wait,
 }
 
 /// A structured refusal proves the quota is spent. Claude's own notice also
@@ -457,7 +459,7 @@ impl Adapter {
 
     pub(super) fn claude_input(&mut self, prompt: &str, steer: bool) {
         let state = &mut self.turn.claude;
-        if state.limit_by.is_some() || state.restore.deadline().is_some() {
+        if state.limit_by.is_some() || state.restore.deadline().is_some() || state.wait.ending() {
             return;
         }
         if steer {
@@ -490,12 +492,22 @@ impl Adapter {
         state.answered = None;
         state.summary_by = None;
         state.awaiting_summary = false;
+        state.wait.reset();
         state.unread.insert(uuid.clone());
         state.sent.push(uuid);
         self.write(frame);
     }
 
     pub(super) fn claude_receive(&mut self, frame: &Value) {
+        if self.turn.claude.wait.ending() && self.turn.interrupt.is_none() {
+            // The answer is settled. Only a stop can still change the outcome.
+            return;
+        }
+        self.claude_frame(frame);
+        self.claude_track_wait(frame);
+    }
+
+    fn claude_frame(&mut self, frame: &Value) {
         let parent = frame["parent_tool_use_id"]
             .as_str()
             .filter(|s| !s.is_empty());
@@ -735,11 +747,7 @@ impl Adapter {
             "background_tasks_changed" if main => {
                 // Only this snapshot determines whether the session is busy.
                 // A notification ends one call and can precede its removal.
-                self.turn.claude.background = list(&frame["tasks"])
-                    .iter()
-                    .filter(|task| task["ambient"] != true && task["awaited"] != true)
-                    .map(|task| string(&task["task_id"]).to_owned())
-                    .collect();
+                self.turn.claude.background = wait::Task::listed(&frame["tasks"]);
                 self.claude_finish_ready();
             }
             "task_started" => {
@@ -761,7 +769,8 @@ impl Adapter {
             "task_notification" => {
                 // A notified task can wake the model for one more result.
                 // A plain empty snapshot, by itself, needs no such wait.
-                if main && !task.is_empty() && self.turn.claude.background.contains(task) {
+                let listed = self.turn.claude.background.iter().any(|t| t.id == task);
+                if main && !task.is_empty() && listed {
                     self.turn.claude.awaiting_summary = true;
                 }
                 let call = self.turn.claude.calls_by_task.remove(task);
@@ -843,7 +852,7 @@ impl Adapter {
         let call = Call {
             fields: fields.clone(),
             awaiting_input: early,
-            command: command.chars().take(300).collect(),
+            command: command.chars().take(wait::COMMAND_CHARS).collect(),
             omit_output: name.starts_with("mcp__") || name == "Skill",
         };
         self.turn.claude.tools.insert(key.to_owned(), call);
@@ -1002,6 +1011,9 @@ impl Adapter {
             return None;
         }
         let state = &self.turn.claude;
+        if state.wait.ending() {
+            return None;
+        }
         [
             state.echo_by,
             state.read_by,
@@ -1043,6 +1055,10 @@ impl Adapter {
     }
 
     pub(super) fn claude_exit(&mut self, code: i32, evidence: ClaudeStderr) {
+        if self.turn.claude.wait.ending() {
+            self.claude_wait_answer();
+            return;
+        }
         self.claude_missing_exit(code);
         if self.turn.error.is_none() && self.turn.claude.limited.is_some() {
             self.turn.error = Some(failure("Claude usage limit reached"));

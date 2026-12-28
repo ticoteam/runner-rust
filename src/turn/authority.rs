@@ -36,6 +36,10 @@ impl Authority {
         });
     }
 
+    pub(super) fn deadline(&self) -> Instant {
+        *self.deadline.borrow()
+    }
+
     pub fn timer(&self) -> impl Future<Output = ()> + use<> {
         let mut deadline = self.deadline.subscribe();
         let control = self.signal.clone();

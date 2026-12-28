@@ -387,6 +387,7 @@ impl Fixture {
             "history":[{"id":"seed","from_actor":"human:test","body":"Seed prior session"}],
             "config":{"runtime":"claude","model":"synthetic",
                 "synthetic_case":"claude-missing-session","capture_stream":"on"},
+            "_repo_rules":"Synthetic checkout policy",
             "pipeline_notes":{"pipeline":"Synthetic station policy"},
             "lease_seconds":60
         });
@@ -397,7 +398,7 @@ impl Fixture {
             let mut hub = self.hub.lock().unwrap();
             *hub = Trace {
                 claim: Some(claim),
-                follow_up: id != "seed",
+                follow_up: id == "next",
                 ..Default::default()
             };
         }
@@ -451,10 +452,24 @@ async fn a_managed_turn_restores_history_and_an_acknowledged_follow_up() -> Resu
             .count();
         assert_eq!(answers, 1);
     }
-    let hub = fixture.hub.lock().unwrap();
-    assert_eq!(hub.writes, [2, 2]);
-    assert_eq!(hub.complete["notes"], json!({"pipeline":"given"}));
-    assert_eq!(hub.complete["session"]["why"], "not_found");
+    {
+        let hub = fixture.hub.lock().unwrap();
+        assert_eq!(hub.writes, [2, 2]);
+        assert_eq!(hub.complete["notes"], json!({"pipeline":"given"}));
+        assert_eq!(hub.complete["session"]["why"], "not_found");
+    }
+    for (id, message, notes) in [
+        ("again", "Confirm restored session", "given"),
+        ("short", "Check subsequent resume", "held"),
+    ] {
+        fixture.turn(id, message, None).await?;
+        let hub = fixture.hub.lock().unwrap();
+        assert_eq!(hub.complete["outcome"], "completed");
+        assert_eq!(hub.thread, thread);
+        assert_eq!(hub.writes, [1]);
+        assert!(hub.acks.is_empty());
+        assert_eq!(hub.complete["notes"], json!({"pipeline":notes}));
+    }
     Ok(())
 }
 

@@ -356,11 +356,15 @@ pub struct PromptState {
     #[serde(skip)]
     pub restore: String,
     #[serde(skip)]
+    pub(crate) standing: Vec<String>,
+    #[serde(skip)]
     pub(crate) notes: Option<Value>,
 }
 
 impl PromptState {
+    /// A compaction can remove repository rules as well as the note lists.
     pub(crate) fn forget_lists(&mut self) {
+        self.digests.remove("rules");
         self.digests.remove("pipeline");
         self.digests.remove("stage");
     }
@@ -480,15 +484,20 @@ impl PromptState {
             .filter(|n| *n > 0)
             .unwrap_or(250_000);
         let side = a["_side"] == true;
-        let eligible = a["_resumed"] == true
+        // Only these providers report a compaction, so only their sessions
+        // can be trusted to still hold something from an earlier turn.
+        let holds = a["_resumed"] == true
             && a["_after_interrupt"] != true
-            && (side || a["_side_ran"] != true)
             && matches!(
                 string(&a["config"]["runtime"]),
                 "claude" | "claude-code" | "pi"
             );
+        let eligible = holds && (side || a["_side_ran"] != true);
         let mut full = self.clone();
-        full.digests.retain(|k, _| k == "goal");
+        // Accepted repository rules stay held even when the session is short
+        // of room or another session ran in between.
+        full.digests
+            .retain(|k, _| k == "goal" || (k == "rules" && holds && !side));
         let prompt = full.render_inner(a, replay, tail);
         let estimate = used.saturating_add((prompt.len() / 4) as u64);
         // Side sessions repeat standing guidance and hold only note lists.
@@ -526,13 +535,15 @@ impl PromptState {
             || a["_replaced"] == true
             || a["compacted"] == true
             || a["config"]["compact_first"] == true
-            || a["config"]["stateless"] == true
             || page
         {
             self.digests.clear();
             self.session = key;
+        } else if a["config"]["stateless"] == true {
+            self.digests.retain(|k, _| k == "rules");
         }
         self.restore.clear();
+        self.standing.clear();
         self.notes = None;
         let raw = msg["body"].as_str().unwrap_or_else(|| string(&a["prompt"]));
         if visible(&msg["refs"]["command"])
@@ -542,13 +553,19 @@ impl PromptState {
                 Some("/compact" | "/goal" | "/review")
             )
         {
-            self.digests.clear();
+            // A command supplies no rules. It can only leave the ones already
+            // held in place, and only while the files still match them.
+            let rules = hash(string(&a["_repo_rules"]));
+            let unchanged = a["_repo_rules_changed"] != true;
+            self.digests
+                .retain(|k, v| k == "rules" && unchanged && *v == rules);
             return raw.to_owned();
         }
 
         let mut lines = Vec::new();
         let intro = facts::standing(a);
         if self.standing_changed(a, &intro) {
+            self.standing = facts::guidance(a);
             lines.push(intro);
         } else {
             lines.push("Standing instructions and data are unchanged. Carry them forward.".into());

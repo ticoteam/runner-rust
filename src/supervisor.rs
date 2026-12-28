@@ -393,7 +393,9 @@ impl Supervisor {
         self.model_fields
             .update(desired.as_ref().map(|answer| &answer["features"]));
         self.model_fields.filter(&mut readiness["runtimes"]);
+        self.engine.codex_exclusions = Value::Null;
         if let Some(mut manager) = crate::harnesses::Harnesses::open(&local)? {
+            self.engine.codex_exclusions = manager.codex_exclusions();
             let mut busy = std::collections::HashSet::new();
             if self.engine.has_kept() || !self.active.is_empty() {
                 busy.insert("*".to_owned());
@@ -856,6 +858,13 @@ impl Supervisor {
     }
 
     async fn drive(&mut self, once: bool, stops: impl Stream<Item = ()>) -> Result<()> {
+        let watch =
+            crate::turn::afterwatch::Watch::open(&self.engine.store.0, self.engine.hub.clone())?;
+        let shells = crate::turn::background::Shells::new(watch);
+        self.engine.shells = Some(shells.clone());
+        let mut delivery = JoinSet::new();
+        let mut ready = shells.watch.busy();
+        let mut due = Instant::now();
         let mut deferred = self.engine.recover_startup(!once).await?;
         let (tx, mut hints) = mpsc::channel(128);
         let mut listeners = JoinSet::new();
@@ -933,7 +942,16 @@ impl Supervisor {
                 }
                 self.jobs.close(true);
             }
-            let busy = !self.active.is_empty()
+            let running = shells.running();
+            if ready && delivery.is_empty() && now >= due {
+                let watch = shells.watch.clone();
+                delivery.spawn(async move { watch.tick().await });
+                ready = false;
+            }
+            let busy = running
+                || ready
+                || !delivery.is_empty()
+                || !self.active.is_empty()
                 || !self.assigned.is_empty()
                 || self.services.watchers_busy()
                 || self
@@ -1002,6 +1020,19 @@ impl Supervisor {
                     polls.wake(Instant::now());
                     idle=false;
                 },
+                _=sleep(Duration::from_millis(50)),if running=>{
+                    shells.reap()?;
+                    if !shells.running() {ready=true;due=Instant::now();}
+                },
+                Some(outcome)=delivery.join_next()=>{
+                    let result = outcome?;
+                    if once { result?; }
+                    if !once && !self.closing && !shells.running() && shells.watch.busy(){
+                        ready=true;
+                        due=Instant::now()+Duration::from_secs(10);
+                    }
+                },
+                _=sleep_until(due),if ready && delivery.is_empty()=>(),
                 _=self.services.watcher_finished(),if self.services.watchers_busy()=>(),
                 _=self.burst.completed(),if !self.closing=>{heartbeat=Instant::now();force=true;idle=false;},
                 _=async { if let Some(inbox) = &mut self.inbox { inbox.finished().await; } },if self.inbox.as_ref().is_some_and(services::inbox::Inbox::busy)=>(),

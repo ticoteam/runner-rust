@@ -154,9 +154,9 @@ fn uncertain_usage_or_compaction_keeps_full_prompts() -> Result<()> {
         first["id"] = json!("two");
         let plan = open(&store, &first)?;
         let text = plan.prompt(&first);
-        assert!(
-            text.contains("Pipeline alpha") && text.contains("Synthetic repository instruction")
-        );
+        assert!(text.contains("Pipeline alpha"));
+        let holds = matches!(runtime, "pi" | "claude") && !compacted;
+        assert_eq!(text.contains("Synthetic repository instruction"), !holds);
         assert_eq!(
             plan.notes(),
             Some(json!({"pipeline":"given","stage":"given"}))

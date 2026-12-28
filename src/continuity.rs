@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{error::Error, fmt, sync::Mutex};
 use uuid::Uuid;
 
+mod acp;
 mod legacy;
 
 fn text(v: &Value) -> &str {
@@ -202,6 +203,7 @@ pub(crate) fn database(store: &Store) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS by_room ON bindings(room);
          CREATE INDEX IF NOT EXISTS by_attempt ON bindings(owner);",
     )?;
+    db.execute_batch(acp::SCHEMA)?;
     Ok(db)
 }
 
@@ -369,6 +371,8 @@ struct Saved {
 #[derive(Serialize, Deserialize)]
 struct Proposal {
     #[serde(default)]
+    logical: Option<String>,
+    #[serde(default)]
     prompt: PromptState,
     discard: bool,
     job: Option<String>,
@@ -399,6 +403,7 @@ impl FirstSession {
 }
 
 pub struct Plan {
+    logical: Option<String>,
     pub key: String,
     pub keep: bool,
     store: Store,
@@ -628,6 +633,9 @@ impl Plan {
             tx.commit()?;
             return Err(LostThread.into());
         }
+        // Required continuations name the public thread. Only the provider
+        // gets the conversation recorded under that name.
+        let logical = acp::resolve(&tx, &runtime, &mut old.thread)?;
         if persist {
             // A Claude thread survives a change of payer. Its worker and
             // synthetic HOME do not. Rotate even on A -> B -> A so a stale
@@ -680,6 +688,7 @@ impl Plan {
         };
         Ok(Self {
             key,
+            logical,
             keep: persist && !side,
             store: store.clone(),
             id,
@@ -729,7 +738,8 @@ impl Plan {
     /// including turns with no durable job binding.
     pub(crate) fn live_source(&self, confirmed: Option<&str>) -> Option<Value> {
         let mut saved = self.source.clone()?;
-        saved["thread_id"] = json!(confirmed.filter(|s| valid_thread(s))?);
+        let provider = confirmed.filter(|s| valid_thread(s))?;
+        saved["thread_id"] = json!(self.thread(Some(provider))?);
         Some(saved)
     }
 
@@ -813,13 +823,13 @@ impl Plan {
                 tail.push("This fallback session has resumed. Check changes made elsewhere since your previous turn.".into());
             }
         }
-        if self.previous.away {
+        if self.previous.away && !replacement {
             tail.push(
                 "A separate fallback session ran. Review its replies and check what changed."
                     .into(),
             );
         }
-        if self.previous.interrupted {
+        if self.previous.interrupted && !replacement {
             tail.push(
                 "Your previous turn was interrupted. Check for partial work before repeating it."
                     .into(),
@@ -853,6 +863,14 @@ impl Plan {
 
     pub fn notes(&self) -> Option<Value> {
         self.draft.lock().unwrap().notes.clone()
+    }
+
+    pub(crate) fn standing(&self) -> Vec<String> {
+        self.draft.lock().unwrap().standing.clone()
+    }
+
+    pub(crate) fn is_side(&self) -> bool {
+        self.side
     }
 
     pub fn restore(&self) -> String {
@@ -890,6 +908,7 @@ impl Plan {
     /// conversation. Keep a replay marker through failed recovery attempts.
     pub(crate) fn stage_broken_acp(&self) -> Result<()> {
         self.propose(Proposal {
+            logical: self.logical.clone(),
             prompt: PromptState::default(),
             discard: self.chat_side,
             thread: None,
@@ -940,6 +959,7 @@ impl Plan {
             prompt.native_goal = drained_goal;
         }
         self.propose(Proposal {
+            logical: self.logical.clone(),
             prompt,
             discard: self.chat_side && job.is_none(),
             thread: Some(thread.to_owned()),
@@ -1018,12 +1038,13 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
     for (slot, room, side, proposal) in rows {
         if let Some(raw) = proposal.filter(|_| accepted) {
             let next: Proposal = serde_json::from_str(&raw)?;
+            let binding = acp::keep(&tx, &next)?;
             let replacement = next.refusal.as_ref().map(|_| Uuid::new_v4().to_string());
             tx.execute(
                 "UPDATE bindings SET owner=NULL,proposal=NULL,thread=?1,cursor=?2,
                  interrupted=?3,away=0,refusal=?4,nonce=coalesce(?5,nonce),job=?6 WHERE slot=?7",
                 params![
-                    next.thread,
+                    binding,
                     next.cursor,
                     next.interrupted,
                     next.refusal,
@@ -1057,6 +1078,7 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
             )?;
         }
     }
+    acp::sweep(&tx)?;
     tx.commit()?;
     Ok(())
 }

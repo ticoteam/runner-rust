@@ -1,5 +1,6 @@
 use super::*;
 
+mod context;
 mod failures;
 #[cfg(test)]
 mod frames;
@@ -16,6 +17,8 @@ pub(super) struct Session {
     children: HashMap<String, Option<String>>,
     pub(super) ended: HashSet<String>,
     retries: retry::Retries,
+    standing: context::Standing,
+    refusal: Option<String>,
     park: CodexPark,
     tokens: Option<[u64; 3]>,
     limits: CodexPlan,
@@ -152,8 +155,7 @@ impl Adapter {
                 && frame["method"] == "turn/start"
                 && frame["id"] == self.next
             {
-                self.turn.prompt = render(reason);
-                frame["params"]["input"] = json!([{"type":"text","text":self.turn.prompt}]);
+                self.codex_replace(render(reason), &mut frame["params"]);
                 break;
             }
         }
@@ -201,6 +203,7 @@ impl Adapter {
     // Resident calls need an admitted thread before they can read the
     // hub's current call state. Defer all input until that read completes.
     pub(crate) fn open_voice(&mut self) -> Vec<Effect> {
+        self.codex.standing.forget();
         let effects = self.begin("");
         self.codex.voice = true;
         effects
@@ -222,7 +225,10 @@ impl Adapter {
         } else if self.connected {
             self.codex_prepare();
         } else {
-            self.codex = Session::default();
+            self.codex = Session {
+                standing: self.codex.standing.reopened(),
+                ..Default::default()
+            };
             self.request("initialize",json!({
                 "clientInfo":{"name":"tico-keeper","title":"Tico keeper","version":"0.1"},
                 "capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}
@@ -290,7 +296,10 @@ impl Adapter {
                     json!({"threadId":self.thread,"status":"active","objective":arg}),
                 );
             }
-            _ => self.codex_send(),
+            _ => {
+                self.codex_divide();
+                self.codex_send();
+            }
         }
     }
 
@@ -316,6 +325,9 @@ impl Adapter {
             copy_nonempty(&mut mode, "reasoning_effort", &params["effort"]);
             params["model"] = json!(model);
             params["collaborationMode"] = json!({"mode":"default","settings":mode});
+        }
+        if let Some(context) = self.codex.standing.value() {
+            params["additionalContext"] = context;
         }
         self.request("turn/start", params);
     }
@@ -402,6 +414,9 @@ impl Adapter {
         let result = &msg["result"];
         match method {
             "initialize" => {
+                if !self.codex_negotiate(&result["userAgent"]) {
+                    return;
+                }
                 self.write(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
                 self.codex_prepare();
             }
@@ -477,6 +492,9 @@ impl Adapter {
     }
 
     pub(super) fn codex_receive(&mut self, msg: &Value) {
+        if self.codex.refusal.is_some() {
+            return;
+        }
         let Some(method) = msg["method"].as_str() else {
             self.codex_response(msg);
             return;
