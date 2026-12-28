@@ -985,7 +985,11 @@ impl Jobs {
             .as_str()
             .context("local repository name required")?;
         let repo = Repository::new(&self.root, name)?;
-        let _repository = lock(&self.root, &format!("repository:{}", repo.name))?;
+        let _repository = if matches!(operation, "sync" | "refresh") {
+            repo.hold(&self.root).await?
+        } else {
+            lock(&self.root, &format!("repository:{}", repo.name))?
+        };
         match operation {
             "seed" => return repo.seed(input).await,
             "sync" | "refresh" => return repo.sync().await,

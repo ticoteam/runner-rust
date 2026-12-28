@@ -97,17 +97,6 @@ fn version(raw: &str) -> Option<Version> {
     parts.next().is_none().then_some(numbers)
 }
 
-fn installed_version(output: &str) -> Option<Version> {
-    static OWN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)(?:^|\s)([0-9]+\.[0-9]+\.[0-9]+)",
-            r"(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?[ \t]+\(Claude Code\)"
-        ))
-        .unwrap()
-    });
-    version(&OWN.captures(output)?[1])
-}
-
 fn refused(line: &str) -> Option<(Version, Version)> {
     let rest = line.strip_prefix("API Error: 400 Claude Code ")?;
     let (used, rest) = rest.split_once(" does not support this model; version ")?;
@@ -123,7 +112,7 @@ fn guidance(message: &str, installed: &str) -> Option<String> {
     let message = message.trim();
     let (used, needed) = message.lines().find_map(refused)?;
     let reported = dotted(used);
-    let help = if let Some(local) = installed_version(installed)
+    let help = if let Some(local) = crate::providers::claude_models::own_version(installed)
         && local >= needed
         && local > used
     {

@@ -3,7 +3,7 @@
 use super::{
     Jobs, digest,
     process::{git, git_status},
-    storage::{directory, inside, lock, read, save},
+    storage::{directory, inside, read, save},
 };
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod mirror;
 mod refresh;
 mod repair;
 pub(super) use refresh::Fetch;
@@ -286,9 +287,14 @@ impl Repository {
         if self.mirror.try_exists()? {
             self.check_config(&self.mirror, false)?;
         }
-        if self.fill(&self.mirror, &self.source, true).await.is_err()
-            || self.fill(&self.base, &self.mirror, false).await.is_err()
-        {
+        match self.update_mirror().await {
+            Ok(_) => {}
+            Err(error) if error.is::<mirror::Attention>() => {
+                return Ok(CatchUp::Kept("its local mirror needs attention"));
+            }
+            Err(_) => return Ok(CatchUp::Retry),
+        }
+        if self.fill(&self.base, &self.mirror, false).await.is_err() {
             return Ok(CatchUp::Retry);
         }
         self.fast_forward("refs/remotes/origin/main").await
@@ -354,13 +360,11 @@ impl Repository {
     }
 
     async fn fill(&self, target: &Path, from: &Path, bare: bool) -> Result<()> {
-        if target.exists() {
+        if bare && target.exists() {
+            self.fetch_mirror().await?;
+        } else if target.exists() {
             self.check_config(target, false)?;
-            let mapping = if bare {
-                "refs/heads/*:refs/heads/*"
-            } else {
-                "+refs/heads/*:refs/remotes/origin/*"
-            };
+            let mapping = "+refs/heads/*:refs/remotes/origin/*";
             git(target, &["fetch", "--no-tags", text(from)?, mapping]).await?;
         } else {
             let stage = tempfile::tempdir_in(target.parent().unwrap())?;
@@ -372,13 +376,16 @@ impl Repository {
             git(stage.path(), &args).await?;
             fs::rename(stage.path(), target)?;
             self.check_config(target, true)?;
+            if bare {
+                self.stamp_mirror()?;
+            }
         }
         Ok(())
     }
 
     pub async fn sync(&self) -> Result<Value> {
         self.check_config(&self.source, false)?;
-        self.fill(&self.mirror, &self.source, true).await?;
+        let preserved = self.update_mirror().await?;
         self.fill(&self.base, &self.mirror, false).await?;
         let status = git(&self.base, &["status", "--porcelain", "--ignored", "-z"]).await?;
         let (_, branch) = git_status(&self.base, &["symbolic-ref", "-q", "HEAD"]).await?;
@@ -399,10 +406,13 @@ impl Repository {
             state = "ready";
         }
         let head = git(&self.base, &["rev-parse", "HEAD"]).await?;
-        Ok(
-            json!({"full_name":self.name,"default_branch":"main","revision":revision,
-            "head":head,"state":state,"dirty":!status.is_empty(),"adopted":adopted}),
-        )
+        let mut result = json!({"full_name":self.name,"default_branch":"main",
+            "revision":revision,"head":head,"state":state,"dirty":!status.is_empty(),
+            "adopted":adopted});
+        if let Some(name) = preserved {
+            result["preserved_mirror"] = json!(name);
+        }
+        Ok(result)
     }
 
     pub async fn resolve(&self, reference: &str) -> Result<Option<String>> {
@@ -452,7 +462,7 @@ pub(super) fn other_operation(git_dir: &Path) -> Result<bool> {
 impl Jobs {
     pub(super) async fn checkout(&self, name: &str, commit: &str, dest: &Path) -> Result<()> {
         let repo = Repository::new(&self.root, name)?;
-        let _guard = lock(&self.root, &format!("repository:{}", repo.name))?;
+        let _guard = repo.hold(&self.root).await?;
         repo.check_config(&repo.source, false)?;
         revision(commit)?;
         git(dest, &["init", "--template="]).await?;

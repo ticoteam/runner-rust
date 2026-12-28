@@ -257,7 +257,10 @@ impl Accounts {
         computer: bool,
         now: i64,
     ) -> Result<Value> {
-        let snapshot = self.access(false, |reg| Ok(reg.snapshot(now)))?;
+        let snapshot = self.access(false, |reg| {
+            reg.discovery.refresh(&mut reg.entries, now)?;
+            Ok(reg.snapshot(now))
+        })?;
         Ok(snapshot.compose(assignments, computer))
     }
 }

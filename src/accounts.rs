@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 pub mod antigravity;
 pub mod claude;
+mod discovery;
 mod readiness;
 mod storage;
 mod subscriptions;
@@ -36,6 +37,7 @@ struct Settings {
     signed_out: BTreeSet<String>,
     bot_keys: BTreeMap<String, BTreeSet<String>>,
     probes: readiness::Probes,
+    claude_models: BTreeMap<String, discovery::Fixture>,
 }
 
 #[derive(Default, Deserialize)]
@@ -101,6 +103,7 @@ struct Entry {
     busy: usize,
     account: Option<Value>,
     models: Option<Vec<Value>>,
+    claude_version: Option<Value>,
     state: LoginState,
     pending: Option<Pending>,
 }
@@ -153,6 +156,10 @@ impl Entry {
 
     fn row(&self, now: i64) -> Value {
         let mut row = json!({"installed":true,"authenticated":self.status(now)});
+        if let Some(fields) = &self.claude_version {
+            row["version"] = fields["version"].clone();
+            row["models"] = fields["models"].clone();
+        }
         if self.status(now) == "ready" {
             if let Some(account) = &self.account {
                 row["account"] = account.clone();
@@ -279,6 +286,7 @@ struct Registry {
     profiles: BTreeMap<String, String>,
     assignments: BTreeMap<String, String>,
     probes: readiness::Probes,
+    discovery: discovery::Catalog,
     entries: BTreeMap<Login, Entry>,
 }
 
@@ -434,6 +442,7 @@ impl Accounts {
                 profiles,
                 assignments: options.bot_profiles,
                 probes: options.probes,
+                discovery: discovery::Catalog::new(options.claude_models)?,
                 entries,
             })),
             storage: None,

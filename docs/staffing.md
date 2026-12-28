@@ -1,0 +1,25 @@
+# Development staffing after the comparison freeze
+
+The GPT-6.3 Astra high lead retained responsibility for shared interfaces, review, tests, CI and the review branch. New implementation assignments from 17:27 UTC on 2026-12-28 used Claude Opus 5.6 medium. All seven handoffs below reported the requested admitted model and effort. Earlier frozen samples precede this change. The counts are assignments, including independent investigations and revisions. They are unsuitable for inferring the number of distinct contributors.
+
+| Assignment | Scope | Launch UTC | Handoff UTC | Worker elapsed s |
+| ---: | --- | --- | --- | ---: |
+| 140 | [Tool summary and privacy](tool_summary_parity.md) | 17:27:16 | 17:35:32 | 496 |
+| 141 | [Prompt facts](prompt_parity.md) | 17:27:16 | 17:32:02 | 286 |
+| 142 | [Pi process lifetime](pi_lifetimes.md) | 17:27:16 | 17:30:55 | 220 |
+| 143 | [Readiness files](readiness_parity.md) | 17:27:16 | 17:32:14 | 299 |
+| 144 | [Cleanup protections](cleanup_protections.md) | 17:34:15 | 17:42:36 | 501 |
+| 145 | [Claude model discovery](claude_models.md) | 17:34:15 | 17:37:19 | 184 |
+| 146 | [Mirror refresh](mirror_refresh.md) | 17:34:15 | 17:38:58 | 284 |
+
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these seven yields 2,270 worker seconds (about 0.63 worker hours) across 920 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+
+The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Handoff means code was written. Testing is centralized and reported separately.
+
+## Accounting boundary
+
+The goal meter showed 14,737,326 tokens over 23,353 s at 17:43:05 UTC. Worker receipts here contained no token categories. The comparison coordinator is tracking the separate worker totals. Cache reads, writes, uncached inputs, outputs and billed cost for this group remain unknown in this ledger. No totals were inferred from time or added to the goal meter.
+
+## Lead observations
+
+I kept the workers on exclusive paths in the current tree. This avoided conflicting edits to the supervisor but left cross-module work at integration. For example, the Pi exit change needed one shared call to preserve the model error. I compared the two different idle timers in the reference and changed the keeper policy for Pi. The prompt handoff included host detection. I replaced it with a synthetic marker in the disposable directory before the first push. The command vocabulary retains the upstream licensing notice. These review steps matter when interpreting the elapsed times.

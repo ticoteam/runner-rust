@@ -1,4 +1,4 @@
-use super::{Kind, Snapshot};
+use super::{Kind, Snapshot, boundaries::holds, protected};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -138,10 +138,17 @@ fn wheel_record(dir: &Path, limit: usize, mut accepts: impl FnMut(&str) -> bool)
     })
 }
 
-fn installed_wheel(site: &Path, path: &Path) -> bool {
+fn installed_wheel(site: &Path, path: &Path, is_dir: bool) -> bool {
     let Ok(member) = path.strip_prefix(site) else {
         return false;
     };
+    if is_dir {
+        // Files below are still checked one by one.
+        return wheel_record(site, 512, |line| {
+            let name = Path::new(line.split(',').next().unwrap_or_default());
+            relative(name) && name != member && name.starts_with(member)
+        });
+    }
     let Some(bytes) = contents(path, PACKAGE_LIMIT) else {
         return false;
     };
@@ -179,11 +186,14 @@ fn npm_name(member: &Path) -> Option<String> {
 
 // Only the closest installation can account for a file in a temporary tree.
 // A cache checksum elsewhere in the tree is insufficient.
-fn installed(top: &Path, path: &Path) -> bool {
+fn installed(top: &Path, path: &Path, is_dir: bool) -> bool {
+    if !path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) {
+        return false;
+    }
     for dir in path.ancestors().skip(1).take_while(|p| p.starts_with(top)) {
         match dir.file_name().and_then(|name| name.to_str()) {
             Some("site-packages" | "dist-packages") => {
-                return installed_wheel(dir, path);
+                return installed_wheel(dir, path, is_dir);
             }
             Some("node_modules") => {
                 let Some(name) = path.strip_prefix(dir).ok().and_then(npm_name) else {
@@ -224,18 +234,91 @@ fn verified(root: &Path, path: &Path) -> bool {
         })
 }
 
-fn suspect(top: &Path, path: &Path, kind: Kind, is_dir: bool) -> bool {
+/// Whether an unpacked package surrounds the file. Packages ship sources and
+/// certificates with token or key names. This never excuses a sign-in name.
+/// A candidate may itself be the container, so its last two names count.
+fn packaged(top: &Path, path: &Path) -> bool {
+    if path == top || !path.starts_with(top) {
+        return false;
+    }
+    let skip = top.components().count().saturating_sub(2);
+    let folders: Vec<_> = path
+        .parent()
+        .into_iter()
+        .flat_map(Path::iter)
+        .skip(skip)
+        .map(|part| part.to_string_lossy().to_lowercase())
+        .collect();
+    folders.iter().enumerate().any(|(at, folder)| {
+        let below = &folders[at + 1..];
+        match folder.as_str() {
+            "site-packages" | "dist-packages" => true,
+            "node_modules" | "archive-v0" => !below.is_empty(),
+            // registry/src/<index>/<crate>
+            "registry" => below.len() >= 3 && below[0] == "src",
+            _ => false,
+        }
+    })
+}
+
+fn publication<'a>(rel: &Path, snap: &'a Snapshot) -> Option<&'a Path> {
+    snap.published
+        .iter()
+        .filter(|repo| rel.starts_with(repo))
+        .max_by_key(|repo| repo.components().count())
+        .map(PathBuf::as_path)
+}
+
+/// In a published checkout a tracked name is already at origin, and Git names
+/// refs and logs after branches. Eligibility later requires the verdict to
+/// hold for every checkout, and the bytes to match it.
+fn vouched(repo: &Path, rel: &Path, snap: &Snapshot) -> bool {
+    match rel.strip_prefix(repo.join(".git")) {
+        Ok(own) => own
+            .iter()
+            .any(|part| ["refs", "logs", "objects"].iter().any(|name| part == *name)),
+        Err(_) => snap.tracked.iter().any(|file| file.starts_with(rel)),
+    }
+}
+
+fn suspect(
+    root: &Path,
+    top: &Path,
+    path: &Path,
+    kind: Kind,
+    is_dir: bool,
+    snap: &Snapshot,
+) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let repo = (kind == Kind::OrphanedBotData)
+        .then(|| publication(rel, snap))
+        .flatten();
+    // What a published checkout does not track is its build output.
+    let cache = repo.is_some()
+        || matches!(
+            kind,
+            Kind::HomeCache | Kind::FinishedTaskCache | Kind::MigratedCache
+        );
+    secret_name(top, path, kind, is_dir, cache)
+        && !repo.is_some_and(|repo| vouched(repo, rel, snap))
+}
+
+fn secret_name(top: &Path, path: &Path, kind: Kind, is_dir: bool, cache: bool) -> bool {
     let name = path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
     let n = name.as_str();
+    let in_temp_package = || kind == Kind::Tmp && installed(top, path, is_dir);
+    if n == "cookies" {
+        // Packages have source folders by this name. A file is a browser's.
+        return !(is_dir && in_temp_package());
+    }
     if matches!(
         n,
         "login data"
             | "local state"
-            | "cookies"
             | ".credentials.json"
             | ".ssh"
             | ".netrc"
@@ -277,21 +360,18 @@ fn suspect(top: &Path, path: &Path, kind: Kind, is_dir: bool) -> bool {
                 .any(|part| part.eq_ignore_ascii_case("credentials"))
         })
         && !(source && checkout())
+        && !in_temp_package()
     {
         return true;
     }
-    let package_file = || match kind {
-        Kind::Tmp => installed(top, path),
-        Kind::HomeCache | Kind::FinishedTaskCache | Kind::MigratedCache => verified(top, path),
-        _ => false,
-    };
+    let package_file = || in_temp_package() || (cache && verified(top, path));
     if n.starts_with("credentials") || matches!(n, "auth.json" | "hosts.yml") {
         if ((n == "credentials" && is_dir) || (!is_dir && source && n.starts_with("credentials")))
             && checkout()
         {
             return false;
         }
-        return is_dir || !package_file();
+        return !package_file();
     }
     if is_dir
         || [
@@ -304,7 +384,7 @@ fn suspect(top: &Path, path: &Path, kind: Kind, is_dir: bool) -> bool {
     }
     let hint =
         n.contains("token") || n.starts_with("id_") || n.ends_with(".pem") || n.ends_with(".key");
-    hint && !checkout() && !package_file()
+    hint && !checkout() && !(cache && packaged(top, path)) && !package_file()
 }
 
 #[derive(Default)]
@@ -313,13 +393,17 @@ pub(super) struct Scan {
     pub newest: u64,
     pub reason: Option<&'static str>,
     pub repos: Vec<PathBuf>,
-    pub bare: bool,
+    pub bares: Vec<PathBuf>,
+    pub links: Vec<PathBuf>,
+    /// Part of the tree was not seen, so the repository lists may be short.
+    pub incomplete: bool,
     pub shared: bool,
     pub members: std::collections::BTreeMap<PathBuf, [u8; 32]>,
 }
 
 impl Scan {
     fn stop(&mut self, why: &'static str) {
+        self.incomplete |= matches!(why, "unreadable" | "too_many_entries" | "mounted");
         self.reason.get_or_insert(why);
     }
 }
@@ -373,9 +457,23 @@ fn scratch_registration(root: &Path, top: &Path, entry: &Path, snap: &Snapshot) 
 }
 
 pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> Scan {
+    inspect_capped(root, rel, kind, snap, 2_000_000)
+}
+
+fn inspect_capped(
+    root: &Path,
+    rel: &Path,
+    kind: Kind,
+    snap: &Snapshot,
+    mut remaining: usize,
+) -> Scan {
     let mut result = Scan::default();
     if !relative(rel) || rel.parent().is_none_or(|p| !directory(root, p)) {
         result.stop("changed");
+        return result;
+    }
+    if snap.mounts_unknown {
+        result.stop("unreadable");
         return result;
     }
     if overlaps(rel, &snap.mounts)
@@ -385,20 +483,19 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
         result.stop("mounted");
         return result;
     }
-    if overlaps(rel, &snap.keep) {
-        result.stop("credential_name");
+    if protected::refuses(rel, snap) {
+        result.stop("protected");
         return result;
     }
     if snap.evidence.lost_checkout(root, rel) {
         result.stop("changed");
         return result;
     }
-    if overlaps(rel, &snap.locked) || snap.held.as_ref().is_some_and(|h| overlaps(rel, h)) {
+    if overlaps(rel, &snap.locked) || snap.held.as_ref().is_some_and(|h| holds(rel, h)) {
         result.stop("in_use");
     }
     let top = root.join(rel);
     let mut queue = vec![top.clone()];
-    let mut remaining = 2_000_000;
     #[cfg(unix)]
     let Ok(base) = root.symlink_metadata() else {
         result.stop("unreadable");
@@ -446,14 +543,31 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
             result.stop("unreadable");
         }
         if meta.is_symlink() {
-            result.stop("credential_name");
+            // Removing a link never reaches its target. What it leads to
+            // can still show that the tree is someone's profile.
+            let member = path.strip_prefix(root).unwrap_or(&path);
+            if path == top || matches!(kind, Kind::IdleSessionWorktree | Kind::MovedSessionWorktree)
+            {
+                result.stop("changed");
+            } else if member.iter().any(|part| part == ".git") {
+                result.stop("git_checkout");
+            } else if suspect(root, &top, &path, kind, false, snap) {
+                result.stop("credential_name");
+            } else if let Some(target) = protected::harmless_link(root, &path, snap) {
+                result.links.push(member.to_owned());
+                result
+                    .members
+                    .insert(path.clone(), Sha256::digest(target).into());
+            } else {
+                result.stop("credential_name");
+            }
             continue;
         }
         if !meta.is_dir() && !meta.is_file() {
             result.stop("live_file");
             continue;
         }
-        if suspect(&top, &path, kind, meta.is_dir()) {
+        if suspect(root, &top, &path, kind, meta.is_dir(), snap) {
             result.stop("credential_name");
         }
         if meta.is_file()
@@ -551,10 +665,51 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
                     .iter()
                     .any(|part| part == ".git")
             {
-                result.bare = true;
+                result
+                    .bares
+                    .push(path.strip_prefix(root).unwrap().to_owned());
                 result.stop("git_checkout");
             }
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_cap_keeps_a_tree_the_scan_could_not_finish() {
+        let area = tempfile::tempdir().unwrap();
+        fs::create_dir_all(area.path().join("tmp/many")).unwrap();
+        let mut snap = Snapshot::default();
+        for n in 0..10 {
+            let rel = PathBuf::from(format!("tmp/many/{n}"));
+            fs::write(area.path().join(&rel), "x").unwrap();
+            snap.files.insert(rel, "x".into());
+        }
+        let scan = |cap| inspect_capped(area.path(), Path::new("tmp/many"), Kind::Tmp, &snap, cap);
+        assert_eq!(scan(11).reason, None);
+        let short = scan(5);
+        assert_eq!(short.reason, Some("too_many_entries"));
+        assert!(short.incomplete);
+    }
+
+    #[test]
+    fn package_containers_need_a_package_between_them_and_the_file() {
+        for (top, file, expected) in [
+            ("/r/app/node_modules", "postcss/tokenize.js", true),
+            ("/r/app/node_modules", "server.pem", false),
+            ("/r/app/.venv", "lib/site-packages/certifi/cacert.pem", true),
+            ("/r/home/.cache/uv", "archive-v0/abc/cacert.pem", true),
+            ("/r/home/.cache/uv", "archive-v0/cacert.pem", false),
+            ("/r/.cargo/registry/src", "index/crate/tokens.rs", true),
+            ("/r/.cargo/registry/src", "index/tokens.rs", false),
+            ("/r/app/target", "debug/token.json", false),
+        ] {
+            let top = Path::new(top);
+            assert_eq!(packaged(top, &top.join(file)), expected, "{file}");
+        }
+    }
 }

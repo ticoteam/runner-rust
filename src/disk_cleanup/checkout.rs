@@ -22,18 +22,33 @@ struct Checkout {
 }
 
 #[derive(Clone, Default)]
-pub struct Evidence(BTreeMap<PathBuf, Arc<Checkout>>);
+pub struct Evidence {
+    checkouts: BTreeMap<PathBuf, Arc<Checkout>>,
+    /// Checkouts this cleaner removed itself. Their absence is no surprise.
+    reclaimed: BTreeSet<PathBuf>,
+}
 
 impl Evidence {
     pub(super) fn lost_checkout(&self, root: &Path, rel: &Path) -> bool {
-        self.0.keys().any(|repo| {
-            (repo.starts_with(rel) || rel.starts_with(repo))
+        self.checkouts.keys().any(|repo| {
+            let expected = self.reclaimed.contains(repo)
+                && root
+                    .join(repo)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            !expected
+                && (repo.starts_with(rel) || rel.starts_with(repo))
                 && !safety::directory(root, &repo.join(".git"))
         })
     }
 
+    pub(super) fn reclaimed(&mut self, removed: &Path) {
+        let gone = self.checkouts.keys().filter(|p| p.starts_with(removed));
+        self.reclaimed.extend(gone.cloned());
+    }
+
     pub(super) fn git_file_matches(&self, root: &Path, rel: &Path) -> bool {
-        self.0.iter().any(|(repo, record)| {
+        self.checkouts.iter().any(|(repo, record)| {
             rel.starts_with(repo.join(".git"))
                 && record
                     .files
@@ -43,7 +58,7 @@ impl Evidence {
     }
 
     pub(super) fn confirms(&self, root: &Path, repo: &Path, snap: &Snapshot) -> bool {
-        let Some(record) = self.0.get(repo) else {
+        let Some(record) = self.checkouts.get(repo) else {
             return true; // Legacy synthetic checkout. The provider verdict still applies.
         };
         if !record.clear
@@ -200,14 +215,20 @@ fn capture(root: &Path, rel: &Path, snap: &Snapshot) -> io::Result<Checkout> {
             == "0";
     let files = inventory(root, rel)?;
     let old = UNIX_EPOCH + Duration::from_secs(snap.now.saturating_sub(2 * DAY));
-    let mut dated = BTreeSet::new();
     for path in files.keys() {
-        for member in path.ancestors().take_while(|p| p.starts_with(rel)) {
-            if !dated.insert(member) {
-                break;
+        fs::File::open(root.join(path))?.set_modified(old)?;
+    }
+    // Git also leaves empty folders. All of them must carry synthetic dates.
+    let mut folders = vec![rel.to_owned()];
+    while let Some(folder) = folders.pop() {
+        let path = root.join(&folder);
+        for entry in path.read_dir()? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(folder.join(entry.file_name()));
             }
-            fs::File::open(root.join(member))?.set_modified(old)?;
         }
+        fs::File::open(path)?.set_modified(old)?;
     }
     Ok(Checkout {
         files,
@@ -238,14 +259,16 @@ impl DiskCleanup {
             let rel = Path::new(path);
             if disk
                 .evidence
-                .0
+                .checkouts
                 .keys()
                 .any(|p| p.starts_with(rel) || rel.starts_with(p))
             {
                 return Err(io::Error::other("overlapping checkout fixtures"));
             }
             let record = capture(disk.root(), rel, snap)?;
-            disk.evidence.0.insert(rel.to_owned(), Arc::new(record));
+            disk.evidence
+                .checkouts
+                .insert(rel.to_owned(), Arc::new(record));
         }
         Ok(disk)
     }

@@ -4,6 +4,8 @@ use super::{Runtime, Value, json, list, runtime, string};
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, HashSet};
 
+pub mod claude;
+
 const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Default)]
@@ -102,32 +104,7 @@ impl Catalog {
     fn claude(&mut self, source: &Value) {
         let source = source.pointer("/response/response").unwrap_or(source);
         for item in list(&source["models"]) {
-            let mut slug = string(&item["resolvedModel"]).trim();
-            if let Some((base, suffix)) = slug.rsplit_once('-')
-                && suffix.len() == 8
-                && suffix.bytes().all(|b| b.is_ascii_digit())
-                && matches!(
-                    base,
-                    "claude-opus-5-6"
-                        | "claude-sonnet-5-6"
-                        | "claude-opus-5-5"
-                        | "claude-sonnet-5-5"
-                        | "claude-fable-5-2"
-                        | "claude-fable-5-1"
-                        | "claude-fable-5"
-                        | "claude-opus-5"
-                        | "claude-opus-4-8"
-                        | "claude-opus-4-7"
-                        | "claude-opus-4-6"
-                        | "claude-opus-4-5"
-                        | "claude-sonnet-5"
-                        | "claude-sonnet-4-6"
-                        | "claude-haiku-5-5"
-                        | "claude-haiku-4-5"
-                )
-            {
-                slug = base;
-            }
+            let slug = claude::undated(string(&item["resolvedModel"]).trim());
             if !slug
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-.".contains(&c))

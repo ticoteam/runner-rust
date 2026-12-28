@@ -225,7 +225,6 @@ async fn an_idle_pi_serves_another_turn_until_its_deadline_then_exits() -> Resul
 struct Hub {
     queue: VecDeque<Value>,
     root: std::path::PathBuf,
-    parks: bool,
     steers: bool,
     prompted: bool,
     starts: Vec<Value>,
@@ -252,14 +251,15 @@ fn children(root: &std::path::Path) -> Option<usize> {
 }
 
 async fn complete(state: &Shared, id: &str, body: Value) -> Value {
-    let (root, parks) = {
+    let root = {
         let mut hub = state.lock().unwrap();
         if id == "stopped" {
             hub.waited = hub.stopped.map(|at| at.elapsed());
         }
-        (hub.root.clone(), hub.parks)
+        hub.root.clone()
     };
-    // The turn dropped its child before posting. Allow the signal to land.
+    // Only failed or stopped turns must have retired their process by now.
+    let parks = body["outcome"] == "completed";
     let until = Instant::now() + Duration::from_secs(2);
     let mut count = children(&root);
     while !parks && count.is_some_and(|n| n > 0) && Instant::now() < until {
@@ -390,7 +390,6 @@ async fn only_a_completed_pi_is_reused_and_a_cold_one_resumes_the_same_session()
                 attempt("second", "main", case, "again"),
             ]
             .into(),
-            parks: kept,
             steers: case == "pi-ack-reject",
             ..Default::default()
         })
@@ -407,8 +406,17 @@ async fn only_a_completed_pi_is_reused_and_a_cold_one_resumes_the_same_session()
         assert_eq!(hub.starts.len(), 2, "{case}");
         assert!(hub.starts[0].is_string(), "{case}");
         assert_eq!(hub.starts[0], hub.starts[1], "{case}");
-        for count in hub.children.iter().flatten() {
-            assert_eq!(*count, usize::from(kept), "{case}");
+        // Warmth describes the child at admission. Retention depends on
+        // how this particular turn ended, including a successful cold retry.
+        assert_eq!(hub.children.len(), outcomes.len());
+        for (index, (count, outcome)) in hub.children.iter().zip(outcomes).enumerate() {
+            if cfg!(target_os = "linux") {
+                assert_eq!(
+                    *count,
+                    Some(usize::from(outcome == "completed")),
+                    "{case} completion {index}"
+                );
+            }
         }
     }
     Ok(())
@@ -433,5 +441,8 @@ async fn a_stop_pi_never_answers_still_ends_the_turn_and_frees_its_place() -> Re
     assert!(hub.children[0].is_none_or(|n| n == 0));
     assert_eq!(next["outcome"], "completed", "{next}");
     assert_eq!(next["timings"]["warm"], false);
+    if cfg!(target_os = "linux") {
+        assert_eq!(hub.children, [Some(0), Some(1)]);
+    }
     Ok(())
 }

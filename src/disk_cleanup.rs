@@ -1,8 +1,10 @@
 //! Synthetic disk-pressure lifecycle. The only filesystem authority is a new private
 //! TempDir. Capacity, assignments, process holds and provider results are inputs.
+mod boundaries;
 mod checkout;
 mod folders;
 mod inventory;
+mod protected;
 mod safety;
 
 use crate::placement::Lane;
@@ -52,6 +54,11 @@ pub struct Snapshot {
     pub assigned: Option<BTreeSet<String>>,
     pub keep: BTreeSet<PathBuf>,
     pub mounts: BTreeSet<PathBuf>,
+    /// Synthetic mountinfo text whose mount points are rooted at the fixture.
+    /// A damaged table means unknown, and nothing in the fixture is removed.
+    pub mount_table: Option<String>,
+    #[serde(skip)]
+    mounts_unknown: bool,
     pub worktrees: Vec<Value>,
     pub queued_links: BTreeSet<String>,
     pub busy_bots: BTreeSet<String>,
@@ -128,6 +135,10 @@ impl Snapshot {
             || self.files.len() > 4096
             || self.files.values().map(String::len).sum::<usize>() > 8 * 1024 * 1024
             || self.files.keys().any(|p| !safety::seed_path(p))
+            || self
+                .mount_table
+                .as_ref()
+                .is_some_and(|t| t.len() > 1024 * 1024)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -332,6 +343,7 @@ impl DiskCleanup {
         };
         let mut observed = reading.clone();
         observed.evidence.clone_from(&self.evidence);
+        boundaries::settle_mounts(&mut observed);
         let reading = &observed;
         let mut ledger = Ledger::default();
         let candidates = inventory::plan(
@@ -347,6 +359,7 @@ impl DiskCleanup {
         // file contents on behalf of the original publication check.
         live.files.clone_from(&reading.files);
         live.evidence.clone_from(&reading.evidence);
+        boundaries::settle_mounts(&mut live);
         let mut batch = 0;
         let mut maintenance = false;
         for candidate in candidates {
@@ -366,6 +379,7 @@ impl DiskCleanup {
             }
             match candidate.remove(self.root(), reading, &live, sweep) {
                 Ok(bytes) => {
+                    self.evidence.reclaimed(&candidate.rel);
                     if candidate.kind == Kind::MigratedCache && bytes > 0 {
                         batch += 1;
                     }

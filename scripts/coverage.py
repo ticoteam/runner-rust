@@ -1970,6 +1970,94 @@ relate("execute/tests", "tests/runner", "codex_resume_retries_once_and_replaces_
        "a_thread_missing_on_this_computer_starts_a_new_session_at_once",
        "a_replacement_session_that_never_comes_up_leaves_the_old_one_saved")
 
+relate("hosts/claude", "tests/claude_models", "each_named_model_appears_at_its_first_release",
+       "a_computer_reports_the_claude_models_its_claude_code_can_run")
+supplement("hosts/claude", "tests/claude_models", "unknown_and_wrapper_versions_hide_no_model",
+       "a_computer_reports_the_claude_models_its_claude_code_can_run")
+supplement("hosts/claude", "tests/claude_models", "only_the_cli_line_supplies_a_release",
+       "only_claude_codes_own_version_line_counts")
+relate("readiness", "tests/claude_models", "version_output_is_one_bounded_line_and_a_failed_probe_is_unknown",
+       "a_claude_code_slow_to_answer_its_version_still_reports_it")
+supplement("hosts/claude/listed", "tests/claude_models", "initialize_rows_use_real_ids_supported_efforts_and_first_names",
+       "the_initialize_answer_lists_each_model_once_by_its_real_id")
+supplement("hosts/claude/listed", "tests/claude_models", "a_current_alias_clears_the_legacy_mark",
+       "an_alias_off_the_overflow_list_makes_its_model_current")
+relate("hosts/claude/listed", "tests/claude_models", "empty_and_oversized_lists_are_no_answer",
+       "an_answer_without_models_or_past_the_cap_lists_none")
+relate("hosts/claude/listed", "tests/claude_models", "only_the_first_matching_reply_with_a_clean_exit_counts",
+       "the_request_alone_reads_the_list_and_claude_code_exits")
+relate("readiness", "tests/claude_models", "a_login_is_asked_hourly_and_a_failure_keeps_its_last_list",
+       "a_signed_in_claude_codes_initialize_answer_is_the_claude_rows_models")
+supplement("readiness", "tests/claude_models", "sign_out_forgets_the_list_and_other_states_withhold_it",
+       "a_signed_in_claude_codes_initialize_answer_is_the_claude_rows_models")
+relate("hosts/claude/listed", "tests/claude_models", "a_managed_computer_is_not_asked",
+       "a_computer_that_manages_claude_code_is_not_asked")
+relate("readiness", "tests/claude_models", "hubs_receive_only_the_list_fields_they_accept",
+       "a_list_with_a_legacy_model_goes_only_to_a_server_that_takes_legacy")
+relate("repositories", "tests/mirror_refresh", "one_busy_repository_has_a_bounded_wait_and_does_not_block_another",
+       "repository_syncs_do_not_block_other_refreshes_and_same_repository_wait_is_bounded")
+relate("repositories", "tests/mirror_refresh", "malformed_configuration_and_old_locks_are_reported_without_replacement",
+       "malformed_mirrors_and_old_ref_locks_are_reported_without_replacement")
+relate("repositories", "tests/mirror_refresh", "an_unreadable_published_mirror_is_preserved_before_one_rebuild",
+       "only_a_git_unreadable_default_format_mirror_is_preserved_before_rebuild")
+relate("repositories", "tests/mirror_refresh", "rebuild_refuses_registered_worktrees",
+       "mirror_rebuild_refuses_registered_worktrees")
+relate("repositories", "tests/mirror_refresh", "rebuild_refuses_absolute_and_relative_object_users",
+       "mirror_rebuild_refuses_a_repository_using_its_objects")
+relate("repositories", "tests/mirror_refresh", "rebuild_refuses_unpublished_refs_and_a_different_source_tip",
+       "mirror_rebuild_refuses_unpublished_refs_and_different_remote_shas")
+supplement("hosts/claude", "tests/runner", "claude_catalogue_needs_a_current_login_and_a_compatible_hub",
+           "a_computer_reports_the_claude_models_its_claude_code_can_run")
+supplement("readiness", "tests/runner", "claude_catalogue_needs_a_current_login_and_a_compatible_hub",
+           "a_list_with_a_legacy_model_goes_only_to_a_server_that_takes_legacy")
+
+supplement("disk_clean", "tests/cleanup_protections", "caches_with_ordinary_links_go_and_their_targets_stay",
+       "symlinks_out_of_the_workspace_are_never_followed_or_removed")
+supplement("disk_clean", "tests/cleanup_protections", "a_cache_or_link_replaced_after_planning_stays",
+       "symlinks_out_of_the_workspace_are_never_followed_or_removed")
+relate("disk_clean", "tests/cleanup_protections", "runner_state_inside_a_candidate_keeps_it_in_any_case",
+       "the_denylist_refuses_every_sign_in_credential_browser_and_runner_folder")
+relate("disk_clean", "tests/cleanup_protections", "runner_state_inside_a_candidate_keeps_it_in_any_case",
+       "a_relative_keep_path_is_resolved_and_still_protected")
+relate("disk_clean", "tests/cleanup_protections", "runner_state_inside_a_candidate_keeps_it_in_any_case",
+       "the_runners_state_is_never_a_candidate")
+relate("disk_clean", "tests/cleanup_protections", "links_leading_to_private_or_runner_folders_keep_the_cache",
+       "a_tree_holding_a_credential_name_or_a_link_into_a_denied_folder_is_never_planned_or_removed")
+supplement("disk_clean", "tests/cleanup_protections", "package_files_named_for_tokens_go_and_sign_ins_beside_them_stay",
+       "a_tree_holding_a_credential_name_or_a_link_into_a_denied_folder_is_never_planned_or_removed")
+relate("disk_clean", "tests/cleanup_protections", "package_files_named_for_tokens_go_and_sign_ins_beside_them_stay",
+       "a_packages_own_token_or_pem_file_does_not_keep_its_cache_but_a_sign_in_inside_one_does")
+relate("disk_clean", "tests/cleanup_protections", "package_files_named_for_tokens_go_and_sign_ins_beside_them_stay",
+       "package_archives_named_for_tokens_go_but_exact_secrets_beside_them_stay")
+supplement("disk_clean", "tests/cleanup_protections", "installed_package_folders_named_like_sign_ins_do_not_keep_temp_trees",
+       "temp_checkouts_and_standalone_virtual_envs_with_installed_packages_go")
+relate("disk_clean", "tests/cleanup_protections", "mount_table_keeps_only_trees_with_a_mount_inside",
+       "a_size_keeps_a_tree_under_a_mount_point_of_the_same_volume_or_with_a_folder_it_cannot_read")
+supplement("disk_clean", "tests/cleanup_protections", "damaged_unplaced_or_late_mounts_keep_the_tree",
+       "a_size_keeps_a_tree_under_a_mount_point_of_the_same_volume_or_with_a_folder_it_cannot_read")
+relate("disk_clean", "tests/cleanup_protections", "damaged_unplaced_or_late_mounts_keep_the_tree",
+       "nothing_on_another_volume_or_under_a_mount_point_is_planned_or_removed")
+supplement("disk_clean", "tests/cleanup_protections", "a_process_in_the_checkout_keeps_its_cache_but_one_in_a_shared_parent_does_not",
+       "home_caches_on_the_allowlist_go_when_unheld_and_stay_when_held")
+relate("disk_clean", "tests/cleanup_protections", "a_process_in_the_checkout_keeps_its_cache_but_one_in_a_shared_parent_does_not",
+       "a_tico_checkout_opened_after_planning_stays")
+relate("disk_clean", "tests/cleanup_protections", "published_checkouts_leave_a_mixed_folder_and_what_needs_them_stays",
+       "a_checkout_that_stays_keeps_the_published_one_inside_it")
+supplement("disk_clean", "tests/cleanup_protections", "published_checkouts_leave_a_mixed_folder_and_what_needs_them_stays",
+       "a_bare_repository_in_a_departed_bots_folder_outlives_the_checkouts_beside_it")
+supplement("disk_clean", "tests/cleanup_protections", "published_checkouts_leave_a_mixed_folder_and_what_needs_them_stays",
+       "orphan_data_reclaims_clean_nested_git_and_keeps_dirty_stashed_or_ignored")
+supplement("disk_clean", "tests/cleanup_protections", "tracked_credential_source_does_not_keep_a_published_checkout",
+       "orphan_data_reclaims_clean_nested_git_and_keeps_dirty_stashed_or_ignored")
+supplement("disk_clean", "tests/cleanup_protections", "a_folder_can_finish_after_an_earlier_pass_took_its_checkout",
+       "orphan_data_reclaims_clean_nested_git_and_keeps_dirty_stashed_or_ignored")
+supplement("disk_clean", "tests/cleanup_protections", "a_planned_checkout_stays_when_its_bot_returns_or_it_stops_being_one",
+       "a_departed_bot_that_returns_or_starts_a_git_step_during_the_check_keeps_its_checkout")
+relate("disk_clean", "src/disk_cleanup/protected", "private_folders_are_refused_from_above_within_and_in_any_case",
+       "the_denylist_refuses_every_sign_in_credential_browser_and_runner_folder")
+relate("disk_clean", "src/disk_cleanup/safety", "entry_cap_keeps_a_tree_the_scan_could_not_finish",
+       "a_walk_past_its_entry_cap_or_with_an_unread_folder_keeps_the_tree")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

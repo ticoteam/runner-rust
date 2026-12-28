@@ -134,6 +134,7 @@ struct Supervisor {
     plans: Option<crate::accounts::claude::Logins>,
     next_plan_poll: Instant,
     computer: offers::ComputerLogin,
+    model_fields: crate::providers::claude_models::Accepts,
     inbox: Option<services::inbox::Inbox>,
     burst: burst::Preparation,
     report_compute: bool,
@@ -373,6 +374,9 @@ impl Supervisor {
             &mut readiness["runtimes"],
             self.config.profiles.keys().cloned(),
         );
+        self.model_fields
+            .update(desired.as_ref().map(|answer| &answer["features"]));
+        self.model_fields.filter(&mut readiness["runtimes"]);
         if let Some(mut manager) = crate::harnesses::Harnesses::open(&local)? {
             let mut busy = std::collections::HashSet::new();
             if self.engine.has_kept() || !self.active.is_empty() {
@@ -1093,6 +1097,7 @@ pub async fn run_with_stops(
         limit: config.capacity,
         burst: Default::default(),
         computer: Default::default(),
+        model_fields: Default::default(),
         plans: None,
         next_plan_poll: Instant::now(),
         inbox: (config.integrations["inbox_rewrites"] == true)

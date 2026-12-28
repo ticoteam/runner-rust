@@ -1,4 +1,6 @@
-use super::{DAY, Ledger, Request, Session, Snapshot, Sweep, folders, safety::*};
+use super::{
+    DAY, Ledger, Request, Session, Snapshot, Sweep, boundaries::holds, folders, safety::*,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -20,7 +22,7 @@ pub(super) enum Kind {
     MovedSessionWorktree,
 }
 
-const CACHES: &[&str] = &[
+pub(super) const CACHES: &[&str] = &[
     ".cache/bazel",
     ".cache/ccache",
     ".cache/go-build",
@@ -97,6 +99,7 @@ pub(super) fn managed(root: &Path, base: &Path, live: &Snapshot) -> bool {
         && !name(base).starts_with('.')
         && directory(root, &base.join(".git"))
         && file(&root.join(base).join(".git/tico-managed"))
+        && !live.mounts_unknown
         && ![&live.locked, &live.keep, &live.mounts]
             .iter()
             .any(|set| overlaps(base, set))
@@ -166,7 +169,7 @@ fn departed(path: &Path, snap: &Snapshot) -> bool {
     !bot.is_empty()
         && !snap.busy(bot, "")
         && snap.assigned.as_ref().is_some_and(|a| !a.contains(stem))
-        && snap.held.as_ref().is_some_and(|h| !overlaps(path, h))
+        && snap.held.as_ref().is_some_and(|h| !holds(path, h))
         && !overlaps(path, &snap.locked)
 }
 
@@ -208,7 +211,7 @@ enum Policy {
 pub(super) struct Candidate {
     pub kind: Kind,
     pub bytes: u64,
-    rel: PathBuf,
+    pub rel: PathBuf,
     policy: Policy,
     newest: u64,
     order: (u8, u64),
@@ -281,8 +284,20 @@ impl Candidate {
                 if !departed(data, snap) || !directory(root, &self.rel) {
                     return Err("in_use");
                 }
+                // One checkout from a mixed folder must still be one.
+                if self.rel != *data && !scan.repos.contains(&self.rel) {
+                    return Err("changed");
+                }
                 if !old(DAY) {
                     return Err("recent");
+                }
+                // The publication verdict covers files. It says nothing about links.
+                if scan
+                    .links
+                    .iter()
+                    .any(|link| scan.repos.iter().any(|repo| link.starts_with(repo)))
+                {
+                    return Err("changed");
                 }
                 if scan.repos.iter().any(|repo| !published(root, snap, repo)) {
                     return Err("unsaved_work");
@@ -385,6 +400,12 @@ fn shared(root: &Path, target: &Path) -> bool {
     false
 }
 
+struct Kept {
+    kind: Kind,
+    why: &'static str,
+    scan: Scan,
+}
+
 struct Planner<'a> {
     root: &'a Path,
     snap: &'a Snapshot,
@@ -395,6 +416,64 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     fn consider(&mut self, rel: PathBuf, policy: Policy) {
+        match self.judge(rel, policy) {
+            Ok(item) => self.candidates.push(item),
+            Err(kept) => self.tally.retain(kept.kind, kept.why, kept.scan.bytes),
+        }
+    }
+
+    /// A departed bot's folder goes whole when everything in it may go.
+    /// Otherwise each published checkout is judged by itself. A checkout or
+    /// bare repository that stays keeps whatever is nested inside it, and
+    /// shared Git objects keep every checkout. Returns the planned paths.
+    fn departed_data(&mut self, data: &Path) -> Vec<PathBuf> {
+        let policy = Policy::Orphan(data.to_owned());
+        let folder = match self.judge(data.to_owned(), policy.clone()) {
+            Ok(item) => {
+                self.candidates.push(item);
+                return vec![data.to_owned()];
+            }
+            Err(kept) => *kept,
+        };
+        let mut scan = folder.scan;
+        scan.repos.sort();
+        let borrows = scan.repos.iter().chain(&scan.bares).any(|repo| {
+            [".git/objects/info/alternates", "objects/info/alternates"]
+                .iter()
+                .any(|file| self.root.join(repo).join(file).symlink_metadata().is_ok())
+        });
+        let (mut planned, mut stays) = (vec![], scan.bares);
+        let mut left = scan.bytes;
+        let mut explained = false;
+        if !borrows && !scan.incomplete {
+            for repo in scan.repos {
+                if repo == data {
+                    break;
+                }
+                if stays.iter().chain(&planned).any(|p| repo.starts_with(p)) {
+                    continue;
+                }
+                match self.judge(repo.clone(), policy.clone()) {
+                    Ok(item) => {
+                        left = left.saturating_sub(item.bytes);
+                        self.candidates.push(item);
+                        planned.push(repo);
+                    }
+                    Err(kept) => {
+                        self.tally.retain(kept.kind, kept.why, kept.scan.bytes);
+                        explained = true;
+                        stays.push(repo);
+                    }
+                }
+            }
+        }
+        if !explained {
+            self.tally.retain(folder.kind, folder.why, left);
+        }
+        planned
+    }
+
+    fn judge(&self, rel: PathBuf, policy: Policy) -> Result<Candidate, Box<Kept>> {
         let (stage, kind) = match &policy {
             Policy::Temporary => (4, Kind::Tmp),
             Policy::Home => (6, Kind::HomeCache),
@@ -425,9 +504,9 @@ impl Planner<'_> {
         match item.eligible(self.root, self.snap, self.sweep, &scan) {
             Ok(()) => {
                 item.members = scan.members;
-                self.candidates.push(item);
+                Ok(item)
             }
-            Err(why) => self.tally.retain(kind, why, item.bytes),
+            Err(why) => Err(Box::new(Kept { kind, why, scan })),
         }
     }
 
@@ -526,20 +605,24 @@ pub(super) fn plan(
             if !departed(&dir, snap) || !directory(root, &dir) {
                 continue;
             }
-            if sweep != Sweep::Generated {
-                let before = planner.candidates.len();
-                planner.consider(dir.clone(), Policy::Orphan(dir.clone()));
-                if planner.candidates.len() > before {
-                    continue;
-                }
-            }
-            if sweep != Sweep::Daily {
+            let planned = if sweep == Sweep::Generated {
+                vec![]
+            } else {
+                planner.departed_data(&dir)
+            };
+            if sweep != Sweep::Daily && !planned.contains(&dir) {
                 planner.caches(&dir, true);
+                // These go with the checkout around them.
+                planner.candidates.retain(|c| {
+                    c.kind != Kind::MigratedCache || !planned.iter().any(|p| c.rel.starts_with(p))
+                });
             }
         }
         if sweep != Sweep::Generated {
             for path in children(root, Path::new("tmp")) {
-                if !reserved(&path) {
+                // A link at the top is not an old folder. Leave it be.
+                let link = root.join(&path).read_link().is_ok();
+                if !reserved(&path) && !link {
                     planner.consider(path, Policy::Temporary);
                 }
             }

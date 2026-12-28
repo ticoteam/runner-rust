@@ -865,6 +865,59 @@ async fn codex_resume_retries_once_and_replaces_only_after_a_confirmed_start() -
 }
 
 #[tokio::test]
+async fn claude_catalogue_needs_a_current_login_and_a_compatible_hub() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    let mut cfg = Config::open(&f.root.path().join("runner.json"))?;
+    let answer = json!({"type":"control_response","response":{"subtype":"success",
+    "request_id":"tico-models","response":{"models":[
+        {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Synthetic Opus"},
+        {"value":"old","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Synthetic Haiku","overflow":true}
+    ]}}});
+    cfg.integrations = json!({"accounts":{"claude_models":{"":{
+        "probe":{"synthetic":true,"executable":"fixture-claude","version":{"success":true,"stdout":"2.1.354 (Claude Code)"},"sign_in":"ready"},
+        "reply":{"lines":[answer.to_string()],"exit":0}
+    }}}});
+    for (enabled, legacy, signed_in) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        cfg.integrations["accounts"]["signed_out"] = if signed_in {
+            json!([])
+        } else {
+            json!(["claude"])
+        };
+        cfg.save()?;
+        {
+            let mut h = f.hub.lock().unwrap();
+            h.assignments = Some(json!([{"bot":"ops","config":{"runtime":"claude"}}]));
+            h.desired["features"]["readiness_listed_models"] = json!(enabled);
+            h.desired["features"]["readiness_listed_legacy"] = json!(legacy);
+            h.beats.clear();
+        }
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        let row = &hub.beats[0]["readiness"]["runtimes"]["claude"];
+        assert_eq!(row["version"], "2.1.354 (Claude Code)");
+        assert!(
+            row["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|slug| slug == "claude-opus-5-6")
+        );
+        if enabled && legacy && signed_in {
+            assert_eq!(row["listed_models"][0]["slug"], "claude-opus-5-5");
+            assert_eq!(row["listed_models"][1]["legacy"], true);
+        } else {
+            assert!(row.get("listed_models").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_hub_names_the_assistant_for_a_managed_personal_prompt() -> Result<()> {
     let mut row = attempt("named", "codex", "named-assistant");
     row["bot"] = json!("chief");
