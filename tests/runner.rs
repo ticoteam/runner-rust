@@ -52,6 +52,7 @@ struct Data {
     fail_completion: usize,
     refused_results: Vec<(String, Value)>,
     release: bool,
+    wait_for_copy: bool,
     check_background: bool,
     ended_background: bool,
     desired: Value,
@@ -230,6 +231,9 @@ async fn route(
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
             let mut reply = json!({"start_places":!hub.legacy,"performance":hub.performance});
+            if hub.wait_for_copy && body["worktrees"][0]["backed_up"].is_string() {
+                reply["restart"] = json!(true);
+            }
             if hub.check_background {
                 if body.get("kept_sessions").is_some() {
                     assert_eq!(body["kept_sessions"], json!(["background"]));
@@ -539,7 +543,7 @@ impl Fixture {
                 "/api/v2/runners/me/events",
                 get(|State(h): State<Shared>| async move {
                     let hub=h.lock().unwrap();
-                    if hub.check_background || hub.reject_indices || hub.offer_probe {
+                    if hub.wait_for_copy || hub.check_background || hub.reject_indices || hub.offer_probe {
                         "event: runner\ndata: {\"kind\":\"kept_sessions\"}\n\n"
                     } else if hub.release {
                         "event: ready\ndata: {\"seq\":1,\"release\":\"next\"}\n\n"
@@ -1379,7 +1383,7 @@ async fn idle_deadline_and_quota_fallback_complete_independently() -> Result<()>
     let h = f.hub.lock().unwrap();
     assert_eq!(h.saved["complete:limited"]["outcome"], "completed");
     assert_eq!(h.saved["complete:limited"]["fallback"], "claude");
-    assert_eq!(h.saved["complete:limited"]["primary_limited"], true);
+    assert!(h.saved["complete:limited"].get("primary_limited").is_none());
     assert_eq!(h.saved["complete:expired"]["outcome"], "interrupted");
     Ok(())
 }
@@ -1491,6 +1495,44 @@ async fn stopped_listing_reports_once_even_if_the_end_is_permanently_refused() -
     assert_eq!(h.job_receipts.len(), 1);
     assert_eq!(h.job_receipts[0]["state"], "stopped");
     assert_eq!(h.job_receipts[0]["assigned_at"], "a1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_managed_pass_copies_the_unpublished_head_and_advertises_it() -> Result<()> {
+    let fixture = Fixture::new(Vec::new()).await?;
+    let config = Config::open(&fixture.root.path().join("runner.json"))?;
+    let state = config.store()?;
+    let jobs = runner_rust::jobs::Jobs::new(&state.0)?;
+    let mut row = json!({"repo":"demo/managed","task_id":"draft","link_id":"draft-link",
+                        "branch":"topic","files":{"text":"original"}});
+    for operation in ["seed", "sync", "add"] {
+        jobs.worktree(operation, &row).await?;
+    }
+    row["files"] = json!({"text":"unpublished edit"});
+    let head = jobs.worktree("commit", &row).await?["last_commit"].clone();
+    ensure!(head.is_string());
+    fixture.hub.lock().unwrap().wait_for_copy = true;
+    let status = timeout(
+        Duration::from_secs(24),
+        fixture.command().arg("run").status(),
+    )
+    .await??;
+    ensure!(status.success());
+    let reference = state
+        .0
+        .join("jobs/sources/demo__managed/.git/refs/heads/wip/draft-link");
+    assert_eq!(
+        std::fs::read_to_string(reference)?.trim(),
+        head.as_str().unwrap()
+    );
+    let hub = fixture.hub.lock().unwrap();
+    assert!(hub.beats.len() >= 2);
+    assert!(hub.beats[0]["worktrees"][0]["backed_up"].is_null());
+    let latest = &hub.beats.last().unwrap()["worktrees"][0];
+    assert_eq!(latest["backed_up"], head);
+    assert_eq!(latest["link_id"], "draft-link");
+    assert!(latest.get("backup_error").is_none());
     Ok(())
 }
 
@@ -2440,6 +2482,35 @@ async fn computer_login_needs_server_and_every_live_assignment() -> Result<()> {
             hub.saved["complete:computer"]["outcome"],
             if agreed { "completed" } else { "interrupted" }
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_failure_only_uses_an_explicit_fallback_even_on_the_same_login() -> Result<()> {
+    for named in [false, true] {
+        let mut row = attempt("failed-launch", "claude", "missing-child");
+        row["config"]["fallback_models"] = json!([{"runtime":"codex","model":"office"}]);
+        if named {
+            row["config"]["fallback"] = json!({"harness":"claude","model":"alternative"});
+        }
+        let fixture = Fixture::new(vec![row]).await?;
+        fixture.run(true).await?;
+        let hub = fixture.hub.lock().unwrap();
+        assert_eq!(hub.starts, ["failed-launch"]);
+        let result = &hub.saved["complete:failed-launch"];
+        assert!(result.get("primary_limited").is_none());
+        assert!(result.get("limited").is_none());
+        if named {
+            assert_eq!(result["outcome"], "completed");
+            assert_eq!(result["fallback"], "claude");
+            assert!(hub.events["failed-launch"].iter().any(|e| e["kind"]=="diagnostic"
+                && e["payload"]==json!({"fallback":"claude","text":"claude unavailable; running this turn on claude"})));
+        } else {
+            assert_eq!(result["outcome"], "failed");
+            assert!(result.get("fallback").is_none());
+            assert_eq!(result["text"], "Provider process could not be started");
+        }
     }
     Ok(())
 }

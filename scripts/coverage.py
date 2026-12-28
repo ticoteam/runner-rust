@@ -2268,6 +2268,51 @@ relate("drive", "tests/queued_inputs", "refused_and_waiting_inputs_survive_a_los
 relate("drive", "tests/queued_inputs", "stop_records_the_message_pi_queued_and_starts_nothing_for_it",
        "a_stop_on_a_pi_turn_records_the_message_pi_had_queued_and_starts_no_turn_after_it")
 
+relate("profiles", "tests/profile_reload", "a_run_reports_profiles_added_and_removed_without_a_restart",
+       "a_profile_added_or_taken_out_is_reported_at_once_not_from_the_minute_cache")
+relate("runner", "tests/profile_reload", "a_run_reports_profiles_added_and_removed_without_a_restart",
+       "a_profile_made_or_taken_out_while_running_counts_without_a_restart")
+supplement("runner", "tests/profile_reload", "reload_takes_profile_edits_and_keeps_the_last_good_read",
+       "a_profile_made_or_taken_out_while_running_counts_without_a_restart")
+relate("config", "tests/profile_reload", "reload_takes_profile_edits_and_keeps_the_last_good_read",
+       "only_the_profile_keys_are_taken_from_a_fresh_read")
+supplement("profiles", "tests/profile_reload", "removal_deletes_only_the_runners_folder_and_never_the_default",
+       "a_removed_profile_leaves_runner_json_and_its_folder_but_not_the_default_or_a_foreign_folder")
+supplement("login_tests", "tests/profile_reload", "queue_removal_keeps_a_folder_until_confirmed_and_its_last_login_leaves",
+       "remove_waits_for_tico_runs_alone_on_the_subscription_and_keeps_a_login_it_cannot_check")
+relate("profiles", "tests/profile_reload", "sign_out_drops_the_windows_limit_and_account_of_that_login_only",
+       "a_signed_out_profile_forgets_its_account")
+supplement("login_tests", "tests/profile_reload", "sign_out_drops_the_windows_limit_and_account_of_that_login_only",
+       "sign_out_and_switch_account_on_the_computers_own_codex_login")
+relate("execute/tests", "tests/page_sessions", "managed_pages_start_alone_and_leave_the_private_chat_resumable",
+       "make_page_uses_its_own_provider_session")
+supplement("execute/tests", "tests/page_sessions", "managed_page_epochs_cannot_apply_or_undo_a_chat_clear",
+       "make_page_uses_its_own_provider_session")
+supplement("execute/tests", "tests/page_sessions", "managed_page_epochs_cannot_apply_or_undo_a_chat_clear",
+       "a_chat_clear_resets_its_root_session_and_its_sub_threads_and_not_the_bots_shared_thread")
+relate("execute/tests", "tests/page_sessions", "managed_bot_and_conversation_threads_follow_their_own_epochs",
+       "the_shared_bot_thread_moves_with_the_bots_epoch_and_any_other_with_its_conversations")
+supplement("execute/tests", "tests/page_sessions", "managed_older_hub_counters_are_compared_per_conversation",
+       "the_shared_bot_thread_moves_with_the_bots_epoch_and_any_other_with_its_conversations")
+supplement("execute/tests", "tests/page_sessions", "a_page_cannot_revoke_a_running_chat_or_continue_its_thread",
+       "make_page_uses_its_own_provider_session")
+supplement("execute/tests", "tests/page_sessions", "a_task_ignores_counters_from_other_rooms_and_a_clear_drops_its_side_thread",
+       "the_shared_bot_thread_moves_with_the_bots_epoch_and_any_other_with_its_conversations")
+supplement("state", "tests/page_sessions", "a_task_ignores_counters_from_other_rooms_and_a_clear_drops_its_side_thread",
+       "a_session_clear_and_computer_fence_drop_only_affected_threads")
+relate("sessions", "src/jobs/worktrees/turn/priority", "people_take_the_checkout_before_a_routine_already_waiting",
+       "a_persons_turn_gets_the_checkout_before_a_routine_waiting_for_it")
+supplement("sessions", "tests/checkout_priority", "a_person_who_arrives_later_runs_in_the_checkout_before_a_waiting_routine",
+       "a_persons_turn_gets_the_checkout_before_a_routine_waiting_for_it")
+relate("sessions", "src/jobs/worktrees/turn/copying/tests", "new_task_checkouts_are_written_one_at_a_time_across_repositories",
+       "cold_checkout_serializes_to_one_and_hands_back_on_timeout")
+supplement("sessions", "src/jobs/worktrees/turn/copying/tests", "an_expired_checkout_is_removed_and_its_turn_never_uses_the_base",
+       "cold_checkout_serializes_to_one_and_hands_back_on_timeout")
+supplement("sessions", "tests/checkout_priority", "a_task_whose_checkout_expires_ends_unstarted_without_its_fallback",
+       "cold_checkout_serializes_to_one_and_hands_back_on_timeout")
+supplement("execute/tests", "tests/checkout_priority", "a_task_whose_checkout_expires_ends_unstarted_without_its_fallback",
+       "cold_checkout_serializes_to_one_and_hands_back_on_timeout_unstarted")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

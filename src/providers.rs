@@ -18,6 +18,7 @@ pub(crate) use codex::{CodexPlan, ResumeFailure};
 pub use failure::{failure, is_limit};
 pub use models::{claude as claude_models, listed_models};
 pub(crate) use pi::pi_gateway;
+pub(crate) use routing::named_route;
 pub use routing::{Cooldowns, choices, history};
 pub use tools::{shell_fields, tool_summary};
 

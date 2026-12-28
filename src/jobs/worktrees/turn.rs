@@ -13,8 +13,11 @@ use std::{
 };
 use tokio::time::Instant;
 
+pub(super) mod copying;
 mod freshness;
+mod priority;
 use freshness::{History, chat, shared};
+use priority::{Line, Waiting};
 
 struct Placement {
     repo: String,
@@ -26,8 +29,14 @@ struct Placement {
     warning: Option<String>,
 }
 
+/// Placements by bot, the line for each repository's checkout, and the
+/// permit to write a new task checkout.
 #[derive(Default)]
-pub(crate) struct Checkouts(Mutex<HashMap<String, Placement>>);
+pub(crate) struct Checkouts(
+    Mutex<HashMap<String, Placement>>,
+    Line,
+    Arc<tokio::sync::Mutex<()>>,
+);
 
 pub(crate) struct Checkout {
     pub directory: PathBuf,
@@ -129,6 +138,12 @@ fn identity(dir: &Path) -> Result<String> {
 }
 
 impl Checkouts {
+    pub(crate) fn timeout_reason(error: &anyhow::Error) -> Option<String> {
+        error
+            .downcast_ref::<copying::TimedOut>()
+            .map(ToString::to_string)
+    }
+
     pub fn warning(&self, bot: &str) -> Option<String> {
         self.0.lock().unwrap().get(bot)?.warning.clone()
     }
@@ -217,16 +232,33 @@ impl Checkouts {
         mut stop: tokio::sync::watch::Receiver<crate::turn::Control>,
     ) -> Result<Option<Checkout>> {
         let mut delay = std::time::Duration::from_millis(25);
+        let mut waiting = Waiting {
+            person: priority::person(attempt),
+            seat: None,
+            permit: None,
+        };
         loop {
             if *stop.borrow() != crate::turn::Control::Run {
                 return Ok(None);
             }
-            match self.prepare(root, attempt).await {
+            let placed = self.place(root, attempt, Some(&mut waiting)).await;
+            match placed {
                 Err(error)
                     if matches!(
                         error.downcast_ref::<std::fs::TryLockError>(),
                         Some(std::fs::TryLockError::WouldBlock)
-                    ) => {}
+                    ) =>
+                {
+                    // Another repository's task can write its copy meanwhile.
+                    waiting.permit = None;
+                }
+                Err(error) if error.is::<copying::Busy>() => {
+                    tokio::select! {
+                        _=stop.wait_for(|c|*c!=crate::turn::Control::Run)=>return Ok(None),
+                        permit=self.2.clone().lock_owned()=>waiting.permit=Some(permit),
+                    }
+                    continue;
+                }
                 other => return other,
             }
             tokio::select! {
@@ -237,7 +269,18 @@ impl Checkouts {
         }
     }
 
+    /// Try once, behind any person who is already waiting.
+    #[cfg(test)]
     pub async fn prepare(&self, root: &Path, attempt: &Value) -> Result<Option<Checkout>> {
+        self.place(root, attempt, None).await
+    }
+
+    async fn place(
+        &self,
+        root: &Path,
+        attempt: &Value,
+        mut waiting: Option<&mut Waiting>,
+    ) -> Result<Option<Checkout>> {
         let row = &attempt["worktree"];
         let configured = &attempt["config"]["repo"];
         let name = match configured {
@@ -267,7 +310,18 @@ impl Checkouts {
             repo
         };
         let repo = Repository::new(&jobs.root, name)?;
-        let repository = lock(&jobs.root, &format!("repository:{}", repo.name))?;
+        let repository = match waiting.as_deref_mut() {
+            None => self.1.enter(&jobs.root, &repo.name, None)?,
+            Some(turn) => {
+                let person = turn.person;
+                let seat = turn
+                    .seat
+                    .get_or_insert_with(|| self.1.join(&repo.name, person));
+                let repository = self.1.enter(&jobs.root, &repo.name, Some(seat))?;
+                turn.seat = None;
+                repository
+            }
+        };
         let config = &attempt["config"];
         let lane = crate::placement::Lane::of(attempt)?;
         let task_lane = lane.name.strip_prefix("task:");
@@ -302,6 +356,18 @@ impl Checkouts {
                 }
             }
             crate::jobs::storage::key(task)?;
+            let _copy = if pass || copying::needed(&repo, task).await? {
+                let held = waiting.and_then(|turn| turn.permit.take());
+                Some(match held {
+                    Some(permit) => permit,
+                    None => {
+                        let free = self.2.clone().try_lock_owned();
+                        free.map_err(|_| copying::Busy)?
+                    }
+                })
+            } else {
+                None
+            };
             if pass {
                 let copy = memory::Pass::open(repo, task).await?;
                 let directory = copy.directory().to_owned();

@@ -286,13 +286,16 @@ impl Supervisor {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        let mut local = Config::open(&self.config.path)?;
-        ensure!(local.url == self.config.url, "hub changed during run");
-        let logins_enabled = local.integrations["profile_logins"] == true;
-        if logins_enabled && !self.update.draining() && self.logins.poll(&local, hub).await? {
-            local = Config::open(&self.config.path)?;
-            ensure!(local.url == self.config.url, "hub changed during login");
+        let mut loaded = crate::profiles::reload(&self.config);
+        if loaded.fresh
+            && loaded.config.integrations["profile_logins"] == true
+            && !self.update.draining()
+            && self.logins.poll(&loaded.config, hub).await?
+        {
+            loaded = crate::profiles::reload(&loaded.config);
         }
+        let local = loaded.config;
+        let logins_enabled = loaded.fresh && local.integrations["profile_logins"] == true;
         let antigravity = crate::accounts::antigravity::enabled(&local);
         if antigravity != crate::accounts::antigravity::enabled(&self.config)
             || local.profiles != self.config.profiles
@@ -305,8 +308,8 @@ impl Supervisor {
             self.config
                 .default_profile
                 .clone_from(&local.default_profile);
-            self.config.integrations.clone_from(&local.integrations);
         }
+        self.config.integrations.clone_from(&local.integrations);
         self.engine
             .pressure
             .sample(crate::perf::MemoryReading::for_admission(

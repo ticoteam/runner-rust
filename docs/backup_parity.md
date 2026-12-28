@@ -39,7 +39,7 @@ Two unit tests in `backup.rs`, `refusals_wait_an_hour_and_other_attempts_five_mi
 
 ## Limits
 
-* The supervisor now schedules a background pass after each successful maintenance cycle outside drain. A separate task owns all copy handles. The heartbeat overlays the latest result with `Jobs::report_copies`. The scheduling path still needs an end-to-end test.
+* The supervisor now schedules a background pass after each successful maintenance cycle outside drain. A separate task owns all copy handles. The heartbeat overlays the latest result with `Jobs::report_copies`. `a_managed_pass_copies_the_unpublished_head_and_advertises_it` checks that report and the actual destination ref on a temporary repository.
 * The local Git helper discards stderr, so a refused push says only that the push failed. The pin adds Git's first line.
 * A missing source blocks later inspection because every ordinary operation checks its seal. The pin still inspects that checkout.
 * Cleanup that must copy to a stalled source fails within the deadline, holding the repository lock until then. Restore, sync and release read the source under that lock without this deadline.

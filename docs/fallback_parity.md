@@ -52,13 +52,10 @@ The managed tests start the development runner, a loopback hub and synthetic chi
 
 The supervisor caches company model rows and login holds from the shared config read. It accepts only the route names and model, never launch settings. The account registry projects login status, per-bot Pi availability, future holds and synthetic subscription metadata. Admission still checks the actual lease and revision. `the_hub_catalog_skips_only_the_held_login` compares two real processes with different hold owners. Existing gateway override cases now exercise company rows. Explicit synthetic fixture flags remain supported. A granted gateway also starts on the matching fallback. Account persistence handles local limits separately from the isolated `Cooldowns` exercise.
 
-## Remaining differences
+## Failure routing
 
-4. After a spawn or sign-in failure, the turn loop can take any remaining route. The pin allows only the named one, including one on the primary's runtime.
-5. The turn loop sets `primary_limited` for every fallback after a limit. The pin sets it only for a company route.
-6. `src/turn/held.rs` names a refused or spent-login fallback in its unavailable message. The pin reports that no fallback is ready.
-7. The turn loop writes a generic move diagnostic. The pin names both harnesses and the reason.
-8. A fallback receives no `tools` or `managed_mcp` settings. The pin grants MCP servers to the fallback harness.
-9. `src/continuity.rs` replaces `history` with `moved_history`, and replay then stops at the current message. The pin includes later messages from `moved_history` and skips only the current one.
+A start failure can take the explicit fallback, including another model on the same runtime. A limit on a shared login skips that option. Only the company route after a limit marks the primary limited. The diagnostic names the providers and reason. Moved history includes later entries and drops only the current message.
+
+Fallback tool grants and managed MCP still differ. The fixtures cover synthetic admission, missing executables and quota exhaustion. Independent real login state is outside the experiment.
 
 The change reads and writes no SQLite data. Worker token use, cache use and cost are unknown.

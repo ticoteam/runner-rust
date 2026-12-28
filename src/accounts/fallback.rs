@@ -22,14 +22,24 @@ impl Registry {
     }
 }
 
+pub(crate) struct Routes {
+    pub providers: Vec<Value>,
+    pub unavailable: Option<Value>,
+    pub company: bool,
+}
+
 impl Accounts {
-    pub(crate) fn routes(&self, attempt: &Value) -> Result<Vec<Value>> {
+    pub(crate) fn routes(&self, attempt: &Value) -> Result<Routes> {
         let mut config = attempt["config"].clone();
         if !config["fallback"].is_object()
             && !config["default_fallbacks"].is_array()
             && !config["fallback_models"].is_array()
         {
-            return Ok(choices(&config));
+            return Ok(Routes {
+                providers: choices(&config),
+                unavailable: None,
+                company: false,
+            });
         }
         let now = Utc::now().timestamp();
         let bot = attempt["bot"].as_str().unwrap_or_default();
@@ -94,7 +104,11 @@ impl Accounts {
                 }
             }
             let mut routes = choices(&config);
-            for hop in routes.iter_mut().skip(1) {
+            let mut unavailable = crate::providers::named_route(&config);
+            let company = routes
+                .get(1)
+                .is_some_and(|first| Some(first) != unavailable.as_ref());
+            for hop in routes.iter_mut().skip(1).chain(unavailable.iter_mut()) {
                 if gateway
                     && hop["model"]
                         .as_str()
@@ -106,7 +120,11 @@ impl Accounts {
                     hop["profile"] = profile.clone();
                 }
             }
-            Ok(routes)
+            Ok(Routes {
+                providers: routes,
+                unavailable,
+                company,
+            })
         })
     }
 }

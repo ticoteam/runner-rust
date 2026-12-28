@@ -1041,7 +1041,13 @@ impl Engine {
         let mut first = true;
         let mut acknowledged = false;
         let capture = capture::Capture::new(&attempt["config"]);
-        let mut providers = self.accounts.routes(attempt)?;
+        let routes = self.accounts.routes(attempt)?;
+        let mut providers = routes.providers;
+        let mut unavailable = routes.unavailable.filter(|_| {
+            grant.is_none()
+                && held.is_none()
+                && continuity::may_fallback(attempt, true, false, false)
+        });
         if grant.is_some() {
             providers.truncate(1);
         }
@@ -1097,6 +1103,14 @@ impl Engine {
         let checkout = match placement {
             Ok(placement) => placement,
             Err(error) => {
+                if let Some(reason) = crate::jobs::Checkouts::timeout_reason(&error) {
+                    stream
+                        .append(
+                            "diagnostic",
+                            json!({"runner_error":reason,"error_type":"CheckoutTimeout"}),
+                        )
+                        .await?;
+                }
                 report.error = json!(format!("Checkout preparation failed: {error}"));
                 providers.clear();
                 None
@@ -1129,8 +1143,8 @@ impl Engine {
             .into_iter()
             .enumerate()
             .skip(usize::from(held.is_some()))
-            .peekable();
-        while let Some((index, mut settings)) = options.next() {
+            .collect::<std::collections::VecDeque<_>>();
+        while let Some((index, mut settings)) = options.pop_front() {
             let account = match self
                 .accounts
                 .activate(&self.hub, grant.as_ref().unwrap_or(attempt), &settings)
@@ -1141,6 +1155,20 @@ impl Engine {
                     report.error = json!(err.to_string());
                     if !attempt["continue_thread"].is_null() {
                         break;
+                    }
+                    if index == 0 {
+                        let quota = err.is::<crate::accounts::LoginLimited>();
+                        if !quota {
+                            options.clear();
+                            if let Some(hop) = unavailable.take() {
+                                options.push_back((1, hop));
+                            }
+                        }
+                        if let Some((_, next)) = options.front() {
+                            primary_limited = quota && routes.company;
+                            held::transition(&stream, &settings, next, quota, primary_limited)
+                                .await?;
+                        }
                     }
                     continue;
                 }
@@ -1305,16 +1333,14 @@ impl Engine {
                         if *control.borrow() != Control::Run
                             || call.is_some()
                             || !continuity::may_fallback(attempt, true, false, false)
-                            || options.peek().is_none()
+                            || index != 0
                         {
                             break;
                         }
-                        stream
-                            .append(
-                                "diagnostic",
-                                json!({"text":"Provider did not start. Trying another provider."}),
-                            )
-                            .await?;
+                        let Some(hop) = unavailable.take() else { break };
+                        held::transition(&stream, &settings, &hop, false, false).await?;
+                        options.clear();
+                        options.push_back((1, hop));
                         first = false;
                         continue;
                     }
@@ -1601,7 +1627,7 @@ impl Engine {
             }
             notes = plan.notes();
             if index == 0 {
-                primary_limited = report.limit;
+                primary_limited = report.limit && routes.company;
             } else {
                 fallback = Some(settings["harness"].clone());
             }
@@ -1650,16 +1676,13 @@ impl Engine {
             if lost
                 || !continuity::may_fallback(attempt, report.limit, report.used_tool, has_text)
                 || report.meter.full()
-                || options.peek().is_none()
             {
                 break;
             }
-            stream
-                .append(
-                    "diagnostic",
-                    json!({"text":"Trying the next available provider."}),
-                )
-                .await?;
+            let Some((_, next)) = options.front() else {
+                break;
+            };
+            held::transition(&stream, &settings, next, true, routes.company).await?;
             first = false;
         }
         let writable = !space.disposable() && *control.borrow() == Control::Run;

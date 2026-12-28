@@ -303,7 +303,7 @@ async fn busy_fallback_reopens_only_for_its_job_while_primary_is_limited() -> Re
     let first = fixture.run(row).await?;
     assert_eq!(first.hosts(), ["claude", "codex"]);
     assert_eq!(first.result["outcome"], "failed");
-    assert_eq!(first.result["primary_limited"], true);
+    assert!(first.result.get("primary_limited").is_none());
     assert_eq!(first.result["continues"], true);
     assert_eq!(first.result["fallback"], "codex");
     assert_eq!(

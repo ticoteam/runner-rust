@@ -214,13 +214,13 @@ pub(super) async fn open(
             tree.marker.expected_head = target.clone();
             tree.marker.checkout_target = target;
             tree.transition("initializing")?;
-            tree.add("add", &Value::Null).await?;
+            super::turn::copying::bounded(tree, input).await?;
         }
         "initializing" | "checkout_ready" => {
             if !tree.dir.try_exists()? {
                 make_room(root, &tree.repo, task, input).await?;
             }
-            tree.add("add", &Value::Null).await?;
+            super::turn::copying::bounded(tree, input).await?;
         }
         _ => bail!("unfinished session checkout"),
     }

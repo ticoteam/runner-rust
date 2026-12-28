@@ -298,6 +298,17 @@ pub struct Accounts {
     poll: Arc<tokio::sync::Mutex<RefreshPoll>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct LoginLimited;
+
+impl std::fmt::Display for LoginLimited {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("usage limit reached")
+    }
+}
+
+impl std::error::Error for LoginLimited {}
+
 pub struct Lease {
     pub profile: String,
     pub source: String,
@@ -540,7 +551,7 @@ impl Accounts {
         };
         let entry = reg.entries.get_mut(&login).context("runtime unavailable")?;
         ensure!(entry.status(now) == "ready", "sign-in unavailable");
-        ensure!(entry.state.limited_until <= now, "usage limit reached");
+        ensure!(entry.state.limited_until <= now, LoginLimited);
         ensure!(
             entry.capacity.is_none_or(|max| entry.busy < max),
             "subscription busy"

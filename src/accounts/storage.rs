@@ -87,7 +87,7 @@ impl Store {
             layout: layout(config),
             epoch: Uuid::new_v4(),
         };
-        let disk = Config::open(&config.path)?;
+        let disk = crate::profiles::reload(config).config;
         ensure!(
             disk.url == config.url && layout(&disk) == store.layout,
             "account configuration changed"

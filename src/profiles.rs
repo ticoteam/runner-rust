@@ -1,5 +1,6 @@
-//! Virtual profiles and the loopback login queue. Only booleans and login
-//! revisions change. A reported directory never becomes a filesystem path.
+//! Virtual profiles and the loopback login queue. Logins are booleans with
+//! revisions. Removal can delete `profiles/<name>` in the private temporary
+//! directory. No other directory label becomes a filesystem path.
 use crate::{
     accounts::{Accounts, antigravity},
     hub::{Hub, Refusal, segment},
@@ -11,22 +12,31 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
+mod folders;
 mod registration;
+mod reload;
+mod removal;
+pub use folders::folder;
 pub(crate) use registration::{add, login, save};
+pub use reload::{Reload, reload};
+pub use removal::remove;
 
 /// Normalize both registration and fixture inputs for account admission.
 /// Reading never changes the file.
 pub fn decode(mut raw: Value) -> Result<Config> {
     ensure!(raw["synthetic"] == true, "expected synthetic configuration");
+    let mut labels = folders::take(&mut raw)?;
     if let Some(profiles) = raw.get_mut("profiles").and_then(Value::as_object_mut) {
         for (name, entry) in profiles {
             segment(name)?;
             let fields = entry.as_object_mut().context("invalid profile")?;
             if let Some(dir) = fields.remove("dir") {
-                ensure!(
-                    dir.as_str() == Some(format!("profiles/{name}").as_str()),
-                    "expected virtual profile directory"
-                );
+                let dir = dir.as_str().context("invalid profile directory")?;
+                if dir == folders::own(name) {
+                    labels.remove(name);
+                } else {
+                    labels.insert(name.clone(), folders::foreign(dir)?.to_owned());
+                }
                 fields.entry("share_operator").or_insert(json!(false));
             }
             ensure!(
@@ -37,6 +47,7 @@ pub fn decode(mut raw: Value) -> Result<Config> {
             );
         }
     }
+    folders::put(&mut raw, labels)?;
     // An empty local assignment falls through to the computer default.
     if let Some(current) = raw
         .get_mut("integrations")
@@ -263,6 +274,7 @@ impl Work {
         let accounts = accounts_mut(&mut next.integrations)?;
         let runtime = self.runtime.as_str();
         let binding = target.binding.as_str();
+        let mut folder = None;
         let enabling = matches!(self.kind, Action::SignIn | Action::Switch);
         let mut report = if enabling {
             Report("signed_in", "Signed in")
@@ -301,28 +313,18 @@ impl Work {
                 if profile.runtimes.values().any(|on| *on) {
                     report = Report("done", "Other logins still use this profile");
                 } else {
-                    next.profiles.remove(binding);
-                    if let Some(map) = accounts
-                        .get_mut("bot_profiles")
-                        .and_then(Value::as_object_mut)
-                    {
-                        map.retain(|_, name| name.as_str() != Some(binding));
-                    }
-                    if let Some(map) = accounts
-                        .get_mut("login_revisions")
-                        .and_then(Value::as_object_mut)
-                    {
-                        map.remove(binding);
-                    }
+                    folder = removal::unlist(&mut next, binding)?;
                     report = Report("done", "Profile removed");
                 }
             }
         }
         if enabling {
+            let accounts = accounts_mut(&mut next.integrations)?;
             registration::replaced(accounts, binding, runtime)?;
         }
         Accounts::new(&next)?;
         next.save()?;
+        removal::discard(folder);
         Ok(report)
     }
 }

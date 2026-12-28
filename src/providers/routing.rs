@@ -134,6 +134,16 @@ fn company_hop(config: &Value, row: &Value, used: &mut HashSet<&'static str>) ->
     Some(next)
 }
 
+/// A launch failure leaves a named model on the same login eligible.
+/// Ordinary company routes only apply after a quota limit.
+pub(crate) fn named_route(config: &Value) -> Option<Value> {
+    let row = &config["fallback"];
+    if truthy(&row["off"]) {
+        return None;
+    }
+    named_hop(config, row, provider(row, ["harness", "runtime"])?)
+}
+
 /// Compute the ordered set before trying a turn. Only consume another entry
 /// after a classified limit. Never carry a previous provider's session over.
 ///

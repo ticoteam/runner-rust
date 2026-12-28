@@ -104,6 +104,7 @@ struct Scope {
     epoch: Option<(String, i64)>,
     fence: Option<i64>,
     disposable: bool,
+    page: bool,
     task: bool,
     native: bool,
 }
@@ -121,9 +122,13 @@ fn scope(a: &Value) -> Scope {
         || a["task"]["private"] == true
         || a["task"]["private"].as_i64().is_some_and(|v| v != 0);
     let shared = cfg["session"] == "bot" && cfg["stateless"] != true;
-    let task = task_id.is_some() && (!shared || restricted);
+    // A page belongs to its request, even when the claim names a chat or task.
+    let page = a["make_page"]["task"].is_object();
+    let task = !page && task_id.is_some() && (!shared || restricted);
     let by_room = cfg["session"] == "task" || (cfg["session"].is_null() && a["bot"] == "botops");
-    let key = if task {
+    let key = if page {
+        json!(["page", a["id"]])
+    } else if task {
         json!(["task", task_id])
     } else if !root.is_empty() && task_id.is_none() {
         if shared && !private {
@@ -145,10 +150,14 @@ fn scope(a: &Value) -> Scope {
         } else {
             root
         };
-        Some((id.to_owned(), a["session_epoch"].as_i64()?))
+        // An empty source is reserved for the bot-wide counter.
+        (!id.is_empty())
+            .then(|| a["session_epoch"].as_i64())
+            .flatten()
+            .map(|epoch| (id.to_owned(), epoch))
     });
     let disposable = text(&a["lane"]).starts_with("entity:")
-        || a["make_page"]["task"].is_object()
+        || page
         || (cfg["stateless"] == true && task_id.is_none())
         || !text(&a["message"]["refs"]["live_meeting"]["voice_call"]).is_empty();
     Scope {
@@ -157,6 +166,7 @@ fn scope(a: &Value) -> Scope {
         epoch,
         fence: a["session_fence"].as_i64(),
         disposable,
+        page,
         task,
         native: matches!(text(&key[0]), "root" | "public"),
     }
@@ -175,6 +185,9 @@ pub(crate) fn database(store: &Store) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS rooms(room TEXT PRIMARY KEY, epoch INTEGER, fence INTEGER);
+         CREATE TABLE IF NOT EXISTS room_epochs(
+           room TEXT NOT NULL, source TEXT NOT NULL, epoch INTEGER NOT NULL,
+           PRIMARY KEY(room, source));
          CREATE TABLE IF NOT EXISTS legacy_consumed(binding TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS bindings(
            slot TEXT PRIMARY KEY, room TEXT NOT NULL, side INTEGER NOT NULL, nonce TEXT NOT NULL,
@@ -194,6 +207,8 @@ pub(crate) fn database(store: &Store) -> Result<Connection> {
 
 // Observe an explicit Clear before launching anything. A claim from an older
 // hub that lacks one counter must not undo a fence learned from a newer hub.
+// Several conversations can share a room. Compare each counter only with
+// earlier values from the same source, or their turns would clear each other.
 fn observe(db: &Connection, scope: &Scope) -> Result<(bool, bool)> {
     let room = &scope.room;
     let (epoch, fence): (Option<i64>, Option<i64>) = db
@@ -205,7 +220,29 @@ fn observe(db: &Connection, scope: &Scope) -> Result<(bool, bool)> {
         .optional()?
         .unwrap_or_default();
     let next = scope.epoch.as_ref().map(|(_, n)| *n);
-    let clear = next.is_some_and(|n| n != epoch.unwrap_or_default());
+    let mut clear = false;
+    if let Some((source, n)) = &scope.epoch {
+        let seen: Option<i64> = db
+            .query_row(
+                "SELECT epoch FROM room_epochs WHERE room=?1 AND source=?2",
+                params![room, source],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Earlier stores and the shared import keep one counter without its
+        // source. Give it to the first source observed in that room.
+        let tracked: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_epochs WHERE room=?1)",
+            [room],
+            |row| row.get(0),
+        )?;
+        let prior = seen.or(epoch.filter(|_| !tracked));
+        clear = *n != prior.unwrap_or_default();
+        db.execute(
+            "INSERT OR REPLACE INTO room_epochs(room,source,epoch) VALUES(?1,?2,?3)",
+            params![room, source, n],
+        )?;
+    }
     let reset = clear || scope.fence.is_some_and(|n| n != fence.unwrap_or_default());
     if reset {
         db.execute("DELETE FROM bindings WHERE room=?1", [room])?;
@@ -464,7 +501,13 @@ impl Plan {
         } else {
             None
         };
-        let (clear, reset) = observe(&tx, &scope)?;
+        // A page saves nothing, so its counters have nothing to invalidate.
+        // Leave the chat's Clear for the next turn that uses the chat.
+        let (clear, reset) = if scope.page {
+            (false, false)
+        } else {
+            observe(&tx, &scope)?
+        };
         // A release starts independently. Only an empty room can keep its
         // result. Leave eligible legacy history for the next ordinary turn.
         let preserve_legacy = release && prior.is_some() && !reset;
@@ -723,7 +766,13 @@ impl Plan {
             || (replacement && (self.previous.thread.is_none() || why != self.why)))
             && input["moved_history"].is_array()
         {
-            input["history"] = input["moved_history"].take();
+            // A handoff pack can contain context after the current request.
+            // Only skip its duplicate. Ordinary chat history stops at it.
+            let mut moved = input["moved_history"].take();
+            if let Some(rows) = moved.as_array_mut() {
+                rows.retain(|row| row["id"] != attempt["message"]["id"]);
+            }
+            input["history"] = moved;
         }
         let after = self.previous.cursor.as_deref().filter(|id| !id.is_empty());
         let pack = !self.clear

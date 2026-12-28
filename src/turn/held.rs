@@ -3,6 +3,40 @@
 use super::{Report, Stream, Value, json, segment};
 use anyhow::Result;
 
+/// Report each transition with its origin, cause and destination.
+pub(super) async fn transition(
+    stream: &Stream,
+    from: &Value,
+    to: &Value,
+    limited: bool,
+    company: bool,
+) -> Result<()> {
+    let name = |row: &Value| {
+        row["runtime"]
+            .as_str()
+            .and_then(|name| segment(name).ok())
+            .unwrap_or("provider")
+            .to_owned()
+    };
+    let source = name(from);
+    let target = name(to);
+    let cause = if limited {
+        "hit its usage limit"
+    } else {
+        "unavailable"
+    };
+    let suffix = if company {
+        " (no fallback set; another provider signed in here)"
+    } else {
+        ""
+    };
+    let text = format!("{source} {cause}; running this turn on {target}{suffix}");
+    stream
+        .append("diagnostic", json!({"text":text,"fallback":target}))
+        .await?;
+    Ok(())
+}
+
 pub(super) struct Hold {
     primary: String,
     time: String,
@@ -43,6 +77,8 @@ impl Hold {
             segment(name).is_ok()
                 && row["off"] != true
                 && row["ready"] != false
+                && row["rejected"] != true
+                && *name != self.primary
                 && row["model"].as_str().is_some_and(|s| !s.is_empty())
         });
         self.next = options

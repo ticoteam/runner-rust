@@ -315,7 +315,7 @@ impl Trace {
         }
         if case == "fallback" {
             assert_eq!(body["fallback"], "claude");
-            assert_eq!(body["primary_limited"], true);
+            assert!(body.get("primary_limited").is_none());
             assert_eq!(body["session"]["why"], "fallback_side");
         }
         if case == "fresh" {

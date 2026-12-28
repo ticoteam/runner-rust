@@ -261,7 +261,7 @@ async fn jobless_busy_source_is_announced_but_cannot_request_resumption() -> Res
     assert_eq!(pending.1["thread_id"], confirmed.1["thread_id"]);
     assert_eq!(confirmed.1["source_continuation"]["runtime"], "codex");
     assert_eq!(turn.result["outcome"], "failed");
-    assert_eq!(turn.result["primary_limited"], true);
+    assert!(turn.result.get("primary_limited").is_none());
     assert!(turn.result.get("source_continuation").is_none());
     assert!(turn.result.get("continues").is_none());
     Ok(())

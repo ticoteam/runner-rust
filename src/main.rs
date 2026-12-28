@@ -349,7 +349,7 @@ fn profile(cfg: &mut Config, action: Profile) -> Result<Value> {
             let mut profiles = serde_json::to_value(&cfg.profiles)?;
             for name in cfg.profiles.keys() {
                 segment(name)?;
-                profiles[name]["dir"] = json!(format!("profiles/{name}"));
+                profiles[name]["dir"] = json!(runner_rust::profiles::folder(cfg, name));
             }
             json!({"profiles":profiles})
         }

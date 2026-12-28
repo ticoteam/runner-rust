@@ -116,11 +116,20 @@ fn clears_fence_late_completion_and_do_not_erase_another_task() -> Result<()> {
     assert_eq!(current.key, key);
     let mut moved = turn("moved");
     moved["session_fence"] = json!(3);
-    moved["moved_history"] = json!([{"id":"prior","body":"just before move"}]);
+    moved["moved_history"] = json!([
+        {"id":"prior","body":"just before move"},
+        {"id":"moved","body":"already current"},
+        {"id":"private","body":"invisible move","audience_limited":true},
+        {"id":"after","body":"just after move"}
+    ]);
     let (replacement, cfg) = open(&store, &moved)?;
     assert!(cfg["thread_id"].is_null());
     assert_eq!(replacement.session(false)["why"], "not_found");
-    assert!(replacement.prompt(&moved).contains("just before move"));
+    let replay = replacement.prompt(&moved);
+    assert!(replay.contains("just before move"));
+    assert!(replay.contains("just after move"));
+    assert!(!replay.contains("already current"));
+    assert!(!replay.contains("invisible move"));
     task["id"] = json!("task-again");
     assert_eq!(open(&store, &task)?.1["thread_id"], "task-thread");
     Ok(())

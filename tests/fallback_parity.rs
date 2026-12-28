@@ -446,7 +446,7 @@ fn moves(events: &[Value]) -> usize {
     events
         .iter()
         .filter(|e| e["kind"] == "diagnostic")
-        .filter(|e| e["payload"]["text"] == "Trying the next available provider.")
+        .filter(|e| e["payload"]["fallback"].is_string())
         .count()
 }
 
@@ -463,6 +463,18 @@ async fn managed_limits_try_each_company_provider_once_in_order() -> Result<()> 
     let (body, events) = turn(config.clone()).await?;
     assert_eq!(body["outcome"], "completed", "{body}");
     assert_eq!(body["fallback"], "antigravity");
+    let hops: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "diagnostic" && event["payload"]["fallback"].is_string())
+        .map(|event| event["payload"].clone())
+        .collect();
+    assert_eq!(
+        hops,
+        [
+            json!({"fallback":"claude","text":"codex hit its usage limit; running this turn on claude (no fallback set; another provider signed in here)"}),
+            json!({"fallback":"antigravity","text":"claude hit its usage limit; running this turn on antigravity (no fallback set; another provider signed in here)"})
+        ]
+    );
     assert_eq!(body["primary_limited"], true);
     assert_eq!(moves(&events), 2);
 
@@ -497,6 +509,11 @@ async fn managed_named_routes_honor_refusal_subscription_and_the_spent_login() -
         config["fallback"] = named.clone();
         let (body, events) = turn(config).await?;
         assert_eq!(body["fallback"].as_str(), expected, "{named}");
+        if expected == Some("antigravity") {
+            assert_eq!(body["primary_limited"], true);
+        } else {
+            assert!(body.get("primary_limited").is_none());
+        }
         let outcome = if expected.is_some() {
             "completed"
         } else {
