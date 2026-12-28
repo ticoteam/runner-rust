@@ -1,4 +1,4 @@
-name: Tico Cloud preflight
+name: GitHub-hosted runner preflight
 on:
   workflow_dispatch:
 
@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   capacity:
     if: github.ref == 'refs/heads/main'
-    runs-on: tico-public-8cpu-x64
+    runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
       - name: Record worker capacity without checking out code
