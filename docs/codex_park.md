@@ -15,7 +15,7 @@ The state is in [park.rs](../src/providers/codex/park.rs). It is lent to the pip
 - The next attempt waits until the pause is settled and the interrupt is written. It does not wait for the interrupt's answer. A closed pipe, a partial write or a wait of 15 seconds makes the process unfit for reuse.
 - Every main-thread turn started while parked is recorded as ended. Its late frames cannot name or finish the next attempt's turn. Requests sent while parked have string ids, so a late answer cannot match a numeric adapter request.
 - At parking, and when a parked turn completes, commands of ended turns are compared with `thread/backgroundTerminals/list`. All pages share ten seconds. A command whose named process is not live stops holding the kept process. A command without a named process is released only when every live terminal belongs to another command. A failed list changes nothing. See the pinned [comparison](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L1964-L2042).
-- A process whose last prompt was `/compact` is not kept. Running, interrupting and retrying turns are still refused. See the pinned [release gates](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L782-L857).
+- A user `/compact` retires the process even if the same attempt then runs a follow-up. Running, interrupting and retrying turns are still refused. See the pinned [release gates](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L782-L857).
 
 ## Managed handoff
 
@@ -36,7 +36,7 @@ The rewrite tests are in [codex_park.rs](../tests/codex_park.rs). All pinned nam
 | `a_failed_or_late_terminal_list_keeps_its_commands_running` | None. Follows the pinned `settle_commands` failure branch. | Refusal, missing data and a ten second timeout. |
 | `commands_of_failed_and_parked_turns_are_checked_after_those_turns_end` | `a_command_of_a_turn_an_error_ended_does_not_outlive_the_retry` | The command is released when the retry parks. The pin ends it before the retry. |
 | `an_earlier_subagent_command_holds_the_process_past_an_interrupted_turn` | `an_earlier_turns_subagent_tool_still_holds_the_process_after_a_later_turn_is_interrupted`, `fv_trace_an_interrupted_turn_is_parked_once_it_ends` (hosts/codex/tests/fv_trace.rs) | Phase gate and activity across two parks. |
-| `compact_and_stalled_processes_are_refused_until_an_ordinary_turn_ends` | `an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept` | The compact half only. `refused_handoffs_leave_the_parked_generation_intact` in [kept_sessions.rs](../tests/kept_sessions.rs) covers a lost lease. |
+| `manual_compact_prevents_reuse_even_after_another_turn` | `an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept` | The compact half only. `refused_handoffs_leave_the_parked_generation_intact` in [kept_sessions.rs](../tests/kept_sessions.rs) covers a lost lease. |
 | `managed_attempt_reuses_the_process_after_its_parked_goal_turn_is_stopped` | `the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed` | Shipped command against a loopback hub, with warm reuse confirmed. |
 | `managed_compact_command_is_followed_by_a_fresh_process` | `an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept` | Shipped command. The compact half only. |
 
@@ -49,6 +49,18 @@ The [managed fixture](../tests/runner.rs) exercises `a_codex_command_without_a_t
 - At c10612f the terminal check happens after the attempt. The follow-up in [commands.rs](../src/turn/commands.rs) checks the main turn before applying its final event. All pages share a ten-second deadline and a change in lease control stops the check. An interleaved frame is left for the normal reader and cancels this check. In that case the parked reader can release the process later without a tool end reaching the old attempt. The same limitation applies to an interrupted shutdown, a subagent or an unreadable list.
 - The pin waits up to 15 seconds for an acknowledged interrupt to finish. The shared driver here allows two seconds and then retires the process.
 - A goal start that the operating system has not yet delivered at takeover can still be read by the next attempt. The pipe is drained first, which narrows that race without removing it.
-- The compact gate looks at the last prompt. The pin remembers `/compact` for the life of the process, so input carried into a second turn after `/compact` can keep a process here that the pin would retire.
+- At c10612f and 5afa9ad, the compact gate looked only at the last prompt. The process-lifetime change and maintenance waits below still need verification.
 - A goal paused while parked stays paused until a new goal revision or control sets it active, as in the pin.
 - The fixtures imitate the app server protocol. No real Codex process, account, installation or release was used.
+
+## Saved-session compaction after 5afa9ad
+
+The pin distinguishes [preparation on an existing thread](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L2590) from [an explicit command](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L2674). The [adapter](../src/providers/codex/compaction.rs) waits for acceptance and a matching terminal notification for maintenance. It remembers an early terminal notification while the request is outstanding. The runner limits opening to 30 seconds, the Codex request to 120 seconds and the post-acceptance wait to 540 seconds. Cancellation can end the wait sooner. The caller retires the writer on failure and waits for exit before launching a replacement. A required continuation cannot silently switch threads. An explicit user command returns on acceptance but prevents later parking.
+
+New cases pending CI include the following.
+
+- [Adapter frames](../src/providers/codex/frames.rs) cover three kinds of terminal notification in both orders, conflicting responses, exit, interruption, wrong thread and a late duplicate from a known maintenance turn.
+- [Process reuse](../tests/codex_park.rs) distinguishes manual compaction from a temporary stall. A follow-up on the same process cannot erase the manual command.
+- [Managed restart](../tests/source_binding.rs) checks outgoing methods, session identity, the failure diagnostic, replacement and subsequent resume. This exercises Codex directly. The historical inventory linked the similar Pi case only.
+
+Remaining limitations include notifications without a turn ID, concurrent activity on the same thread and the timing of cancellation while changing processes. A thread-only notice cannot identify a particular compaction. The fixture sends no live prompts. The failure detail uses a fixed description to keep private server text out of reports.

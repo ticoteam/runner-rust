@@ -371,7 +371,8 @@ impl Adapter {
     pub fn codex_parkable(&self) -> bool {
         self.runtime != Runtime::Codex
             || (!self.codex_retry_pending()
-                && self.turn.prompt.split_whitespace().next() != Some("/compact"))
+                && !self.codex.manual_compact
+                && self.turn.maintenance.is_none())
     }
 
     /// Lend the session's turn and subagent records to the parked reader.

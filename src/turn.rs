@@ -312,11 +312,6 @@ impl Worker {
 
     // Only the open handshake can run before admission. The batch which
     // establishes the session contains the prompt and stays behind /started.
-    async fn prepare(&mut self, prompt: &str, store: &Store, id: &str) -> Result<Vec<Effect>> {
-        let batch = self.adapter.begin(prompt);
-        self.open_session(batch, store, id).await
-    }
-
     async fn open_session(
         &mut self,
         mut batch: Vec<Effect>,
@@ -371,15 +366,26 @@ impl Worker {
         id: &str,
         meter: &mut crate::meter::Meter,
     ) -> Result<()> {
-        let mut effects = self.prepare("/compact", store, id).await?;
+        let opening = Instant::now() + Duration::from_secs(30);
+        let batch = self.adapter.begin_compaction();
+        let mut effects =
+            tokio::time::timeout_at(opening, self.open_session(batch, store, id)).await??;
         loop {
+            let deadline = self.adapter.compaction_deadline().unwrap_or(opening);
             for effect in effects {
                 match effect {
-                    Effect::Write(frame) => self.send(&frame).await?,
+                    Effect::Write(frame) => {
+                        tokio::time::timeout_at(deadline, self.send(&frame)).await??
+                    }
                     Effect::Event(e) => match e["kind"].as_str() {
                         Some("tokens") => meter.record(&e),
                         Some("turn_completed") if e["status"] != "interrupted" => return Ok(()),
                         Some("turn_completed" | "turn_failed") => {
+                            if e["error"].as_str().is_some_and(|text| {
+                                text.to_ascii_lowercase().contains("context too large")
+                            }) {
+                                anyhow::bail!("context too large");
+                            }
                             anyhow::bail!("compaction refused")
                         }
                         _ => (),
@@ -389,10 +395,12 @@ impl Worker {
                     }
                 }
             }
-            let line = self
-                .output
-                .next_line()
-                .await?
+            // timeout_at can still complete an immediately ready read
+            // after its deadline. A stream of unrelated frames must not
+            // extend the wait.
+            ensure!(Instant::now() < deadline, "compaction timed out");
+            let line = tokio::time::timeout_at(deadline, self.output.next_line())
+                .await??
                 .context("provider closed during compaction")?;
             effects = self.line(store, id, &line);
         }
@@ -1698,15 +1706,17 @@ impl Engine {
                 let result = tokio::select! {
                     biased;
                     _=control.wait_for(|v|*v!=Control::Run)=>None,
-                    result=tokio::time::timeout(Duration::from_secs(30),worker.compact(&self.store,id,&mut report.meter))=>Some(result),
+                    result=worker.compact(&self.store,id,&mut report.meter)=>Some(result),
                 };
                 match result {
                     None => {
+                        self.keeper.lock().unwrap().retire(&writer_lane, worker);
                         stream.abort().await;
                         return self.unstarted(id, &control, held.is_some()).await;
                     }
-                    Some(Ok(Ok(()))) => compacted = true,
-                    Some(_) if settings["require_existing_session"] == true => {
+                    Some(Ok(())) => compacted = true,
+                    Some(Err(_)) if settings["require_existing_session"] == true => {
+                        self.keeper.lock().unwrap().retire(&writer_lane, worker);
                         acknowledged = self
                             .start(
                                 id,
@@ -1719,16 +1729,31 @@ impl Engine {
                         report.error = json!("Continuation cannot be compacted safely");
                         break;
                     }
-                    Some(_) => {
-                        // Never send the current prompt to a provider which
-                        // may still be handling the maintenance request.
-                        drop(worker);
-                        plan.replace_after_compaction();
+                    Some(Err(error)) => {
+                        // The old process may still be writing this session.
+                        if !self.stop_previous(&writer_lane, worker, &stream).await? {
+                            break;
+                        }
+                        if *control.borrow() != Control::Run {
+                            break;
+                        }
+                        let detail = match error.to_string().as_str() {
+                            "context too large" => "context too large",
+                            _ => "compaction did not finish successfully",
+                        };
+                        stream.append("diagnostic", json!({
+                            "text":format!("The saved session could not be compacted ({detail}). Starting a new session.")
+                        })).await?;
+                        plan.replace_after_compaction(detail);
                         settings.as_object_mut().unwrap().remove("thread_id");
                         let adapter = Adapter::new(
                             settings["runtime"].as_str().context("runtime missing")?,
                             settings.clone(),
                         )?;
+                        expired_before_launch = authority.expired();
+                        if expired_before_launch || *control.borrow() != Control::Run {
+                            break;
+                        }
                         worker = Worker::launch(
                             &paths,
                             &settings,

@@ -511,15 +511,26 @@ async fn an_earlier_subagent_command_holds_the_process_past_an_interrupted_turn(
 }
 
 #[tokio::test(start_paused = true)]
-async fn compact_and_stalled_processes_are_refused_until_an_ordinary_turn_ends() -> Result<()> {
+async fn manual_compact_prevents_reuse_even_after_another_turn() -> Result<()> {
     let (mut server, effects) = Server::open("/compact", 4096).await?;
     server.answer(effects, json!({})).await?;
     assert_eq!(server.adapter.phase(), Phase::Ended);
     assert!(!server.adapter.codex_parkable());
 
-    // Maintenance compacts first and then runs the attempt's real prompt.
+    // A follow-up can run on this attempt before it hands back the child.
     let effects = server.adapter.begin("Continue");
     server.begun(effects, "a").await?;
+    server.finish("a").await?;
+    assert!(!server.adapter.codex_parkable());
+    let mut pi = Adapter::new("pi", json!({}))?;
+    pi.begin("/compact");
+    assert!(pi.codex_parkable());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_processes_are_refused_until_an_ordinary_turn_ends() -> Result<()> {
+    let mut server = Server::running(vec![]).await?;
     assert_eq!(server.adapter.phase(), Phase::Running);
     server
         .deliver(
@@ -530,10 +541,6 @@ async fn compact_and_stalled_processes_are_refused_until_an_ordinary_turn_ends()
     assert!(!server.adapter.codex_parkable());
     server.finish("a").await?;
     assert!(server.adapter.codex_parkable());
-    // The gate belongs to Codex alone.
-    let mut pi = Adapter::new("pi", json!({}))?;
-    pi.begin("/compact");
-    assert!(pi.codex_parkable());
     Ok(())
 }
 

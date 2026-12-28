@@ -119,6 +119,7 @@ struct Turn {
     goal: native_goals::SyncState,
     context: Option<u64>,
     compacted: bool,
+    maintenance: Option<codex::Compaction>,
     restore: String,
     restore_key: Option<String>,
     restored: bool,
@@ -371,6 +372,17 @@ impl Adapter {
     /// Start a turn. Repeated calls on the same connected adapter reuse its
     /// process. After exit a newly spawned child resumes the saved session.
     pub fn begin(&mut self, prompt: &str) -> Vec<Effect> {
+        self.begin_turn(prompt, None)
+    }
+
+    /// Shorten a saved transcript before the user's prompt. Codex has
+    /// separate signals for accepting this request and finishing it.
+    pub(crate) fn begin_compaction(&mut self) -> Vec<Effect> {
+        let maintenance = (self.runtime == Runtime::Codex).then_some(codex::Compaction::Opening);
+        self.begin_turn("/compact", maintenance)
+    }
+
+    fn begin_turn(&mut self, prompt: &str, maintenance: Option<codex::Compaction>) -> Vec<Effect> {
         if self.active() {
             self.emit(
                 "error",
@@ -381,6 +393,7 @@ impl Adapter {
         self.pending.clear();
         self.turn = Turn {
             prompt: prompt.to_owned(),
+            maintenance,
             active: true,
             id: (self.runtime != Runtime::Codex).then(id),
             ..Default::default()

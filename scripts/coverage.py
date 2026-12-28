@@ -937,7 +937,9 @@ relate("execute/tests", "tests/runner", f"{pi_notes} idle_old_server_claim_repla
 # The shared observation is the session kind and reason in the completion.
 # Each provider uses its own command sequence.
 relate("execute/tests", "tests/runner", "oversized_prompt_recovery_compacts_once_or_replaces_the_provider",
-       "compact_first_compacts_the_resumed_session_and_then_runs_the_turn",
+       "compact_first_compacts_the_resumed_session_and_then_runs_the_turn")
+relate("execute/tests", "tests/source_binding",
+       "codex_waits_for_saved_compaction_and_replaces_only_a_failed_session",
        "compact_first_compacts_a_codex_thread_before_its_turn_and_a_failed_compaction_starts_a_new_session")
 relate("execute/tests", "tests/continuity", sides,
        "a_tasks_next_limit_fallback_on_the_same_model_resumes_its_side_session",
@@ -2392,7 +2394,7 @@ relate("hosts/codex", "tests/codex_park", "commands_of_failed_and_parked_turns_a
        "a_command_of_a_turn_an_error_ended_does_not_outlive_the_retry")
 relate("hosts/codex", "tests/codex_park", "an_earlier_subagent_command_holds_the_process_past_an_interrupted_turn",
        "an_earlier_turns_subagent_tool_still_holds_the_process_after_a_later_turn_is_interrupted")
-supplement("hosts/codex", "tests/codex_park", "compact_and_stalled_processes_are_refused_until_an_ordinary_turn_ends",
+supplement("hosts/codex", "tests/codex_park", "manual_compact_prevents_reuse_even_after_another_turn",
        "an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept")
 supplement("hosts/codex", "tests/codex_park", "managed_attempt_reuses_the_process_after_its_parked_goal_turn_is_stopped",
        "the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed")
@@ -3055,26 +3057,36 @@ def declarations(file, relative):
 
 
 def results():
+    if len(sys.argv) == 1 or not Path(sys.argv[1]).is_file():
+        return defaultdict(list)
+    with open(sys.argv[1], errors="replace") as stream:
+        return parse_results(stream)
+
+
+def parse_results(stream):
     """Accept only pretty libtest records within known Cargo target boundaries."""
     seen = defaultdict(list)
-    if len(sys.argv) == 1 or not Path(sys.argv[1]).is_file():
-        return seen
     target = None
-    with open(sys.argv[1], errors="replace") as stream:
-        for line in stream:
-            line = line.strip()
-            if line.startswith("Running "):
-                match = re.match(r"Running (?:unittests )?([\w./-]+\.rs) \(", line)
-                target = match[1] if match else None
-            if line.startswith("test result:"):
-                target = None
-            case = re.fullmatch(r"test ([\w:]+) \.\.\. (ok|FAILED|ignored)(?:, .*)?", line)
-            if target and case:
-                seen[target, case[1].split("::")[-1]].append(case[2])
+    for line in stream:
+        line = line.strip()
+        if line.startswith("Running "):
+            match = re.match(r"Running (?:unittests )?([\w./-]+\.rs) \(", line)
+            target = match[1] if match else None
+        if line.startswith("test result:"):
+            target = None
+        case = re.fullmatch(
+            r"test ([\w:]+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:, .*)?", line
+        )
+        if target and case:
+            seen[target, case[1].split("::")[-1]].append(case[2])
     return seen
 
 
 def target_id(path, name):
+    # tests/git_recovery.rs includes this module with an explicit #[path].
+    # Keep other nested suites unclassified until their target is known.
+    if path == "tests/git_recovery/conflict_preservation.rs":
+        return "tests/git_recovery.rs", name
     return ("src/lib.rs" if path.startswith("src/") and path != "src/main.rs" else path, name)
 
 

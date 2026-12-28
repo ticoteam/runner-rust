@@ -757,8 +757,9 @@ impl Plan {
         Some(saved)
     }
 
-    pub(crate) fn replace_after_compaction(&mut self) {
+    pub(crate) fn replace_after_compaction(&mut self, detail: &'static str) {
         self.why = Some("compact_failed");
+        self.resume_detail = Some(detail);
         self.previous.prompt = PromptState::default();
         self.previous.thread = None;
     }

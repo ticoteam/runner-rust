@@ -23,6 +23,8 @@ struct Exchange {
     receipts: Vec<(String, Value)>,
     result: Value,
     prompts: Option<usize>,
+    methods: Vec<String>,
+    diagnostics: Vec<String>,
     seq: usize,
 }
 
@@ -57,16 +59,40 @@ async fn handle(
         ["attempts", _, "inputs"] => json!({"messages":[]}),
         ["attempts", _, "renew"] => json!({"lease_seconds":60}),
         ["attempts", _, "events"] => {
-            turn.seq += body["events"].as_array().unwrap().len();
+            let events = body["events"].as_array().unwrap();
+            turn.seq += events.len();
+            for event in events {
+                if event["kind"] == "diagnostic"
+                    && let Some(message) = event["payload"]["text"].as_str()
+                {
+                    turn.diagnostics.push(message.to_owned());
+                }
+            }
             json!({"ack_seq":turn.seq})
         }
         ["attempts", _, "capture"] => {
             assert_eq!(body["truncated"], false);
             let frames = body["frames"].as_str().unwrap().lines();
-            let prompts = frames
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .filter(|row| row["dir"] == "out" && row["frame"]["type"] == "user")
-                .count();
+            let mut prompts = 0;
+            for line in frames {
+                let row: Value = serde_json::from_str(line).unwrap();
+                if row["dir"] == "out" {
+                    if row["frame"]["type"] == "user" {
+                        prompts += 1;
+                    }
+                    if let Some(method) = row["frame"]["method"].as_str()
+                        && matches!(
+                            method,
+                            "thread/start"
+                                | "thread/resume"
+                                | "thread/compact/start"
+                                | "turn/start"
+                        )
+                    {
+                        turn.methods.push(method.to_owned());
+                    }
+                }
+            }
             turn.prompts = Some(prompts);
             json!({})
         }
@@ -264,5 +290,66 @@ async fn jobless_busy_source_is_announced_but_cannot_request_resumption() -> Res
     assert!(turn.result.get("primary_limited").is_none());
     assert!(turn.result.get("source_continuation").is_none());
     assert!(turn.result.get("continues").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_waits_for_saved_compaction_and_replaces_only_a_failed_session() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let job = |id, case| claim(id, "codex", case);
+    let first = run(&root, job("initial", "ok"), false, false, None).await?;
+    assert_eq!(first.methods, ["thread/start", "turn/start"]);
+
+    let mut shorten = job("shorten", "compact-saved");
+    shorten["config"]["compact_first"] = json!(true);
+    let saved = run(&root, shorten, false, false, None).await?;
+    assert_eq!(
+        saved.methods,
+        ["thread/resume", "thread/compact/start", "turn/start"]
+    );
+    assert_eq!(saved.started, first.started);
+    assert_eq!(saved.result["outcome"], "completed");
+    assert_eq!(saved.result["session"]["kind"], "resumed");
+    assert_eq!(saved.result["session"]["why"], "compacted");
+
+    // The server accepts the request and sends a success for another
+    // thread before reporting that maintenance failed on this one.
+    let mut fail = job("failed", "compact-ended-failed");
+    fail["config"]["compact_first"] = json!(true);
+    let fresh = run(&root, fail, false, false, None).await?;
+    assert_eq!(
+        fresh.methods,
+        [
+            "thread/resume",
+            "thread/compact/start",
+            "thread/start",
+            "turn/start"
+        ]
+    );
+    assert_ne!(fresh.started, first.started);
+    assert_eq!(fresh.result["outcome"], "completed");
+    assert_eq!(fresh.result["session"]["kind"], "new");
+    assert_eq!(fresh.result["session"]["why"], "compact_failed");
+    assert_eq!(fresh.result["session"]["detail"], "context too large");
+    assert!(
+        fresh
+            .diagnostics
+            .iter()
+            .any(|text| text.contains("could not be compacted"))
+    );
+
+    let next = run(
+        &root,
+        job("ordinary", "compact-ended-failed"),
+        false,
+        false,
+        None,
+    )
+    .await?;
+    assert_eq!(next.methods, ["thread/resume", "turn/start"]);
+    assert_eq!(next.started, fresh.started);
+    assert_eq!(next.result["outcome"], "completed");
+    assert_eq!(next.result["session"]["kind"], "resumed");
+    assert!(next.result["session"]["why"].is_null());
     Ok(())
 }

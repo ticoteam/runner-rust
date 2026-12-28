@@ -408,3 +408,103 @@ fn a_new_skill_folder_and_new_instructions_reach_a_warm_process() {
     host.open_voice();
     assert!(host.codex.standing.value().is_none());
 }
+
+fn maintenance() -> (Adapter, u64) {
+    let (mut host, start) = open(json!({}));
+    let run = write(answer(
+        &mut host,
+        start["id"].as_u64().unwrap(),
+        json!({"thread":{"id":"main"}}),
+    ));
+    answer(
+        &mut host,
+        run["id"].as_u64().unwrap(),
+        json!({"turn":{"id":"previous"}}),
+    );
+    finish(&mut host, "previous");
+    let compact = write(host.begin_compaction());
+    assert_eq!(compact["method"], "thread/compact/start");
+    assert_eq!(compact["params"]["threadId"], "main");
+    assert!(!host.codex_parkable());
+    (host, compact["id"].as_u64().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintenance_needs_acceptance_and_the_first_matching_end_in_either_order() {
+    use tokio::time::{Duration, Instant, advance};
+    for notice in [
+        json!({"method":"thread/compacted","params":{"threadId":"main"}}),
+        json!({"method":"item/completed","params":{"threadId":"main","turnId":"m",
+            "item":{"type":"contextCompaction"}}}),
+        json!({"method":"turn/completed","params":{"threadId":"main",
+            "turn":{"id":"m","status":"completed"}}}),
+    ] {
+        for early in [true, false] {
+            let (mut host, key) = maintenance();
+            let request_deadline = Instant::now() + Duration::from_secs(120);
+            assert_eq!(host.compaction_deadline(), Some(request_deadline));
+            assert!(host.receive(started("main", "m")).is_empty());
+            for (thread, turn) in [("other", "m"), ("main", "previous"), ("main", "other")] {
+                host.receive(json!({"method":"turn/completed","params":{
+                    "threadId":thread,"turn":{"id":turn,"status":"failed"}}}));
+                assert!(host.active());
+            }
+            advance(Duration::from_secs(10)).await;
+            let done = if early {
+                assert!(host.receive(notice.clone()).is_empty());
+                host.receive(json!({"method":"turn/completed","params":{
+                    "threadId":"main","turn":{"id":"m","status":"failed"}}}));
+                assert!(host.active());
+                assert_eq!(host.compaction_deadline(), Some(request_deadline));
+                answer(&mut host, key, json!({}))
+            } else {
+                assert!(answer(&mut host, key, json!({})).is_empty());
+                assert!(host.active());
+                assert_eq!(
+                    host.compaction_deadline(),
+                    Some(Instant::now() + Duration::from_secs(540))
+                );
+                host.receive(notice.clone())
+            };
+            assert!(matches!(&done[..], [Effect::Event(e)] if e["kind"] == "turn_completed"));
+            assert!(!host.active());
+            assert!(host.codex_parkable());
+            let next = write(host.begin("Continue"));
+            assert_eq!(next["method"], "turn/start");
+            assert!(
+                host.receive(json!({"method":"turn/completed","params":{
+                "threadId":"main","turn":{"id":"m","status":"completed"}}}))
+                    .is_empty()
+            );
+            assert!(host.active());
+        }
+    }
+}
+
+#[test]
+fn early_completion_cannot_override_a_refused_request_or_a_lost_process() {
+    for exit in [true, false] {
+        let (mut host, key) = maintenance();
+        host.receive(json!({"method":"thread/compacted","params":{"threadId":"main"}}));
+        assert!(host.active());
+        let done = if exit {
+            host.exit(1, "")
+        } else {
+            host.receive(json!({"id":key,"error":{"message":"not accepted"}}))
+        };
+        assert!(!host.active());
+        assert!(done.iter().any(|effect| matches!(effect, Effect::Event(e)
+            if e["kind"] == "turn_failed")));
+        assert!(!host.codex_parkable());
+    }
+}
+
+#[test]
+fn an_interrupted_maintenance_turn_cannot_start_the_next_prompt() {
+    let (mut host, key) = maintenance();
+    answer(&mut host, key, json!({}));
+    let done = host.receive(json!({"method":"turn/completed","params":{
+        "threadId":"main","turn":{"id":"m","status":"interrupted"}}}));
+    assert!(matches!(&done[..], [Effect::Event(e)] if e["kind"] == "turn_failed"));
+    assert!(!host.active());
+}

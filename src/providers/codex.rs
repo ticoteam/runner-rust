@@ -1,6 +1,8 @@
 use super::*;
 
+mod compaction;
 mod context;
+pub(super) use compaction::Compaction;
 mod failures;
 #[cfg(test)]
 mod frames;
@@ -29,6 +31,7 @@ pub(super) struct Session {
     announced: bool,
     unarchived: bool,
     asked_again: bool,
+    manual_compact: bool,
     replacement: Option<ResumeFailure>,
     voice: bool,
     resumed: bool,
@@ -276,7 +279,14 @@ impl Adapter {
         let thread = json!({"threadId":self.thread});
         let (command, arg) = text.split_once(' ').unwrap_or((text, ""));
         match command {
-            "/compact" => self.request("thread/compact/start", thread),
+            "/compact" => {
+                if self.turn.maintenance.is_some() {
+                    self.turn.maintenance = Some(Compaction::requested());
+                } else {
+                    self.codex.manual_compact = true;
+                }
+                self.request("thread/compact/start", thread);
+            }
             "/review" => {
                 let target = if arg.is_empty() {
                     json!({"type":"uncommittedChanges"})
@@ -450,7 +460,8 @@ impl Adapter {
                         || (self.codex.voice
                             && method == "thread/resume"
                             && self.thread_id() != Some(tid))
-                        || (self.settings["require_existing_session"] == true
+                        || ((self.settings["require_existing_session"] == true
+                            || self.turn.maintenance.is_some())
                             && self.thread_id() != Some(tid))
                     {
                         self.fail(failure("Codex returned an unexpected thread"));
@@ -489,6 +500,9 @@ impl Adapter {
                 }
             }
             "thread/goal/set" if self.turn.prompt != "/goal pause" => self.codex_send(),
+            "thread/compact/start" if self.turn.maintenance.is_some() => {
+                self.compaction_accepted();
+            }
             "thread/goal/clear" | "thread/goal/set" | "thread/compact/start" => {
                 self.turn.id = Some(id());
                 self.finish(json!({"status":"completed"}));
@@ -576,6 +590,9 @@ impl Adapter {
             self.observe_codex_retry(thread, key, method, p);
         }
         if turn.is_some_and(|v| self.codex.ended.contains(v)) {
+            return;
+        }
+        if self.observe_compaction(method, p, tid, turn) {
             return;
         }
         if self.active() && self.turn.id.is_some() && turn.is_some() && turn != self.turn_id() {

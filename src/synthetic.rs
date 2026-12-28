@@ -203,6 +203,27 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(answer(json!({"thread":{"id":thread}})))?;
                 send(json!({"method":"thread/started","params":{"thread":{"id":thread}}}))?;
             }
+            ("codex", "thread/compact/start") => {
+                anyhow::ensure!(p["threadId"] == thread);
+                send(answer(json!({})))?;
+                if matches!(case, "compact-saved" | "compact-ended-failed") {
+                    anyhow::ensure!(resumed && !compacted);
+                    compacted = true;
+                    let wrong =
+                        json!({"method":"thread/compacted","params":{"threadId":"another"}});
+                    send(wrong)?;
+                    let mut ended = json!({"id":"maintenance","status":"completed"});
+                    if case == "compact-ended-failed" {
+                        ended["status"] = json!("failed");
+                        ended["error"] = json!({"message":"context too large"});
+                    }
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":thread,"turn":ended}}),
+                    )?;
+                } else {
+                    send(json!({"method":"thread/compacted","params":{"threadId":thread}}))?;
+                }
+            }
             ("codex", "thread/goal/set") => {
                 if case == "goal-park" {
                     anyhow::ensure!(
@@ -249,6 +270,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("codex", "turn/start" | "review/start") => {
                 anyhow::ensure!(parked_goal.is_none(), "prompt before goal interruption");
+                if case == "compact-ended-failed" && compacted {
+                    anyhow::bail!("prompt on the failed maintenance process");
+                }
                 if matches!(case, "release-0.170.0" | "release-0.171.0") {
                     let body = p["input"][0]["text"].as_str().unwrap_or_default();
                     let context = p["additionalContext"].to_string();
