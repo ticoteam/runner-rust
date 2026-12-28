@@ -21,15 +21,6 @@ jobs:
           repository: ticoteam/tico
           ref: ${{ env.BASELINE }}
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /runner-rs/
-            /backend/browser_commands.py
-            /backend/tests/fixtures/gateway_enroll_contract.json
-            /runner_support/tests/fixtures/update-status-cases.json
-            /templates/catalog/assistant/AGENTS.md
-            /contracts/
-            /docker/versions.env
       - name: Identify worker and toolchain
         run: |
           set -euo pipefail
