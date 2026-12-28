@@ -100,7 +100,7 @@ impl Worker {
                 }
                 Effect::Event(mut event) => {
                     if let Some(account) = &report.account {
-                        account.record(&event);
+                        account.try_record(&event)?;
                     }
                     let kind = event
                         .as_object_mut()
@@ -204,7 +204,7 @@ impl Engine {
             slots,
             hub,
             store,
-            accounts: Accounts::new(config)?,
+            accounts: Accounts::open(config)?,
             integrations,
             delivery: Delivery::with_retry_ms(config.upload_retry_ms),
             keeper: Arc::default(),
@@ -345,7 +345,7 @@ impl Engine {
     ) -> Result<()> {
         continuity::apply_source(&mut attempt)?;
         let id = segment(attempt["id"].as_str().context("missing attempt id")?)?;
-        if self.store.done(id)?.exists() {
+        if shared::finished(&self.store, id)? {
             return Ok(());
         }
         let lease = attempt["lease_seconds"].as_f64().unwrap_or(60.);
@@ -491,7 +491,7 @@ impl Engine {
     }
 
     pub(crate) async fn hand_back(&self, id: &str) -> Result<()> {
-        if self.store.done(id)?.exists() {
+        if shared::finished(&self.store, id)? {
             return Ok(());
         }
         let pending = self.store.pending(id)?;

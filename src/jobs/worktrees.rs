@@ -1,13 +1,14 @@
 use super::{
     Jobs, digest,
     process::{git, git_status, setup},
-    repositories::{Repository, put_files, revision, text},
+    repositories::{Repository, other_operation, put_files, revision, text},
     storage::{directory, inside, key, lock, read, save},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -39,6 +40,10 @@ struct Marker {
     checkout_target: String,
     checkout_state: String,
     backup_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    starting_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept_folders: Vec<String>,
 }
 
 struct Tree {
@@ -47,6 +52,75 @@ struct Tree {
     file: PathBuf,
     marker: Marker,
     known: bool,
+}
+
+fn generated(path: &str) -> bool {
+    let mut parent = "";
+    for part in path.split('/') {
+        if matches!(
+            part,
+            "node_modules"
+                | ".venv"
+                | "venv"
+                | "dist"
+                | "build"
+                | "target"
+                | ".next"
+                | "__pycache__"
+                | ".cache"
+                | "coverage"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | ".tox"
+                | ".gradle"
+                | ".turbo"
+                | ".parcel-cache"
+                | ".DS_Store"
+                | ".idea"
+                | ".vscode"
+                | "out"
+                | ".build"
+                | ".swiftpm"
+                | "DerivedData"
+                | "ruff-baseline.toml"
+                | "api.d.ts"
+                | ".basedpyright"
+                | "ci-results"
+        ) || part.ends_with(".egg-info")
+            || part.ends_with(".pyc")
+            || matches!(
+                (parent, part),
+                ("gen", "schemas") | (".terraform", "providers" | "plugin-cache")
+            )
+        {
+            return true;
+        }
+        parent = part;
+    }
+    false
+}
+
+fn plain_folder(root: &Path) -> Result<()> {
+    let mut folders = vec![root.to_owned()];
+    let mut remaining = 10_000;
+    while let Some(dir) = folders.pop() {
+        for entry in fs::read_dir(&dir)? {
+            ensure!(remaining > 0, "checkout too large to inspect");
+            remaining -= 1;
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().context("non-text file name")?;
+            if dir == root && name == ".git" && entry.file_type()?.is_file() {
+                continue;
+            }
+            let child = inside(&dir, name)?;
+            if child.is_dir() {
+                folders.push(child);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Tree {
@@ -78,6 +152,8 @@ impl Tree {
             checkout_target: String::new(),
             checkout_state: "queued".into(),
             backup_head: None,
+            starting_head: None,
+            kept_folders: Vec::new(),
         });
         ensure!(
             marker.schema == 1
@@ -129,7 +205,7 @@ impl Tree {
         Ok(())
     }
 
-    async fn verify(&self) -> Result<String> {
+    fn registration(&self) -> Result<PathBuf> {
         ensure!(
             self.dir.symlink_metadata()?.is_dir(),
             "invalid worktree root"
@@ -161,6 +237,11 @@ impl Tree {
             fs::read_to_string(inside(path, "commondir")?)?.trim() == "../..",
             "wrong common directory"
         );
+        Ok(path.to_owned())
+    }
+
+    async fn verify(&self) -> Result<String> {
+        self.registration()?;
         let current = git(&self.dir, &["symbolic-ref", "HEAD"]).await?;
         ensure!(
             current == format!("refs/heads/{}", self.marker.branch),
@@ -173,6 +254,121 @@ impl Tree {
 
     async fn status(&self) -> Result<String> {
         git(&self.dir, &["status", "--porcelain", "--ignored", "-z"]).await
+    }
+
+    async fn paths(&self, args: &[&str]) -> Result<BTreeSet<String>> {
+        Ok(git(&self.dir, args)
+            .await?
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn conflicts(&self) -> Result<BTreeSet<String>> {
+        self.paths(&["diff", "--name-only", "--diff-filter=U", "-z"])
+            .await
+    }
+
+    /// Reproduce the merge in Git's object store. Compare all index stages,
+    /// then use Git's original AUTO_MERGE tree for the exact on-disk bytes
+    /// (including marker labels, which depend on the original arguments).
+    async fn clear_merge(&self) -> Result<()> {
+        let registration = self.registration()?;
+        ensure!(
+            !other_operation(&registration)?,
+            "another operation in progress"
+        );
+        if !inside(&registration, "MERGE_HEAD")?.try_exists()? {
+            ensure!(self.conflicts().await?.is_empty(), "unmerged index");
+            return Ok(());
+        }
+        let incoming = fs::read_to_string(inside(&registration, "MERGE_HEAD")?)?;
+        let incoming = revision(incoming.trim())?;
+        let (status, output) = git_status(
+            &self.dir,
+            &["merge-tree", "--write-tree", "-z", "HEAD", incoming],
+        )
+        .await?;
+        ensure!(status.code() == Some(1), "cannot reproduce conflicts");
+        let mut records = output.split('\0');
+        let result = revision(records.next().context("missing merge tree")?)?;
+        let stages: BTreeSet<_> = records.take_while(|line| !line.is_empty()).collect();
+        let index = self.paths(&["ls-files", "--unmerged", "-z"]).await?;
+        ensure!(
+            !stages.is_empty() && stages == index.iter().map(String::as_str).collect(),
+            "merge has staged resolutions"
+        );
+        let conflicts = self.conflicts().await?;
+        ensure!(!conflicts.is_empty(), "merge has no unresolved paths");
+        for args in [
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "AUTO_MERGE",
+                result,
+            ][..],
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--cached",
+                "AUTO_MERGE",
+            ],
+            &["diff", "--no-renames", "--name-only", "-z"],
+        ] {
+            ensure!(
+                self.paths(args).await?.is_subset(&conflicts),
+                "merge contains edits"
+            );
+        }
+        for path in conflicts {
+            let file = inside(&self.dir, &path)?;
+            ensure!(
+                file.is_file() && file.metadata()?.len() <= 2_000_000,
+                "invalid conflict"
+            );
+            let contents = fs::read_to_string(&file)?;
+            ensure!(
+                contents.lines().any(|line| line.starts_with("<<<<<<< "))
+                    && contents.lines().any(|line| line.starts_with(">>>>>>> ")),
+                "not a textual conflict"
+            );
+            let mut sides = [false; 2];
+            for record in &stages {
+                let (meta, name) = record.split_once('\t').context("invalid stage")?;
+                if name != path {
+                    continue;
+                }
+                let mut fields = meta.split_whitespace();
+                ensure!(fields.next() == Some("100644"), "unsupported conflict mode");
+                let oid = revision(fields.next().context("missing blob")?)?;
+                let blob = git(&self.dir, &["cat-file", "blob", oid]).await?;
+                ensure!(!blob.contains('\0'), "binary conflict");
+                match fields.next() {
+                    Some("2") => sides[0] = true,
+                    Some("3") => sides[1] = true,
+                    Some("1") => {}
+                    _ => bail!("invalid conflict stage"),
+                }
+            }
+            ensure!(sides == [true, true], "missing conflict side");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                ensure!(
+                    file.metadata()?.permissions().mode() & 0o111 == 0,
+                    "mode changed"
+                );
+            }
+            let written = git(&self.dir, &["rev-parse", &format!("AUTO_MERGE:{path}")]).await?;
+            let actual = git(&self.dir, &["hash-object", "--no-filters", "--", &path]).await?;
+            ensure!(written == actual, "conflict file was edited");
+        }
+        git(&self.dir, &["merge", "--abort"]).await?;
+        Ok(())
     }
 
     async fn inspect(&self) -> Result<Value> {
@@ -219,6 +415,9 @@ impl Tree {
         out["ahead"] = json!(ahead);
         out["behind"] = json!(behind);
         out["dirty"] = json!(!status.is_empty());
+        out["merge_in_progress"] =
+            json!(inside(&self.registration()?, "MERGE_HEAD")?.try_exists()?);
+        out["unmerged_paths"] = json!(self.conflicts().await?.len());
         Ok(out)
     }
 
@@ -226,11 +425,10 @@ impl Tree {
         format!("refs/heads/wip/{}", self.marker.link_id)
     }
 
-    async fn saved_head(&self) -> Result<Option<String>> {
-        let reference = self.wip_ref();
+    async fn source_head(&self, reference: &str) -> Result<Option<String>> {
         let (status, head) = git_status(
             &self.repo.source,
-            &["rev-parse", "--verify", "--quiet", &reference],
+            &["rev-parse", "--verify", "--quiet", reference],
         )
         .await?;
         ensure!(
@@ -241,7 +439,13 @@ impl Tree {
             revision(&head)?;
             git(
                 &self.repo.base,
-                &["fetch", "--no-tags", text(&self.repo.source)?, &reference],
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    text(&self.repo.source)?,
+                    reference,
+                ],
             )
             .await?;
             return Ok(Some(head));
@@ -252,40 +456,32 @@ impl Tree {
     async fn target(&self) -> Result<String> {
         let branch = &self.marker.branch;
         let local = self.repo.resolve(&format!("refs/heads/{branch}")).await?;
-        let remote = self
-            .repo
-            .resolve(&format!("refs/remotes/origin/{branch}"))
-            .await?;
-        let mut selected: Option<String> = None;
-        for head in [
+        let candidates: Vec<_> = [
             local,
-            remote,
-            self.saved_head().await?,
+            self.source_head(&format!("refs/heads/{branch}")).await?,
+            self.source_head(&self.wip_ref()).await?,
             self.marker.backup_head.clone(),
         ]
         .into_iter()
         .flatten()
-        {
-            revision(&head)?;
-            if let Some(previous) = &selected {
-                if self.repo.ancestor(&head, previous).await? {
-                    continue;
+        .collect();
+        for head in &candidates {
+            revision(head)?;
+        }
+        // A later merge may contain both of two otherwise divergent tips.
+        'candidate: for head in &candidates {
+            for floor in &candidates {
+                if floor != head && !self.repo.ancestor(floor, head).await? {
+                    continue 'candidate;
                 }
-                ensure!(
-                    self.repo.ancestor(previous, &head).await?,
-                    "separate saved histories"
-                );
             }
-            selected = Some(head);
+            return Ok(head.clone());
         }
-        match selected {
-            Some(head) => Ok(head),
-            None => self
-                .repo
-                .resolve("refs/remotes/origin/main")
-                .await?
-                .context("missing default branch"),
-        }
+        ensure!(candidates.is_empty(), "separate saved histories");
+        self.repo
+            .resolve("refs/remotes/origin/main")
+            .await?
+            .context("missing default branch")
     }
 
     async fn add(&mut self, op: &str, input: &Value) -> Result<()> {
@@ -297,6 +493,9 @@ impl Tree {
             self.transition("ready")?;
             return Ok(());
         }
+        if op == "restore" && self.marker.checkout_state == "removing" && !self.dir.try_exists()? {
+            self.transition("removed")?;
+        }
         if self.marker.checkout_state == "ready" {
             self.verify().await?;
             return Ok(());
@@ -305,19 +504,34 @@ impl Tree {
             ensure!(op == "restore", "restore removed worktree explicitly");
         }
         if matches!(self.marker.checkout_state.as_str(), "queued" | "removed") {
-            ensure!(!self.dir.exists(), "worktree path already occupied");
             let target = self.target().await?;
             if let Some(revision) = input["expected_head"].as_str() {
                 ensure!(revision == target, "checkout revision mismatch");
             }
+            if self.dir.try_exists()? {
+                ensure!(
+                    op == "restore" && self.known,
+                    "worktree path already occupied"
+                );
+                if self.dir.join(".git").try_exists()? {
+                    ensure!(self.verify().await? == target, "existing checkout moved");
+                } else {
+                    self.move_aside()?;
+                }
+            }
             self.marker.expected_head = target.clone();
             self.marker.checkout_target = target;
+            self.marker.starting_head = self
+                .repo
+                .resolve(&format!("refs/heads/{}", self.marker.branch))
+                .await?;
             self.transition("initializing")?;
         }
         if self.marker.checkout_state == "initializing" {
             let branch = &self.marker.branch;
             let target = revision(&self.marker.expected_head)?;
-            if !self.dir.exists() {
+            let fresh = !self.dir.try_exists()?;
+            if fresh {
                 let local = self.repo.resolve(&format!("refs/heads/{branch}")).await?;
                 let parent = self.dir.parent().unwrap();
                 fs::create_dir_all(parent)?;
@@ -342,12 +556,17 @@ impl Tree {
             );
             if current != target {
                 ensure!(
+                    self.marker.starting_head.as_ref() == Some(&current),
+                    "interrupted checkout head moved"
+                );
+                ensure!(
                     self.repo.ancestor(&current, target).await?,
                     "checkout history diverged"
                 );
                 git(&self.dir, &["merge", "--ff-only", target]).await?;
             }
             ensure!(self.verify().await? == target, "checkout head mismatch");
+            self.marker.starting_head = None;
             self.transition("checkout_ready")?;
         }
         ensure!(
@@ -376,17 +595,17 @@ impl Tree {
         self.transition("ready")
     }
 
-    async fn backup(&mut self) -> Result<()> {
+    async fn backup(&mut self, cleanup: bool) -> Result<()> {
         ensure!(
             self.known && self.marker.checkout_state == "ready",
             "checkout not ready"
         );
         let head = self.verify().await?;
         let reference = self.wip_ref();
-        let before = self.saved_head().await?;
+        let before = self.source_head(&reference).await?;
         if let Some(old) = &before {
             ensure!(
-                Some(old) == self.marker.backup_head.as_ref()
+                (!cleanup && Some(old) == self.marker.backup_head.as_ref())
                     || self.repo.ancestor(old, &head).await?,
                 "backup has unrelated work"
             );
@@ -411,28 +630,196 @@ impl Tree {
         self.transition("ready")
     }
 
+    fn kept_slot(&mut self) -> Result<PathBuf> {
+        let holder = directory(&self.repo.workspace, ".left-behind")?;
+        let name = format!("{}-{}", self.marker.link_id, uuid::Uuid::new_v4());
+        let slot = inside(&holder, &name)?;
+        ensure!(!slot.try_exists()?, "occupied preservation slot");
+        self.marker
+            .kept_folders
+            .push(format!(".left-behind/{name}"));
+        save(&self.file, &self.marker)?;
+        Ok(slot)
+    }
+
+    fn move_aside(&mut self) -> Result<()> {
+        plain_folder(&self.dir)?;
+        let slot = self.kept_slot()?;
+        fs::rename(&self.dir, slot)?;
+        Ok(())
+    }
+
+    async fn ignored(&self) -> Result<Vec<String>> {
+        let ignored = self
+            .paths(&[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ])
+            .await?;
+        Ok(ignored
+            .into_iter()
+            .filter(|name| !generated(name))
+            .collect())
+    }
+
+    fn keep_ignored(&mut self, names: &[String]) -> Result<()> {
+        let slot = self.kept_slot()?;
+        fs::create_dir(&slot)?;
+        for name in names {
+            let from = inside(&self.dir, name)?;
+            let to = inside(&slot, name)?;
+            ensure!(from.is_file() && !to.try_exists()?, "unsafe ignored file");
+            fs::create_dir_all(to.parent().context("missing parent")?)?;
+            fs::rename(from, to)?;
+        }
+        Ok(())
+    }
+
+    /// Preserve the index before staging the working copy. Each step leaves
+    /// a normal commit on the local task branch so a retry can resume there.
+    async fn snapshot(&self) -> Result<()> {
+        let staged = self
+            .paths(&[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "HEAD",
+            ])
+            .await?;
+        let mut paths = self
+            .paths(&["diff", "--no-renames", "--name-only", "-z"])
+            .await?;
+        paths.extend(
+            self.paths(&["ls-files", "--others", "--exclude-standard", "-z"])
+                .await?,
+        );
+        paths.extend(staged.iter().cloned());
+        ensure!(
+            !paths.is_empty() && paths.len() <= 1000,
+            "unexpected snapshot size"
+        );
+        let sensitive_name = regex::Regex::new(
+            r"(?i)(?:^|/)(?:\.env.*|credentials.*|id_rsa.*|.*\.(?:key|pem|p12))$",
+        )?;
+        let sensitive = regex::bytes::Regex::new(concat!(
+            r"(?i)-----BEGIN .*PRIVATE KEY-----|(?:password|token|secret|api[_-]?key)\s*[:=]",
+            r"|(?:gh[pousr]_|github_pat_)[a-z0-9_]{20,}|AKIA[a-z0-9]{16}|sk-[a-z0-9_-]{24,}"
+        ))?;
+        for name in &paths {
+            ensure!(!sensitive_name.is_match(name), "unsafe snapshot name");
+            let path = inside(&self.dir, name)?;
+            if path.try_exists()? {
+                ensure!(
+                    path.is_file() && path.metadata()?.len() <= 2_000_000,
+                    "unsafe file"
+                );
+                ensure!(
+                    !sensitive.is_match(&fs::read(path)?),
+                    "unsafe snapshot contents"
+                );
+            }
+        }
+        if !staged.is_empty() {
+            let index = self.paths(&["ls-files", "--stage", "-z"]).await?;
+            for entry in index {
+                let (meta, name) = entry.split_once('\t').context("invalid index")?;
+                if staged.contains(name) {
+                    let mut fields = meta.split_whitespace();
+                    ensure!(
+                        matches!(fields.next(), Some("100644" | "100755")),
+                        "unsafe index mode"
+                    );
+                    let oid = revision(fields.next().context("missing index object")?)?;
+                    let blob = git(&self.dir, &["cat-file", "blob", oid]).await?;
+                    ensure!(
+                        !sensitive.is_match(blob.as_bytes()),
+                        "unsafe staged contents"
+                    );
+                }
+            }
+            git(
+                &self.dir,
+                &["commit", "-m", "Preserve staged fixture changes"],
+            )
+            .await?;
+        }
+        if !git(&self.dir, &["status", "--porcelain", "-z"])
+            .await?
+            .is_empty()
+        {
+            git(&self.dir, &["add", "--all", "--", "."]).await?;
+            git(
+                &self.dir,
+                &["commit", "-m", "Preserve unstaged fixture changes"],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn remove(&mut self, row: &Value) -> Result<()> {
         ensure!(self.known, "unknown checkout");
         ensure!(
-            row["closed"] != false && row["busy"] != true && row["release"] != true,
+            row["closed"] != false
+                && row["task_closed"] != false
+                && row["busy"] != true
+                && row["release"] != true,
             "cleanup deferred"
         );
-        if self.marker.checkout_state == "removed" && !self.dir.exists() {
+        if self.marker.checkout_state == "removing" {
+            if !self.dir.try_exists()? {
+                return self.transition("removed");
+            }
+            self.verify().await?;
+            self.transition("ready")?;
+        }
+        if self.marker.checkout_state == "removed" {
             return Ok(());
         }
-        let inspection = self.inspect().await?;
         ensure!(
-            inspection["state"] == "present" && inspection["dirty"] == false,
-            "kept unfinished or dirty checkout"
+            self.marker.checkout_state == "ready",
+            "kept unfinished checkout"
         );
+        self.verify().await?;
+        plain_folder(&self.dir)?;
+        let ignored = self.ignored().await?;
+        ensure!(
+            ignored.is_empty()
+                || row["left_behind"] == true
+                || row["detail"]["left_behind"] == true,
+            "kept ignored files"
+        );
+        self.clear_merge().await?;
+        if !git(&self.dir, &["status", "--porcelain", "-z"])
+            .await?
+            .is_empty()
+        {
+            ensure!(row["task_closed"] == true, "kept dirty checkout");
+            self.snapshot().await?;
+        }
+        let inspection = self.inspect().await?;
         if inspection["ahead"].as_u64().unwrap_or(0) > 0 {
-            self.backup().await?;
+            self.backup(true).await?;
+        }
+        ensure!(row["still_closed"] != false, "task reopened");
+        if !ignored.is_empty() {
+            self.keep_ignored(&ignored)?;
         }
         let current = self.verify().await?;
         ensure!(
-            inspection["last_commit"] == current && self.status().await?.is_empty(),
+            inspection["last_commit"] == current
+                && git(&self.dir, &["status", "--porcelain", "-z"])
+                    .await?
+                    .is_empty()
+                && self.ignored().await?.is_empty(),
             "worktree changed during cleanup"
         );
+        self.transition("removing")?;
         git(&self.repo.base, &["worktree", "remove", text(&self.dir)?]).await?;
         self.transition("removed")
     }
@@ -448,6 +835,7 @@ impl Jobs {
         match operation {
             "seed" => return repo.seed(input).await,
             "sync" | "refresh" => return repo.sync().await,
+            "adopt" => return repo.adopt().await,
             _ => repo.verify()?,
         }
         let link = input["link_id"]
@@ -461,7 +849,7 @@ impl Jobs {
         match operation {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
-            "backup" => tree.backup().await?,
+            "backup" => tree.backup(false).await?,
             "remove" => tree.remove(input).await?,
             "inspect" => {}
             "edit" | "commit" => {

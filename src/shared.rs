@@ -90,6 +90,8 @@ pub(crate) fn open(root: &Path) -> Result<Connection> {
             created TEXT NOT NULL, last_checked TEXT NOT NULL, PRIMARY KEY(resource_type,external_id)
         );
         CREATE TABLE IF NOT EXISTS journal_owners (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS synced_journals (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS pruned_journals (id TEXT PRIMARY KEY);
         COMMIT;")?;
     Ok(db)
 }
@@ -133,6 +135,17 @@ pub(crate) fn claim(store: &Store, id: &str, attempt: &Value) -> Result<()> {
     marker(store, id)
 }
 
+pub(crate) fn finished(store: &Store, id: &str) -> Result<bool> {
+    if store.done(id)?.try_exists()? {
+        return Ok(true);
+    }
+    Ok(open(&store.0)?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pruned_journals WHERE id=?1)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn running(store: &Store, id: &str) -> Result<()> {
     let updated = open(&store.0)?.execute(
         "UPDATE attempts SET phase='running'
@@ -154,13 +167,20 @@ fn settle(store: &Store, id: &str) -> Result<()> {
     let ack = body["last_seq"].as_i64().unwrap_or_default();
     let mut db = open(&store.0)?;
     let tx = db.transaction()?;
-    if tx.execute("DELETE FROM journal_owners WHERE id=?1", [id])? == 1 {
+    let owned = tx.execute("DELETE FROM journal_owners WHERE id=?1", [id])? == 1;
+    if owned {
         tx.execute(
             "UPDATE attempts SET phase=?2, completion=?3, ack=?4 WHERE id=?1",
             params![id, phase, (!lost).then(|| body.to_string()), ack],
         )?;
+        if !lost {
+            tx.execute("INSERT INTO synced_journals VALUES(?1)", [id])?;
+        }
     }
     tx.commit()?;
+    if owned && !lost && crate::retention::prune(store, &mut db).is_err() {
+        store.flight("runner.cleanup", json!({"ok":false,"phase":"prune"}))?;
+    }
     Ok(())
 }
 
@@ -171,6 +191,9 @@ pub(crate) fn finish(store: &Store, id: &str) -> Result<()> {
 
 pub(crate) fn restore(store: &Store) -> Result<()> {
     let db = open(&store.0)?;
+    if crate::retention::shrink(&db).is_err() {
+        store.flight("runner.cleanup", json!({"ok":false,"phase":"vacuum"}))?;
+    }
     let mut query = db.prepare("SELECT id FROM journal_owners ORDER BY rowid")?;
     let ids = query
         .query_map([], |row| row.get::<_, String>(0))?

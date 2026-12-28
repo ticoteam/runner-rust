@@ -166,9 +166,7 @@ impl Repository {
         })
     }
 
-    /// Only operate on clones this fixture created, with the configuration
-    /// it wrote. A changed URL, injected helper or unknown clone is preserved.
-    fn check_config(&self, repo: &Path, record: bool) -> Result<()> {
+    fn configuration(&self, repo: &Path) -> Result<(PathBuf, String)> {
         let (git_dir, label) = if repo == self.mirror {
             (repo.to_owned(), "mirror")
         } else {
@@ -189,6 +187,22 @@ impl Repository {
         );
         let fingerprint = digest(&fs::read_to_string(config)?);
         let seal = inside(&self.metadata, label)?;
+        for forbidden in [
+            "objects/info/alternates",
+            "hooks",
+            "commondir",
+            "config.worktree",
+        ] {
+            ensure!(
+                !inside(&git_dir, forbidden)?.try_exists()?,
+                "unexpected Git metadata"
+            );
+        }
+        Ok((seal, fingerprint))
+    }
+
+    fn check_config(&self, repo: &Path, record: bool) -> Result<()> {
+        let (seal, fingerprint) = self.configuration(repo)?;
         if record {
             save(&seal, &fingerprint)?;
         } else {
@@ -197,15 +211,41 @@ impl Repository {
                 "unmanaged or changed repository configuration"
             );
         }
-        ensure!(
-            !inside(&git_dir, "objects/info/alternates")?.try_exists()?,
-            "shared objects refused"
-        );
-        ensure!(
-            !inside(&git_dir, "hooks")?.try_exists()?,
-            "fixtures must have an empty template"
-        );
         Ok(())
+    }
+
+    /// Accept an existing fixture clone only if Git would write precisely
+    /// that configuration for a fresh clone of this local mirror.
+    pub async fn adopt(&self) -> Result<Value> {
+        self.check_config(&self.source, false)?;
+        self.check_config(&self.mirror, false)?;
+        let (seal, candidate) = self.configuration(&self.base)?;
+        let marker = inside(&self.metadata, "adopted")?;
+        if seal.try_exists()? {
+            self.check_config(&self.base, false)?;
+            ensure!(read::<bool>(&marker)? == Some(true), "already managed");
+        } else {
+            let probe = tempfile::tempdir_in(&self.metadata)?;
+            git(
+                probe.path(),
+                &[
+                    "clone",
+                    "--no-local",
+                    "--template=",
+                    text(&self.mirror)?,
+                    ".",
+                ],
+            )
+            .await?;
+            ensure!(
+                self.configuration(probe.path())?.1 == candidate,
+                "unexpected clone configuration"
+            );
+            revision(&git(&self.base, &["rev-parse", "HEAD"]).await?)?;
+            save(&marker, &true)?;
+            save(&seal, &candidate)?;
+        }
+        Ok(json!({"full_name": self.name, "adopted": true}))
     }
 
     pub fn verify(&self) -> Result<()> {
@@ -266,22 +306,28 @@ impl Repository {
         self.check_config(&self.source, false)?;
         self.fill(&self.mirror, &self.source, true).await?;
         self.fill(&self.base, &self.mirror, false).await?;
-        let status = git(&self.base, &["status", "--porcelain", "-z"]).await?;
-        let branch = git(&self.base, &["symbolic-ref", "--short", "HEAD"]).await?;
+        let status = git(&self.base, &["status", "--porcelain", "--ignored", "-z"]).await?;
+        let (_, branch) = git_status(&self.base, &["symbolic-ref", "-q", "HEAD"]).await?;
+        let revision = git(&self.base, &["rev-parse", "refs/remotes/origin/main"]).await?;
+        let adopted = read::<bool>(&inside(&self.metadata, "adopted")?)?.unwrap_or(false);
         let mut state = "kept";
-        if status.is_empty() && branch == "main" {
+        if status.is_empty()
+            && branch == "refs/heads/main"
+            && !inside(&self.base.join(".git"), "MERGE_HEAD")?.try_exists()?
+            && !other_operation(&self.base.join(".git"))?
+            && self.ancestor("HEAD", &revision).await?
+        {
             git(
                 &self.base,
-                &["merge", "--ff-only", "refs/remotes/origin/main"],
+                &["merge", "--ff-only", "--no-overwrite-ignore", &revision],
             )
             .await?;
             state = "ready";
         }
-        let revision = git(&self.base, &["rev-parse", "refs/remotes/origin/main"]).await?;
         let head = git(&self.base, &["rev-parse", "HEAD"]).await?;
         Ok(
             json!({"full_name":self.name,"default_branch":"main","revision":revision,
-            "head":head,"state":state,"dirty":!status.is_empty()}),
+            "head":head,"state":state,"dirty":!status.is_empty(),"adopted":adopted}),
         )
     }
 
@@ -303,6 +349,24 @@ impl Repository {
         );
         Ok(status.success())
     }
+}
+
+pub(super) fn other_operation(git_dir: &Path) -> Result<bool> {
+    for name in [
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "BISECT_START",
+        "MERGE_AUTOSTASH",
+        "index.lock",
+    ] {
+        if inside(git_dir, name)?.try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Jobs {

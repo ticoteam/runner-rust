@@ -11,13 +11,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Flight {
+pub(crate) struct Flight {
     pub last: u64,
     pub legacy: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum Entry {
+pub(crate) enum Entry {
     Import {
         ack: u64,
         fingerprint: String,
@@ -31,7 +31,7 @@ pub(super) enum Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Replay {
+pub(crate) struct Replay {
     pub fingerprint: Option<String>,
     pub complete: bool,
     pub rows: VecDeque<Row>,
@@ -46,7 +46,7 @@ impl Replay {
         self.rows.back().map_or(self.ack, |r| r.seq)
     }
 
-    fn apply(&mut self, entry: Entry) -> Result<()> {
+    pub(crate) fn apply(&mut self, entry: Entry) -> Result<()> {
         match entry {
             Entry::Import {
                 ack,

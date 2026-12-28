@@ -2,7 +2,7 @@
 //! and a separate uploader. Only the uploader waits on the network.
 
 pub mod compat;
-mod journal;
+pub(crate) mod journal;
 pub mod notices;
 mod pace;
 

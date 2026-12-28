@@ -343,7 +343,7 @@ impl Supervisor {
         }
         let bot = segment(attempt["bot"].as_str().context("missing bot")?)?.to_owned();
         let id = segment(attempt["id"].as_str().context("missing attempt")?)?;
-        if self.engine.store.done(id)?.try_exists()?
+        if crate::shared::finished(&self.engine.store, id)?
             || self.engine.store.pending(id)?.try_exists()?
         {
             return Ok(false);

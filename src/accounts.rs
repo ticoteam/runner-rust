@@ -4,12 +4,19 @@
 use crate::state::Config;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+use uuid::Uuid;
+
+mod storage;
 
 const RUNTIMES: [&str; 4] = ["codex", "claude", "antigravity", "pi"];
 
@@ -62,7 +69,7 @@ struct Subscription {
     capacity: Option<usize>,
 }
 
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
 struct Login {
     runtime: String,
     binding: String,
@@ -80,22 +87,51 @@ impl Login {
 #[derive(Default)]
 struct Entry {
     source: Option<&'static str>,
-    revision: u64,
+    configured_active: Option<bool>,
     capacity: Option<usize>,
     busy: usize,
-    refused_until: i64,
-    limited_until: i64,
     account: Option<Value>,
     models: Option<Vec<Value>>,
+    state: LoginState,
+}
+
+// Discovery responses stay local. The fingerprint detects a change of
+// synthetic identity without putting the account's email on disk.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginState {
+    id: Uuid,
+    identity: Option<[u8; 32]>,
+    generation: u64,
+    revision: u64,
+    active: bool,
+    refused_until: i64,
+    limited_until: i64,
     windows: BTreeMap<String, Value>,
     usage: [u64; 5],
 }
 
+impl Default for LoginState {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            identity: None,
+            generation: 0,
+            revision: 0,
+            active: true,
+            refused_until: 0,
+            limited_until: 0,
+            windows: BTreeMap::new(),
+            usage: [0; 5],
+        }
+    }
+}
+
 impl Entry {
     fn status(&self, now: i64) -> &'static str {
-        if self.source.is_none() {
+        if self.source.is_none() || !self.state.active {
             "missing"
-        } else if self.refused_until > now {
+        } else if self.state.refused_until > now {
             "rejected"
         } else {
             "ready"
@@ -111,14 +147,14 @@ impl Entry {
             if let Some(models) = &self.models {
                 row["listed_models"] = json!(models);
             }
-            for (field, window) in &self.windows {
+            for (field, window) in &self.state.windows {
                 if epoch(&window["resets_at"]).is_none_or(|t| t > now) {
                     row[field] = window.clone();
                 }
             }
         }
-        if self.limited_until > now {
-            row["limited_until"] = json!(self.limited_until);
+        if self.state.limited_until > now {
+            row["limited_until"] = json!(self.state.limited_until);
         }
         if let Some(source @ ("computer" | "shared" | "terminal")) = self.source {
             row["key_source"] = json!(source);
@@ -127,9 +163,13 @@ impl Entry {
     }
 
     fn observe(&mut self, event: &Value, subscription: Option<&str>, now: i64) {
+        let state = &mut self.state;
+        state
+            .windows
+            .retain(|_, row| epoch(&row["resets_at"]).is_none_or(|t| t > now));
         match event["kind"].as_str() {
             Some("tokens") => {
-                for (sum, key) in self.usage.iter_mut().zip([
+                for (sum, key) in state.usage.iter_mut().zip([
                     "input",
                     "cached",
                     "cache_write",
@@ -166,7 +206,7 @@ impl Entry {
                 {
                     row["status"] = json!(status);
                 }
-                self.windows.insert(field.into(), row);
+                state.windows.insert(field.into(), row);
                 if let Some(plan) = plan_name(&event["plan_type"]) {
                     self.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
                 }
@@ -174,11 +214,11 @@ impl Entry {
             Some("turn_failed")
                 if event["auth_rejected"] == true || event["code"] == "api_error_401" =>
             {
-                self.refused_until = now.saturating_add(300);
+                state.refused_until = now.saturating_add(300);
             }
             Some("turn_failed") if event["limit"] == true => {
                 let reset = epoch(&event["resets_at"]).filter(|t| *t > now);
-                let window = self
+                let window = state
                     .windows
                     .iter()
                     .filter(|(k, v)| {
@@ -189,15 +229,15 @@ impl Entry {
                     .filter_map(|(_, v)| epoch(&v["resets_at"]))
                     .filter(|t| *t > now)
                     .max();
-                self.limited_until = if event["capacity"] == true {
+                state.limited_until = if event["capacity"] == true {
                     now.saturating_add(120)
                 } else {
                     reset.or(window).unwrap_or(now.saturating_add(1800))
                 };
             }
             Some("turn_completed") if event["status"] == "completed" => {
-                self.refused_until = 0;
-                self.limited_until = 0;
+                state.refused_until = 0;
+                state.limited_until = 0;
             }
             _ => {}
         }
@@ -235,18 +275,35 @@ struct Registry {
 }
 
 #[derive(Clone)]
-pub struct Accounts(Arc<Mutex<Registry>>);
+pub struct Accounts {
+    registry: Arc<Mutex<Registry>>,
+    storage: Option<Arc<storage::Store>>,
+}
 
 pub struct Lease {
     pub profile: String,
     pub source: String,
     pub subscription: Option<String>,
     login: Login,
-    revision: u64,
+    id: Uuid,
+    generation: AtomicU64,
+    reservation: Option<storage::Reservation>,
     accounts: Accounts,
 }
 
 impl Accounts {
+    /// Share holds and counters for an engine using a temporary test config.
+    /// Dry-run diagnostics and in-memory fixtures use `new` instead.
+    pub fn open(config: &Config) -> Result<Self> {
+        let mut accounts = Self::new(config)?;
+        let storage = {
+            let mut reg = accounts.registry.lock().unwrap_or_else(|e| e.into_inner());
+            storage::Store::open(config, &mut reg)?
+        };
+        accounts.storage = Some(Arc::new(storage));
+        Ok(accounts)
+    }
+
     pub fn new(config: &Config) -> Result<Self> {
         ensure!(config.synthetic, "synthetic profiles only");
         let options: Settings = match config.integrations.get("accounts") {
@@ -328,8 +385,13 @@ impl Accounts {
                 entries.insert(
                     Login::new(&sub.runtime, &format!("subscription:{}", sub.id)),
                     Entry {
-                        source: sub.active.then_some("subscription"),
-                        revision: sub.revision,
+                        source: Some("subscription"),
+                        configured_active: Some(sub.active),
+                        state: LoginState {
+                            revision: sub.revision,
+                            active: sub.active,
+                            ..Default::default()
+                        },
                         capacity: sub.capacity,
                         ..Default::default()
                     },
@@ -338,16 +400,28 @@ impl Accounts {
         }
         let default = config.default_profile.clone().unwrap_or_default();
         ensure!(profiles.contains_key(&default), "missing default profile");
-        Ok(Self(Arc::new(Mutex::new(Registry {
-            default,
-            profiles,
-            assignments: options.bot_profiles,
-            entries,
-        }))))
+        Ok(Self {
+            registry: Arc::new(Mutex::new(Registry {
+                default,
+                profiles,
+                assignments: options.bot_profiles,
+                entries,
+            })),
+            storage: None,
+        })
     }
 
-    fn inner(&self) -> MutexGuard<'_, Registry> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn access<T>(&self, write: bool, f: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(storage) = &self.storage else {
+            return f(&mut reg);
+        };
+        let _lock = storage.load(&mut reg)?;
+        let result = f(&mut reg)?;
+        if write {
+            storage.save(&reg)?;
+        }
+        Ok(result)
     }
 
     pub fn readiness(&self) -> Value {
@@ -355,7 +429,11 @@ impl Accounts {
     }
 
     pub fn readiness_at(&self, now: i64) -> Value {
-        let reg = self.inner();
+        self.access(false, |reg| Ok(Self::report(reg, now)))
+            .unwrap_or_else(|_| json!({}))
+    }
+
+    fn report(reg: &Registry, now: i64) -> Value {
         let mut result = json!({});
         for runtime in RUNTIMES {
             let own = &reg.profiles[&reg.default];
@@ -386,7 +464,10 @@ impl Accounts {
     }
 
     pub fn choose_at(&self, attempt: &Value, hop: &Value, now: i64) -> Result<Lease> {
-        let mut reg = self.inner();
+        self.access(false, |reg| self.admit(reg, attempt, hop, now))
+    }
+
+    fn admit(&self, reg: &mut Registry, attempt: &Value, hop: &Value, now: i64) -> Result<Lease> {
         let runtime = hop["runtime"]
             .as_str()
             .or_else(|| hop["harness"].as_str())
@@ -423,7 +504,7 @@ impl Accounts {
             let login = Login::new(runtime, &format!("subscription:{id}"));
             let entry = reg.entries.get(&login).context("unknown subscription")?;
             ensure!(
-                sub["revision"].as_u64() == Some(entry.revision),
+                sub["revision"].as_u64() == Some(entry.state.revision),
                 "stale subscription"
             );
             (login, Some(id.to_owned()))
@@ -434,17 +515,23 @@ impl Accounts {
         };
         let entry = reg.entries.get_mut(&login).context("runtime unavailable")?;
         ensure!(entry.status(now) == "ready", "sign-in unavailable");
-        ensure!(entry.limited_until <= now, "usage limit reached");
+        ensure!(entry.state.limited_until <= now, "usage limit reached");
         ensure!(
             entry.capacity.is_none_or(|max| entry.busy < max),
             "subscription busy"
         );
+        let reservation = match (&self.storage, &subscription) {
+            (Some(storage), Some(_)) => Some(storage.reserve(entry.state.id)?),
+            _ => None,
+        };
         entry.busy += 1;
         Ok(Lease {
             profile,
             subscription,
             source: entry.source.unwrap().to_owned(),
-            revision: entry.revision,
+            id: entry.state.id,
+            generation: AtomicU64::new(entry.state.generation),
+            reservation,
             login,
             accounts: self.clone(),
         })
@@ -453,73 +540,109 @@ impl Accounts {
     /// Replace a synthetic subscription in place. An older lease must not
     /// publish usage against the new revision, even if it finishes later.
     pub fn refresh(&self, runtime: &str, id: &str, revision: u64, active: bool) -> Result<()> {
-        let mut reg = self.inner();
         let key = Login::new(runtime, &format!("subscription:{id}"));
-        let entry = reg.entries.get_mut(&key).context("unknown subscription")?;
-        ensure!(revision > entry.revision, "stale subscription refresh");
-        *entry = Entry {
-            source: active.then_some("subscription"),
-            revision,
-            capacity: entry.capacity,
-            ..Default::default()
-        };
-        Ok(())
+        self.access(true, |reg| {
+            let entry = reg.entries.get_mut(&key).context("unknown subscription")?;
+            ensure!(
+                revision > entry.state.revision,
+                "stale subscription refresh"
+            );
+            entry.state = LoginState {
+                active,
+                revision,
+                ..Default::default()
+            };
+            entry.busy = 0;
+            entry.account = None;
+            entry.models = None;
+            Ok(())
+        })
     }
 
     pub fn subscription_report(&self, now: i64) -> Vec<Value> {
-        self.inner().entries.iter().filter_map(|(key,entry)| {
+        self.access(false, |reg| Ok(reg.entries.iter().filter_map(|(key,entry)| {
             let id = key.binding.strip_prefix("subscription:")?;
             let mut row = entry.row(now);
             row["runtime"] = json!(key.runtime);
             row["id"] = json!(id);
-            row["revision"] = json!(entry.revision);
+            row["revision"] = json!(entry.state.revision);
             row["busy"] = json!(entry.busy);
-            let [input,cached,writes,hour,output] = entry.usage;
+            let [input,cached,writes,hour,output] = entry.state.usage;
             row["usage"] = json!({"input":input,"cached":cached,"cache_write":writes,"cache_write_1h":hour,"output":output});
             Some(row)
-        }).collect()
+        }).collect())).unwrap_or_default()
     }
 }
 
 impl Lease {
+    fn matches(&self, entry: &Entry) -> bool {
+        entry.state.id == self.id
+            && entry.state.active
+            && entry.state.generation == self.generation.load(Ordering::Relaxed)
+    }
+
     /// Bind a complete synthetic discovery response to this login. A stale
     /// discovery or broken cursor chain leaves the last report untouched.
     pub fn list_models(&self, reply: &Value) -> Result<()> {
         let models = crate::providers::listed_models(&self.login.runtime, reply)?;
-        let mut reg = self.accounts.inner();
-        let entry = reg
-            .entries
-            .get_mut(&self.login)
-            .context("login unavailable")?;
-        ensure!(entry.revision == self.revision, "stale model listing");
-        entry.models = Some(models);
-        Ok(())
+        self.accounts.access(false, |reg| {
+            let entry = reg
+                .entries
+                .get_mut(&self.login)
+                .context("login unavailable")?;
+            ensure!(self.matches(entry), "stale model listing");
+            entry.models = Some(models);
+            Ok(())
+        })
     }
 
     pub fn record(&self, event: &Value) {
-        self.record_at(event, Utc::now().timestamp());
+        let _ = self.try_record(event);
+    }
+
+    pub fn try_record(&self, event: &Value) -> Result<()> {
+        self.try_record_at(event, Utc::now().timestamp())
     }
 
     pub fn record_at(&self, event: &Value, now: i64) {
-        let mut reg = self.accounts.inner();
-        if let Some(entry) = reg.entries.get_mut(&self.login)
-            && entry.revision == self.revision
-        {
-            entry.observe(event, self.subscription.as_deref(), now);
+        let _ = self.try_record_at(event, now);
+    }
+
+    pub fn try_record_at(&self, event: &Value, now: i64) -> Result<()> {
+        if !matches!(
+            event["kind"].as_str(),
+            Some("tokens" | "rate_limits" | "turn_failed" | "turn_completed")
+        ) {
+            return Ok(());
         }
+        self.accounts.access(true, |reg| {
+            if let Some(entry) = reg.entries.get_mut(&self.login)
+                && self.matches(entry)
+            {
+                entry.observe(event, self.subscription.as_deref(), now);
+            }
+            Ok(())
+        })
     }
 
     pub fn current(&self) -> bool {
         self.accounts
-            .inner()
-            .entries
-            .get(&self.login)
-            .is_some_and(|entry| entry.revision == self.revision && entry.source.is_some())
+            .access(false, |reg| {
+                Ok(reg
+                    .entries
+                    .get(&self.login)
+                    .is_some_and(|e| self.matches(e)))
+            })
+            .unwrap_or(false)
     }
 
     /// This comparison only models synthetic identities under example.test.
     /// Project a fixed allowlist instead of retaining provider status objects.
     pub fn identity(&self, status: &Value) {
+        let _ = self.try_identity(status);
+    }
+
+    pub fn try_identity(&self, status: &Value) -> Result<()> {
         let (kind, email, plan) = if status["loggedIn"] == true {
             let kind = if status["authMethod"] == "apiKey" {
                 "api_key"
@@ -532,7 +655,7 @@ impl Lease {
             match account["type"].as_str() {
                 Some("chatgpt") => ("subscription", &account["email"], &account["planType"]),
                 Some("apiKey") => ("api_key", &Value::Null, &Value::Null),
-                _ => return,
+                _ => return Ok(()),
             }
         };
         let mut account = json!({"kind":kind});
@@ -546,31 +669,48 @@ impl Lease {
         if let Some(plan) = plan_name(plan) {
             account["plan"] = json!(plan);
         }
-        let mut reg = self.accounts.inner();
-        if let Some(entry) = reg.entries.get_mut(&self.login)
-            && entry.revision == self.revision
-        {
-            if entry
-                .account
-                .as_ref()
-                .is_some_and(|a| a["email"] != account["email"])
-            {
-                entry.windows.clear();
+        let identity = Sha256::digest(json!([kind, account["email"]]).to_string()).into();
+        self.accounts.access(true, |reg| {
+            let entry = reg
+                .entries
+                .get_mut(&self.login)
+                .context("login unavailable")?;
+            ensure!(self.matches(entry), "stale account observation");
+            if entry.state.identity.is_some_and(|known| known != identity) {
+                let generation = entry
+                    .state
+                    .generation
+                    .checked_add(1)
+                    .context("generation limit")?;
+                entry.state = LoginState {
+                    id: self.id,
+                    generation,
+                    revision: entry.state.revision,
+                    ..Default::default()
+                };
+                self.generation.store(generation, Ordering::Relaxed);
                 entry.models = None;
-                entry.limited_until = 0;
             }
+            entry.state.identity = Some(identity);
             entry.account = Some(account);
-        }
+            Ok(())
+        })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut reg = self.accounts.inner();
-        if let Some(entry) = reg.entries.get_mut(&self.login)
-            && entry.revision == self.revision
-        {
-            entry.busy = entry.busy.saturating_sub(1);
+        if self.accounts.storage.is_some() {
+            drop(self.reservation.take());
+        } else {
+            let _ = self.accounts.access(false, |reg| {
+                if let Some(entry) = reg.entries.get_mut(&self.login)
+                    && entry.state.id == self.id
+                {
+                    entry.busy = entry.busy.saturating_sub(1);
+                }
+                Ok(())
+            });
         }
     }
 }
