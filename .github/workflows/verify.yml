@@ -66,3 +66,15 @@ jobs:
           PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/sample.py proofs python3 scripts/proof.py
       - name: Clippy
         run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets -- -D warnings
+      - name: Formatting
+        if: always() && hashFiles('Cargo.toml') != ''
+        run: |
+          python3 scripts/sample.py formatting cargo fmt --all
+          git diff -- src tests examples > "$RUNNER_TEMP/format.patch"
+          git diff --exit-code --stat -- src tests examples
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: formatting-review
+          path: ${{ runner.temp }}/format.patch
+          if-no-files-found: ignore

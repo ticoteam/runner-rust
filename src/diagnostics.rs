@@ -103,7 +103,7 @@ pub async fn doctor(config: &Config, hub: &Hub) -> Result<(Value, bool)> {
     let mut readiness = services::readiness(&json!(candidates.values().collect::<Vec<_>>()));
     readiness["runtimes"] = accounts.readiness();
     readiness["engine"] = json!({"name":"rust","build":super::BUILD_ID});
-    if let Some(manager) = crate::harnesses::Harnesses::open(config)? {
+    if let Some(manager) = runner_rust::harnesses::Harnesses::open(config)? {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         readiness["harnesses"] = manager.report(&readiness["runtimes"], now);
     }
