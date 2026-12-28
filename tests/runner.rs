@@ -580,6 +580,31 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
 }
 
 #[tokio::test]
+async fn claude_reads_a_hub_follow_up_before_background_completion() -> Result<()> {
+    let fixture = Fixture::new(vec![attempt("steer", "claude", "claude-background")]).await?;
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    assert_eq!(hub.acks, ["steer"]);
+    let saved = &hub.saved["complete:steer"];
+    assert_eq!(saved["outcome"], "completed");
+    assert_eq!(saved["text"], "Updated.");
+    assert_eq!(saved["tokens_in"], 7);
+    assert_eq!(saved["tokens_out"], 3);
+    let rows: Vec<_> = hub.events["steer"]
+        .iter()
+        .filter(|row| row["kind"] == "tool" || row["kind"] == "message")
+        .map(|row| &row["payload"])
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["status"], "started");
+    assert_eq!(rows[1]["status"], "completed");
+    assert_eq!(rows[1]["background"], true);
+    assert_eq!(rows[2]["text"], "Updated.");
+    assert_eq!(rows[2]["final"], true);
+    Ok(())
+}
+
+#[tokio::test]
 async fn managed_completion_excludes_progress_and_obsolete_tool_preambles() -> Result<()> {
     let cases = [
         ("progress-only", ""),

@@ -56,13 +56,17 @@ pub fn bundle_sha(raw: &Value) -> Result<String> {
     Ok(hash(serde_json::to_vec(&files(raw)?)?))
 }
 
-fn valid(name: &str, sha: &str) -> bool {
+pub(crate) fn valid_skill_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 80
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn valid(name: &str, sha: &str) -> bool {
+    valid_skill_name(name)
         && sha.len() == 64
         && sha
             .bytes()

@@ -94,13 +94,15 @@ clock interactions, synthetic HTTP delivery or recovery under concurrent
 writes. The original `tests/runner.rs` release tests exercise the supervisor
 with a ready hint and with a quiet stream. Delay tests use virtual time.
 
-The simulator has no Docker sidecar, process locks, checkout advancement,
+The [synthetic Docker hold and race cases](follow_stale.md) extend this
+policy with loopback sidecar observations and a main-check interlock.
+The simulator has no live Docker sidecar, process locks, checkout advancement,
 main-branch preparation, Git repair, real launch supervision, service
 inspection or durable success receipt. It cannot resolve a lost successful
 response, or establish exactly-once acceptance after a crash. It does not
 probe real disk or Git state. Error wording and saved status parsing differ
 from the reference. Heartbeat targets are capped at 100 bytes, and a
 deferred busy status reports as waiting to satisfy the request schema.
-Clock changes during a run, malformed state, two-hour escalation with
+Clock changes during a run, two-hour escalation with
 changing causes, and supervisor behavior at every drain boundary remain
 unverified.

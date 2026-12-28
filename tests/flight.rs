@@ -188,7 +188,7 @@ async fn the_hub_feature_and_the_local_writer_are_independent() -> Result<()> {
         let sink = completion.clone();
         let queue = Arc::new(Mutex::new(Some(json!({
             "id":"item","bot":"demo","lane":"chat","conversation":{"id":"chat"},
-            "config":{"runtime":"claude","model":"synthetic","synthetic_case":"ok"},
+            "config":{"runtime":"claude","model":"synthetic","synthetic_case":"flight-metrics"},
             "start_reservation_seconds":180,
             "message":{"id":"m","body":"private-input","from_actor":"human:fixture"}
         }))));
@@ -254,6 +254,8 @@ async fn the_hub_feature_and_the_local_writer_are_independent() -> Result<()> {
         };
         assert!(!timing.to_string().contains("private-input"));
         assert_eq!(timing["warm"], false);
+        assert_eq!(timing["model_calls"], 3);
+        assert_eq!(body["text"], "Synthetic reply");
         for phase in [
             "claimed",
             "start_asked",

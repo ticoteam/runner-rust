@@ -116,8 +116,9 @@ fn multiple_results_accumulate_after_a_warm_start() {
     turn(&mut a, result(2.0));
     background(&mut a);
     assert!(a.receive(result(2.25)).is_empty());
-    a.receive(json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
-    let event = tokens(a.receive(result(2.75)));
+    assert!(a.receive(result(2.75)).is_empty());
+    let done = json!({"type":"system","subtype":"background_tasks_changed","tasks":[]});
+    let event = tokens(a.receive(done));
     assert_eq!(event["total"], 8);
     assert_eq!(event["cost_usd"], 0.75);
 }
@@ -134,8 +135,9 @@ fn empty_result_settles_only_new_requests_and_a_reset_taints_the_turn() {
         "event":{"type":"message_delta","usage":{"output_tokens":5}}}));
     let reset = json!({"type":"result","total_cost_usd":0.25});
     assert!(a.receive(reset).is_empty());
-    a.receive(json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
-    let event = tokens(a.receive(result(0.5)));
+    assert!(a.receive(result(0.5)).is_empty());
+    let done = json!({"type":"system","subtype":"background_tasks_changed","tasks":[]});
+    let event = tokens(a.receive(done));
     assert_eq!(event["cost_usd"], Value::Null);
     assert_eq!(event["total"], 21);
     let requests = json!([[3, 0, 0, 1], [0, 8, 5, 0]]);

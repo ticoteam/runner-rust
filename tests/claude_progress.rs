@@ -105,7 +105,10 @@ fn child_calls_keep_their_parent_and_only_report_visible_changes() {
     assert_eq!(background.len(), 1);
     assert_eq!(background[0]["background"], true);
     assert!(receive(&mut adapter, full).is_empty());
-    let completion = receive(&mut adapter, child(result("two")));
+    assert!(receive(&mut adapter, child(result("two"))).is_empty());
+    let notice = json!({"type":"system","subtype":"task_notification",
+        "tool_use_id":"two","status":"completed"});
+    let completion = receive(&mut adapter, child(notice));
     assert_eq!(completion[0]["background"], true);
 }
 

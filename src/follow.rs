@@ -1,11 +1,16 @@
 //! Release policy for the synthetic supervisor. The sole launch operation is
 //! a JSON exchange with the same loopback hub that supplied the desired tag.
+mod docker;
+#[cfg(test)]
+mod races;
+
 use crate::{
     hub::{Hub, Refusal},
     lifecycle::{Follower, Update},
     state::{self, Config},
 };
 use anyhow::{Result, ensure};
+use docker::{Reply, Sidecar};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -64,7 +69,7 @@ pub fn behind(installed: &str, target: &str) -> bool {
 
 const RETRIES: [u64; 5] = [120, 300, 900, 1800, 3600];
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Status {
     target: String,
@@ -80,6 +85,8 @@ struct Status {
     git_lock: bool,
     launcher: Option<String>,
     updater_running: bool,
+    #[serde(skip)]
+    unsaved: bool,
 }
 
 impl Status {
@@ -158,6 +165,9 @@ fn launcher(settings: &Value) -> &str {
 /// lifecycle gate remains the point that admits an idle launch exactly once.
 pub struct Policy {
     gate: Follower,
+    revision: u64,
+    sidecar: Option<Sidecar>,
+    main_busy: bool,
     release: String,
     settings: Value,
     features: Value,
@@ -185,8 +195,24 @@ impl Policy {
         } else {
             "dev"
         };
+        let mut sidecar = (settings["kind"] == "docker").then(|| Sidecar {
+            path: root.join("docker-update-hold.json"),
+            enabled: settings["sidecar"] != false,
+            memory: None,
+        });
+        // Restore before the first request, even if the hub itself is down.
+        let mut status = Status::default();
+        if let Some(docker) = &mut sidecar
+            && let Some(reason) = docker.hold(&Reply::Offline, false)
+        {
+            status.state = "updating".into();
+            status.error = reason;
+        }
         Ok(Self {
             gate: Follower::default(),
+            revision: 0,
+            sidecar,
+            main_busy: false,
             release: release.into(),
             settings,
             features: Value::Null,
@@ -196,7 +222,7 @@ impl Policy {
             start: Instant::now(),
             pending: None,
             path: root.join("update-status.json"),
-            status: Status::default(),
+            status,
         })
     }
 
@@ -204,17 +230,77 @@ impl Policy {
         self.born + self.start.elapsed().as_secs_f64()
     }
 
+    fn read_status(&self) -> Result<Option<Status>> {
+        match self.path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(meta) if meta.is_file() && meta.len() <= 1024 * 1024 => (),
+            _ => anyhow::bail!("expected a small synthetic update status"),
+        }
+        let value: Value = state::read(&self.path)?;
+        ensure!(value.is_object(), "expected a synthetic update object");
+        Ok(Some(serde_json::from_value(value)?))
+    }
+
+    fn native_status(&self, next: &mut Status, now: f64) -> Result<bool> {
+        let saved = self.read_status();
+        if self.settings["updater_running"] == true
+            || matches!(&saved, Ok(Some(status)) if status.updater_running)
+        {
+            next.state = "updating".into();
+            next.at = now;
+            return Ok(false);
+        }
+        let fault = if self.settings["updater_check_error"] == true {
+            Some("cannot check the synthetic updater")
+        } else if saved.is_err() {
+            Some("unreadable update status")
+        } else {
+            None
+        };
+        match saved {
+            Ok(Some(status)) if status.target == next.target => *next = status,
+            Err(_) if self.status.target == next.target && self.status.unsaved => {
+                *next = self.status.clone();
+            }
+            _ => (),
+        }
+        if let Some(reason) = fault {
+            if next.not_before.is_none_or(|until| now >= until) {
+                next.pause(now, reason, false);
+                // A directory in the status slot may prevent replacement.
+                // Keep the in-memory cooldown and leave admission open.
+                next.unsaved = state::write(&self.path, next).is_err();
+                if next.unsaved {
+                    next.error.push_str(" (retry time was not saved)");
+                }
+            }
+            return Ok(false);
+        }
+        if next.state == "updating" && now - next.at >= 900.0 {
+            *next = Status {
+                target: next.target.clone(),
+                state: "failed".into(),
+                at: now,
+                error: "the update stopped without an outcome".into(),
+                ..Status::default()
+            };
+            state::write(&self.path, next)?;
+        }
+        Ok(!next.wait(now, self.born, self.active, &self.settings))
+    }
+
     pub async fn poll(&mut self, hub: &Hub) -> Result<Option<Value>> {
         match hub.get("runners/desired").await {
             Ok(answer) => {
                 self.features = answer["features"].clone();
+                self.main_busy = answer["main_busy"] == true;
                 // A feature-only response can cross a ready event. An explicit
                 // empty version clears the target, a missing version keeps it.
                 let target = answer["version"]
                     .as_str()
                     .unwrap_or(&self.status.target)
                     .to_owned();
-                self.hint(&target)?;
+                self.observe(hub, &target).await?;
                 Ok(Some(answer))
             }
             Err(error) => {
@@ -222,7 +308,7 @@ impl Policy {
                     status: 404 | 405, ..
                 }) = error.downcast_ref::<Refusal>()
                 {
-                    self.hint("")?;
+                    self.observe(hub, "").await?;
                     self.known = false;
                 }
                 Ok(None)
@@ -230,10 +316,47 @@ impl Policy {
         }
     }
 
+    pub async fn observe(&mut self, hub: &Hub, target: &str) -> Result<()> {
+        let revision = self.revision;
+        let reply = match &self.sidecar {
+            Some(docker) => docker.status(hub).await,
+            None => Reply::Missing,
+        };
+        self.decide(revision, target, reply)
+    }
+
+    /// A synchronous hint supplies no sidecar evidence.
     pub fn hint(&mut self, target: &str) -> Result<()> {
-        if self.gate.state == Update::Updating {
+        let reply = if self.sidecar.as_ref().is_some_and(|s| s.enabled) {
+            Reply::Offline
+        } else {
+            Reply::Missing
+        };
+        self.decide(self.revision, target, reply)
+    }
+
+    fn decide(&mut self, revision: u64, target: &str, reply: Reply) -> Result<()> {
+        let stale = revision != self.revision || self.gate.state == Update::Updating;
+        let hold = self
+            .sidecar
+            .as_mut()
+            .and_then(|sidecar| sidecar.hold(&reply, stale));
+        let outcome = self.sidecar.as_ref().and_then(|_| {
+            reply.outcome(target, &self.release, self.settings["disk_free"].as_u64())
+        });
+        if stale {
+            // A launch, timeout or newer observation wins. Evidence of an
+            // active updater is the one reason to tighten admission anyway.
+            if self.status.state != "updating"
+                && (hold.is_some() || matches!(outcome, Some(("updating", _))))
+            {
+                self.status.state = "updating".into();
+                self.status.error = hold.unwrap_or_default();
+                self.revision += 1;
+            }
             return Ok(());
         }
+        self.revision += 1;
         self.known = true;
         let target = if target.len() <= 100 { target } else { "" };
         let now = self.now();
@@ -243,39 +366,26 @@ impl Policy {
             ..Status::default()
         };
         let mut due = false;
-        if target == "next" || behind(&self.release, target) {
+        if let Some(reason) = hold {
+            next.state = "updating".into();
+            next.error = reason;
+        } else if target == "next" || behind(&self.release, target) {
             if self.settings["pinned"] == true || self.settings["self_update"] == false {
                 next.state = "pinned".into();
                 next.error = format!("pinned to this release; the server runs {target}");
+            } else if self.sidecar.is_some() {
+                if let Some((state, message)) = outcome {
+                    next.state = state.into();
+                    next.error = message;
+                } else {
+                    due = true;
+                    next.state = "waiting".into();
+                }
             } else if self.settings["supervised"] == false {
                 next.state = "blocked".into();
                 next.error = "no synthetic supervisor".into();
             } else {
-                if self.path.try_exists()? {
-                    match state::read::<Status>(&self.path) {
-                        Ok(saved) if saved.updater_running => {
-                            next.state = "updating".into();
-                            next.at = now;
-                        }
-                        Ok(saved) if saved.target == target => next = saved,
-                        Ok(_) => (),
-                        Err(_) => {
-                            next.pause(now, "unreadable update status", false);
-                            state::write(&self.path, &next)?;
-                        }
-                    }
-                }
-                if next.state == "updating" && now - next.at >= 900.0 {
-                    next = Status {
-                        target: target.into(),
-                        state: "failed".into(),
-                        at: now,
-                        error: "the update stopped without an outcome".into(),
-                        ..Status::default()
-                    };
-                    state::write(&self.path, &next)?;
-                }
-                due = !next.wait(now, self.born, self.active, &self.settings);
+                due = self.native_status(&mut next, now)?;
                 if due {
                     next.state = "waiting".into();
                     next.error.clear();
@@ -309,23 +419,40 @@ impl Policy {
         if self.status.state == "updating" {
             return Ok(false);
         }
+        if !busy && self.main_busy && self.pending.is_some() {
+            return Ok(false);
+        }
         if busy && let Some(start) = self.pending {
             let elapsed = start.elapsed().as_secs();
             let modern = self.features["runner_drain"] == true;
             let timeout = self.settings["drain_timeout_seconds"].as_u64();
             let minimum = if modern { 600 } else { 1800 };
-            if self.features["planned_drain"] != true
+            if self.sidecar.is_none()
+                && self.features["planned_drain"] != true
                 && timeout.is_some_and(|n| n > 0 && elapsed >= n.max(minimum))
             {
-                self.status.pause(self.now(), "work still running", true);
-                state::write(&self.path, &self.status)?;
-                self.gate.defer(self.gate.observe());
-                self.pending = None;
-                return Ok(true);
+                return self.timeout(self.revision);
             }
             return Ok(!self.blocks_turns());
         }
-        Ok(self.gate.allow_claim(busy))
+        let allowed = self.gate.allow_claim(busy);
+        if self.gate.state == Update::Updating {
+            self.revision += 1;
+            self.status.state = "updating".into();
+        }
+        Ok(allowed)
+    }
+
+    fn timeout(&mut self, revision: u64) -> Result<bool> {
+        if revision != self.revision {
+            return Ok(!self.draining());
+        }
+        self.status.pause(self.now(), "work still running", true);
+        state::write(&self.path, &self.status)?;
+        self.gate.defer(self.gate.observe());
+        self.pending = None;
+        self.revision += 1;
+        Ok(true)
     }
 
     pub async fn launch(&mut self, hub: &Hub) -> Result<bool> {
@@ -335,32 +462,51 @@ impl Policy {
         self.pending = None;
         let message = json!({"release":self.status.target});
         let reply = hub.post("synthetic/update", &message, "").await;
-        let accepted = reply.as_ref().is_ok_and(|v| v["accepted"] == true);
+        let code = reply
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<Refusal>())
+            .map(|r| r.status);
+        let accepted = reply.as_ref().is_ok_and(|v| v["accepted"] == true)
+            || (self.sidecar.is_some() && code == Some(409));
         self.gate.finished(accepted);
+        self.revision += 1;
         if accepted {
             self.status.state = "updating".into();
             return Ok(true);
         }
 
+        let offline = reply.is_err();
         let reply = reply.unwrap_or_default();
         let reason = reply["error"]
             .as_str()
             .unwrap_or("synthetic launch refused");
         let now = self.now();
-        match reply["state"].as_str() {
-            Some(state @ ("failed" | "rolled_back" | "blocked")) => {
-                self.status = Status {
-                    target: self.status.target.clone(),
-                    state: state.into(),
-                    at: now,
-                    error: reason.chars().take(300).collect(),
-                    disk_free: reply["disk_free"].as_u64(),
-                    git_lock: reply["git_lock"] == true,
-                    launcher: Some(launcher(&self.settings).into()),
-                    ..Status::default()
-                };
-            }
-            _ => self.status.pause(now, reason, false),
+        if self.sidecar.is_some() {
+            let reason = match code {
+                Some(0) => "the updater did not answer".into(),
+                Some(status) => format!("the updater answered {status}"),
+                None if offline => "the updater did not answer".into(),
+                None => reason.to_string(),
+            };
+            self.status.state = "failed".into();
+            self.status.at = now;
+            self.status.error = format!("could not start the update: {reason}");
+            self.status.launcher = Some(launcher(&self.settings).into());
+        } else if let Some(state @ ("failed" | "rolled_back" | "blocked")) = reply["state"].as_str()
+        {
+            self.status = Status {
+                target: self.status.target.clone(),
+                state: state.into(),
+                at: now,
+                error: reason.chars().take(300).collect(),
+                disk_free: reply["disk_free"].as_u64(),
+                git_lock: reply["git_lock"] == true,
+                launcher: Some(launcher(&self.settings).into()),
+                ..Status::default()
+            };
+        } else {
+            self.status.pause(now, reason, false);
         }
         state::write(&self.path, &self.status)?;
         Ok(false)
@@ -371,7 +517,9 @@ impl Policy {
             return;
         }
         body["release"] = json!(self.release);
-        body["kind"] = json!(if cfg!(target_os = "macos") {
+        body["kind"] = json!(if self.sidecar.is_some() {
+            "docker"
+        } else if cfg!(target_os = "macos") {
             "mac"
         } else {
             "linux"

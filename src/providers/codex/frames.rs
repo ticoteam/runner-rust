@@ -1,0 +1,353 @@
+//! In-memory JSON-RPC exchanges. The server can ask a question on the same
+//! numeric ID as an outstanding client request, or reply out of order.
+use super::*;
+
+fn write(batch: Vec<Effect>) -> Value {
+    let [Effect::Write(frame)] = batch.as_slice() else {
+        panic!("expected one outgoing frame, got {batch:?}")
+    };
+    frame.clone()
+}
+
+fn answer(host: &mut Adapter, id: u64, result: Value) -> Vec<Effect> {
+    host.receive(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn open(settings: Value) -> (Adapter, Value) {
+    let mut host = Adapter::new("codex", settings).unwrap();
+    let init = write(host.begin("hello"));
+    assert_eq!(init["id"], 1);
+    let batch = answer(&mut host, 1, json!({}));
+    let [Effect::Write(ready), Effect::Write(next)] = batch.as_slice() else {
+        panic!("missing initialization exchange")
+    };
+    assert_eq!(
+        ready,
+        &json!({"jsonrpc":"2.0","method":"initialized","params":{}})
+    );
+    (host, next.clone())
+}
+
+fn started(thread: &str, turn: &str) -> Value {
+    json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}})
+}
+
+fn finish(host: &mut Adapter, turn: &str) {
+    host.receive(
+        json!({"method":"turn/completed","params":{"threadId":"main",
+        "turn":{"id":turn,"status":"completed"}}}),
+    );
+    assert!(!host.active());
+}
+
+#[test]
+fn server_request_ids_never_consume_the_clients_pending_response() {
+    let mut host = Adapter::new("codex", json!({})).unwrap();
+    let init = write(host.begin("hello"));
+    assert_eq!(init["method"], "initialize");
+    for (method, id, result) in [
+        (
+            "item/commandExecution/requestApproval",
+            json!(1),
+            json!({"decision":"decline"}),
+        ),
+        (
+            "item/fileChange/requestApproval",
+            json!("one"),
+            json!({"decision":"decline"}),
+        ),
+        (
+            "item/tool/requestUserInput",
+            json!(0),
+            json!({"answers":{}}),
+        ),
+        (
+            "item/permissions/requestApproval",
+            json!(2),
+            json!({"permissions":{},"scope":"turn"}),
+        ),
+        (
+            "mcpServer/elicitation/request",
+            json!("two"),
+            json!({"action":"cancel","content":null}),
+        ),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}});
+        assert_eq!(
+            write(host.receive(request)),
+            json!({"jsonrpc":"2.0","id":id,"result":result})
+        );
+    }
+    let unknown = json!({"id":"ask","method":"synthetic/unhandled"});
+    assert_eq!(
+        write(host.receive(unknown)),
+        json!({"jsonrpc":"2.0","id":"ask","error":{"code":-32601,"message":"Unsupported request"}})
+    );
+    for id in [json!("1"), json!(-1), json!(7), Value::Null] {
+        assert!(host.receive(json!({"id":id,"result":{}})).is_empty());
+    }
+    let batch = answer(&mut host, 1, json!({}));
+    assert!(
+        matches!(&batch[..], [Effect::Write(_), Effect::Write(v)] if v["method"] == "thread/start")
+    );
+    assert!(answer(&mut host, 1, json!({})).is_empty());
+}
+
+#[test]
+fn only_an_unwritable_turn_returns_a_refused_steer_to_the_queue() {
+    for (reason, kind) in [
+        ("no active turn to steer", "steer_refused"),
+        ("expected active turn id a but found b", "steer_refused"),
+        ("cannot steer a compact turn", "steer_refused"),
+        ("turn already ended", "steer_refused"),
+        ("input must not be empty", "turn_failed"),
+    ] {
+        let (mut host, _) = open(json!({}));
+        write(answer(&mut host, 2, json!({"thread":{"id":"main"}})));
+        host.receive(started("main", "a"));
+        let steer = write(host.steer_message("m", "follow up"));
+        assert_eq!(
+            steer["params"],
+            json!({"threadId":"main","expectedTurnId":"a","clientUserMessageId":"m",
+                "input":[{"type":"text","text":"follow up"}]})
+        );
+        let result = host.receive(json!({"id":steer["id"],"error":{"message":reason}}));
+        assert!(matches!(&result[..], [Effect::Event(row)] if row["kind"] == kind));
+        assert_eq!(host.active(), kind == "steer_refused");
+        assert!(!host.steer_pending());
+        assert!(host.accepted_steers().is_empty());
+    }
+}
+
+#[test]
+fn thread_options_and_turn_mode_are_consistent_on_start_resume_and_fork() {
+    for (mut settings, method) in [
+        (json!({}), "thread/start"),
+        (json!({"thread_id":"main"}), "thread/resume"),
+        (json!({"fork_from":"base"}), "thread/fork"),
+    ] {
+        settings["model"] = json!("synthetic");
+        settings["cwd"] = json!("work");
+        settings["verbosity"] = json!("low");
+        settings["reasoning_effort"] = json!("high");
+        let (mut host, request) = open(settings);
+        let args = &request["params"];
+        assert_eq!(request["method"], method);
+        assert_eq!(args["config"]["features.memories"], false);
+        assert_eq!(args["config"]["model_verbosity"], "low");
+        assert_eq!(args["config"]["model_reasoning_effort"], "high");
+        assert_eq!(args["model"], "synthetic");
+        assert_eq!(args["cwd"], "work");
+        assert_eq!(
+            args.get("excludeTurns").is_some(),
+            method == "thread/resume"
+        );
+        let start = write(answer(&mut host, 2, json!({"thread":{"id":"main"}})));
+        assert_eq!(start["method"], "turn/start");
+        let turn = &start["params"];
+        assert_eq!(turn["threadId"], "main");
+        assert_eq!(turn["input"], json!([{"type":"text","text":"hello"}]));
+        assert_eq!(turn["cwd"], args["cwd"]);
+        assert_eq!(turn["model"], args["model"]);
+        assert_eq!(turn["effort"], "high");
+        assert_eq!(turn["summary"], "auto");
+        assert_eq!(turn["approvalPolicy"], args["approvalPolicy"]);
+        assert_eq!(turn["approvalsReviewer"], "user");
+        assert_eq!(
+            turn["collaborationMode"],
+            json!({"mode":"default","settings":{"model":"synthetic","reasoning_effort":"high"}})
+        );
+    }
+    let (mut host, request) = open(json!({"effort":""}));
+    let config = &request["params"]["config"];
+    assert!(config.get("model_verbosity").is_none());
+    assert!(config.get("model_reasoning_effort").is_none());
+    let start = write(answer(&mut host, 2, json!({"thread":{"id":"main"}})));
+    for key in ["model", "effort", "collaborationMode", "cwd"] {
+        assert!(start["params"].get(key).is_none());
+    }
+}
+
+#[test]
+fn only_the_first_valid_parent_turn_announces_the_thread() {
+    for settings in [json!({}), json!({"thread_id":"old"})] {
+        let (mut host, _) = open(settings);
+        let thread = json!({"id":"main"});
+        write(answer(&mut host, 2, json!({"thread":thread})));
+        assert!(!host.confirmed());
+        let notice = json!({"method":"thread/started","params":{"thread":thread}});
+        assert!(host.receive(notice).is_empty());
+        let child = json!({"id":"child","source":{"subAgent":{
+            "thread_spawn":{"parent_thread_id":"main"}}}});
+        host.receive(json!({"method":"thread/started","params":{"thread":child}}));
+        assert!(host.receive(started("child", "other")).is_empty());
+        assert!(host.receive(started("main", " ")).is_empty());
+        assert!(host.receive(started("elsewhere", "first")).is_empty());
+        assert!(answer(&mut host, 3, json!({"turn":{"id":"first"}})).is_empty());
+        assert!(!host.confirmed());
+        assert_eq!(
+            host.receive(started("main", "first")),
+            [
+                event(
+                    "status",
+                    Some("main"),
+                    Some("first"),
+                    json!({"state":"active","tool_events":true})
+                ),
+                event(
+                    "thread_confirmed",
+                    Some("main"),
+                    Some("first"),
+                    json!({"session_id":"main"})
+                )
+            ]
+        );
+        assert!(host.confirmed());
+        finish(&mut host, "first");
+        write(host.begin("again"));
+        let next = host.receive(started("main", "second"));
+        assert!(matches!(&next[..], [Effect::Event(v)] if v["kind"] == "status"));
+        assert!(answer(&mut host, 4, json!({"turn":{"id":"second"}})).is_empty());
+    }
+}
+
+#[test]
+fn explicit_skill_inputs_are_counted_once_per_item_and_only_by_name() {
+    let (mut host, _) = open(json!({}));
+    write(answer(&mut host, 2, json!({"thread":{"id":"main"}})));
+    host.receive(started("main", "first"));
+    let selected = json!({"type":"userMessage","id":"u1","clientId":"input-1","content":[
+        {"type":"text","text":"$other"},
+        {"type":"mention","name":"mention"},
+        {"type":"skill","name":"../oops"},
+        {"type":"skill","name":"Upper"},
+        {"type":"skill","name":"a".repeat(81)},
+        {"type":"skill","name":"brief","path":"synthetic/secret-folder/SKILL.md"},
+        {"type":"skill","name":"brief"}
+    ]});
+    let item = |method: &str, thread: &str, input: &Value| json!({"method":method,"params":{"threadId":thread,"turnId":"first","item":input}});
+    let child = json!({"id":"child","parentThreadId":"main"});
+    host.receive(json!({"method":"thread/started","params":{"thread":child}}));
+    assert!(
+        host.receive(item("item/started", "child", &selected))
+            .is_empty()
+    );
+    assert!(!host.input_recorded("input-1"));
+    let read = json!({"type":"commandExecution","id":"read","command":"cat docs/SKILL.md"});
+    let events = host.receive(item("item/started", "main", &read));
+    assert!(matches!(&events[..], [Effect::Event(v)] if v["tool"] == "shell"));
+    assert_eq!(
+        host.receive(item("item/started", "main", &selected)),
+        [
+            Effect::Event(json!({"kind":"tool","thread_id":"main","turn_id":"first",
+                "tool":"Skill","item_id":"skill:u1:brief","parent_id":null,
+                "status":"started","summary":"","skill":"brief"})),
+            Effect::Event(json!({"kind":"tool","thread_id":"main","turn_id":"first",
+                "tool":"Skill","item_id":"skill:u1:brief","parent_id":null,"status":"completed"}))
+        ]
+    );
+    assert!(host.input_recorded("input-1"));
+    assert!(
+        host.receive(item("item/completed", "main", &selected))
+            .is_empty()
+    );
+    let mut another = selected;
+    another["id"] = json!("");
+    assert!(
+        host.receive(item("item/completed", "main", &another))
+            .is_empty()
+    );
+    another["id"] = json!("u2");
+    assert_eq!(
+        host.receive(item("item/completed", "main", &another)).len(),
+        2
+    );
+}
+
+fn roots(id: u64, paths: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":"skills/extraRoots/set","id":id,"params":{"extraRoots":paths}})
+}
+
+#[test]
+fn staged_company_directory_goes_only_to_the_root_request() {
+    let stage = std::path::Path::new("fixture-state/skill-sessions/staged");
+    let mut settings = json!({});
+    crate::services::configure_skills(&mut settings, stage);
+    crate::services::configure_skills(&mut settings, stage);
+    let (mut host, root) = open(settings);
+    assert_eq!(root, roots(2, json!([stage.join(".claude/skills")])));
+    let params = write(answer(&mut host, 2, json!({})));
+    assert!(!params.to_string().contains("skill-sessions"));
+    assert!(!host.args().join(" ").contains("skill-sessions"));
+}
+
+fn with_skills() -> Adapter {
+    let (mut host, request) = open(json!({"skill_roots":["first-folder"]}));
+    assert_eq!(request, roots(2, json!(["first-folder"])));
+    let thread = write(answer(&mut host, 2, json!({})));
+    assert_eq!(thread["method"], "thread/start");
+    assert!(!thread.to_string().contains("first-folder"));
+    let start = write(answer(&mut host, 3, json!({"thread":{"id":"main"}})));
+    assert_eq!(start["method"], "turn/start");
+    assert!(!start.to_string().contains("first-folder"));
+    host.receive(started("main", "one"));
+    finish(&mut host, "one");
+    host
+}
+
+#[test]
+fn warm_root_changes_and_removal_precede_the_next_input() {
+    let mut host = with_skills();
+    host.refresh_codex_skills(&json!({"skill_roots":["first-folder"]}));
+    assert_eq!(write(host.begin("same"))["method"], "turn/start");
+    host.receive(started("main", "two"));
+    finish(&mut host, "two");
+
+    for (request, turn, paths) in [
+        (6, "three", json!(["second-folder"])),
+        (8, "four", json!([])),
+    ] {
+        host.refresh_codex_skills(&json!({"skill_roots":paths}));
+        assert_eq!(write(host.begin(turn)), roots(request, paths));
+        assert!(host.opening());
+        assert!(answer(&mut host, request - 1, json!({})).is_empty());
+        assert!(host.receive(started("main", "premature")).is_empty());
+        assert!(host.turn_id().is_none());
+        let next = write(answer(&mut host, request, json!({})));
+        assert!(!host.opening());
+        assert_eq!(next["method"], "turn/start");
+        assert_eq!(next["params"]["input"][0]["text"], turn);
+        host.receive(started("main", turn));
+        finish(&mut host, turn);
+    }
+    host.refresh_codex_skills(&json!({}));
+    assert_eq!(write(host.begin("still empty"))["method"], "turn/start");
+}
+
+#[test]
+fn refused_initial_roots_are_optional_but_stale_roots_block_the_prompt() {
+    let (mut cold, _) = open(json!({"skill_roots":["optional"]}));
+    let declined = json!({"id":2,"error":{"message":"method unavailable"}});
+    assert_eq!(write(cold.receive(declined))["method"], "thread/start");
+    write(answer(&mut cold, 3, json!({"thread":{"id":"main"}})));
+    cold.receive(started("main", "one"));
+    finish(&mut cold, "one");
+    assert_eq!(write(cold.begin("retry")), roots(5, json!(["optional"])));
+
+    for (settings, reply) in [
+        (json!({}), json!({"id":5,"error":{"message":"refused"}})),
+        (json!({"skill_roots":["other"]}), json!({"id":5})),
+    ] {
+        let mut warm = with_skills();
+        warm.refresh_codex_skills(&settings);
+        assert_eq!(
+            write(warm.begin("withheld"))["method"],
+            "skills/extraRoots/set"
+        );
+        let batch = warm.receive(reply);
+        assert!(matches!(&batch[..], [Effect::Event(v)] if v["kind"] == "turn_failed"));
+        assert!(!warm.active());
+        assert!(warm.opening());
+        assert!(answer(&mut warm, 5, json!({})).is_empty());
+    }
+}

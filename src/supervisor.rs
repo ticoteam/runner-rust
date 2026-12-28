@@ -986,7 +986,9 @@ impl Supervisor {
                     sync |= hint.channels.contains(&"sync");
                     force |= hint.channels.contains(&"heartbeat");
                     if hint.channels.iter().any(|c|*c!="claim"){heartbeat=Instant::now();}
-                    if let Some(release)=hint.data["release"].as_str(){self.update.hint(release)?;}
+                    if let Some(release)=hint.data["release"].as_str(){
+                        self.update.observe(&self.engine.hub,release).await?;
+                    }
                     for active in self.active.values(){if hint.wakes_turn(&active.lane.bot){active.wake.notify_one();}}
                 },
             }

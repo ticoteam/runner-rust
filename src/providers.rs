@@ -240,7 +240,7 @@ impl Adapter {
         let before = self.out.len();
         match self.runtime {
             Runtime::Pi => self.pi_steer(&text),
-            Runtime::Claude => self.claude_input(&text, true),
+            Runtime::Claude => self.claude_input(&text, false),
             _ => (),
         }
         if self.out.len() > before
@@ -255,6 +255,7 @@ impl Adapter {
 
     pub(crate) fn opening(&self) -> bool {
         matches!(self.runtime, Runtime::Codex | Runtime::Antigravity) && !self.connected
+            || self.codex_setting_roots()
     }
 
     pub fn active(&self) -> bool {

@@ -7,12 +7,45 @@ pub(super) struct Stream {
     tools: HashMap<String, Call>,
     thought_at: Option<Instant>,
     progress: Option<Progress>,
-    tasks: HashSet<String>,
-    follow_up: bool,
-    awaiting_echo: Option<String>,
+    calls_by_task: HashMap<String, String>,
+    background: bool,
+    answered: Option<Answer>,
+    sent: Vec<String>,
+    unread: HashSet<String>,
+    echo_by: Option<Instant>,
+    read_by: Option<Instant>,
+    limit_by: Option<Instant>,
     last_message: Option<(String, String)>,
     rejected: bool,
     usage: Usage,
+}
+
+struct Answer {
+    text: Option<String>,
+    stop_reason: Value,
+}
+
+const READ_WAIT: Duration = Duration::from_secs(120);
+const LIMIT_WAIT: Duration = Duration::from_secs(20);
+
+impl Stream {
+    fn replay(&mut self, frame: &Value) -> bool {
+        let uuid = string(&frame["uuid"]);
+        let known = self.sent.iter().any(|key| key == uuid);
+        if !known && frame["isReplay"] != true {
+            return false;
+        }
+        if known {
+            self.unread.remove(uuid);
+        } else if let Some(key) = self.sent.iter().find(|key| self.unread.contains(*key)) {
+            // Older CLIs can replay a different UUID or omit it entirely.
+            self.unread.remove(key);
+        }
+        if self.unread.is_empty() {
+            self.read_by = None;
+        }
+        true
+    }
 }
 
 struct Call {
@@ -390,6 +423,9 @@ impl Adapter {
             };
         }
         self.emit("status", status);
+        if self.connected {
+            self.turn.claude.echo_by = Some(Instant::now() + READ_WAIT);
+        }
         self.claude_input(prompt, false);
         self.connected = true;
     }
@@ -399,35 +435,70 @@ impl Adapter {
     }
 
     pub(super) fn claude_input(&mut self, prompt: &str, steer: bool) {
+        if self.turn.claude.limit_by.is_some() {
+            return;
+        }
         let mut frame = Self::claude_message(prompt);
         if steer {
+            let mut agents: Vec<_> = self
+                .turn
+                .claude
+                .tools
+                .iter()
+                .filter(|(_, call)| {
+                    call.fields["subagent"].is_object()
+                        && call.fields["parent_id"].is_null()
+                        && call.fields["background"] != true
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            agents.sort_unstable();
+            for key in agents {
+                self.write(json!({"type":"control_request","request_id":id(),
+                    "request":{"subtype":"background_tasks","tool_use_id":key}}));
+            }
             frame["priority"] = json!("next");
-        } else if self.connected {
-            self.turn.claude.awaiting_echo = frame["uuid"].as_str().map(str::to_owned);
         }
+        let uuid = string(&frame["uuid"]).to_owned();
+        let state = &mut self.turn.claude;
+        state.answered = None;
+        state.unread.insert(uuid.clone());
+        state.sent.push(uuid);
         self.write(frame);
     }
 
     pub(super) fn claude_receive(&mut self, frame: &Value) {
-        if let Some(expected) = &self.turn.claude.awaiting_echo {
-            if frame["type"] != "user" || frame["uuid"].as_str() != Some(expected.as_str()) {
+        let parent = frame["parent_tool_use_id"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let main = parent.is_none();
+        let state = &mut self.turn.claude;
+        if state.read_by.is_some() {
+            state.read_by = Some(Instant::now() + READ_WAIT);
+        }
+        if state.echo_by.is_some() && self.turn.interrupt.is_none() {
+            if !main || frame["type"] != "user" || frame["uuid"] != state.sent[0] {
                 return;
             }
-            self.turn.claude.awaiting_echo = None;
+            state.echo_by = None;
+        }
+        if main && frame["type"] == "user" && state.replay(frame) {
+            return;
         }
         if self.goal_event(frame) {
             return;
         }
         self.turn.claude.usage.record(frame);
-        let parent = frame["parent_tool_use_id"]
-            .as_str()
-            .filter(|s| !s.is_empty());
-        let main = parent.is_none();
         let msg = &frame["message"];
         match string(&frame["type"]) {
             "system" if main && frame["subtype"] == "compact_boundary" => self.compacted(),
-            "system" => self.claude_system(frame),
-            "stream_event" => self.claude_stream(&frame["event"], parent),
+            "system" => self.claude_system(frame, main),
+            "stream_event" => {
+                if main {
+                    self.turn.claude.limit_by = None;
+                }
+                self.claude_stream(&frame["event"], parent);
+            }
             "assistant" => {
                 let blocks = list(&msg["content"]);
                 for block in blocks {
@@ -465,9 +536,16 @@ impl Adapter {
                     if start > 0 {
                         self.turn.reply.clear();
                     }
-                    if frame["error"] == "rate_limit" || frame["api_error"] == "usage_limit_reached"
-                    {
+                    let error = string(&frame["error"]);
+                    if error == "rate_limit" || frame["api_error"] == "usage_limit_reached" {
                         self.claude_limits(&frame["api_error_params"]["rate_limit_info"]);
+                    }
+                    let notice = matches!(error, "rate_limit" | "billing_error")
+                        || frame["api_error"] == "usage_limit_reached"
+                        || ((!error.is_empty() || msg["model"] == "<synthetic>")
+                            && is_limit(&text));
+                    self.turn.claude.limit_by = notice.then(|| Instant::now() + LIMIT_WAIT);
+                    if notice {
                         self.turn.claude.rejected = true;
                     }
                     if !text.is_empty() {
@@ -482,7 +560,7 @@ impl Adapter {
                             }
                             self.emit("message", fields);
                         }
-                        if !frame["error"].is_null() {
+                        if notice || !error.is_empty() {
                             self.turn.error = Some(failure(&text));
                         }
                     }
@@ -490,25 +568,33 @@ impl Adapter {
             }
             "user" => {
                 let result = &frame["tool_use_result"];
-                for b in list(&msg["content"])
+                let results = list(&msg["content"])
                     .iter()
-                    .filter(|b| b["type"] == "tool_result")
-                {
+                    .filter(|b| b["type"] == "tool_result");
+                let launched = results.clone().count() == 1
+                    && (result["status"] == "async_launched"
+                        || result["backgroundTaskId"].is_string());
+                for b in results {
                     let key = string(&b["tool_use_id"]);
-                    if result["status"] == "async_launched"
-                        || result["backgroundTaskId"].is_string()
-                    {
+                    let failed = b["is_error"] == true || result["interrupted"] == true;
+                    if launched && !failed {
                         self.background_tool(key);
-                    } else {
-                        let failed = b["is_error"] == true || result["interrupted"] == true;
+                    } else if self
+                        .turn
+                        .claude
+                        .tools
+                        .get(key)
+                        .is_some_and(|call| call.fields["background"] != true)
+                    {
                         self.end_tool(key, if failed { "failed" } else { "completed" }, result);
                     }
                 }
             }
-            "rate_limit_event" => self.claude_limits(&frame["rate_limit_info"]),
+            "rate_limit_event" if main => self.claude_limits(&frame["rate_limit_info"]),
             "result" if main => self.claude_result(frame),
             "control_response"
-                if self.turn.interrupt.is_some()
+                if main
+                    && self.turn.interrupt.is_some()
                     && frame["response"]["request_id"].as_str()
                         == self.turn.interrupt.as_deref() =>
             {
@@ -582,36 +668,54 @@ impl Adapter {
         }
     }
 
-    fn claude_system(&mut self, frame: &Value) {
+    fn claude_system(&mut self, frame: &Value, main: bool) {
         let key = string(&frame["tool_use_id"]);
+        let task = string(&frame["task_id"]);
         match string(&frame["subtype"]) {
-            "init" => {
+            "init" if main => {
                 if let Some(sid) = frame["session_id"].as_str().filter(|sid| !sid.is_empty()) {
                     self.thread = Some(sid.to_owned());
                     self.confirmed = true;
                     self.emit("thread_confirmed", json!({"session_id":sid}));
                 }
-                self.turn.claude.follow_up = false;
             }
-            "background_tasks_changed" => {
-                self.turn.claude.tasks = list(&frame["tasks"])
+            "background_tasks_changed" if main => {
+                // Only this snapshot determines whether the session is busy.
+                // A notification ends one call and can precede its removal.
+                self.turn.claude.background = list(&frame["tasks"])
                     .iter()
-                    .filter(|task| task["ambient"] != true && task["awaited"] != true)
-                    .map(|task| string(&task["task_id"]).to_owned())
-                    .collect();
+                    .any(|task| task["ambient"] != true && task["awaited"] != true);
+                self.claude_finish_ready();
             }
-            "task_started" if frame["is_backgrounded"] == true => {
-                self.turn
-                    .claude
-                    .tasks
-                    .insert(string(&frame["task_id"]).to_owned());
-                self.background_tool(key);
+            "task_started" => {
+                if !task.is_empty() && !key.is_empty() {
+                    self.turn
+                        .claude
+                        .calls_by_task
+                        .insert(task.into(), key.into());
+                }
+                if frame["is_backgrounded"] == true {
+                    self.background_tool(key);
+                }
+            }
+            "task_updated" if frame["patch"]["is_backgrounded"] == true => {
+                if let Some(call) = self.turn.claude.calls_by_task.get(task).cloned() {
+                    self.background_tool(&call);
+                }
             }
             "task_notification" => {
-                if self.turn.claude.tasks.remove(string(&frame["task_id"])) {
-                    self.turn.claude.follow_up = true;
-                }
-                self.end_tool(key, string(&frame["status"]), &frame["usage"]);
+                let call = self.turn.claude.calls_by_task.remove(task);
+                let key = if key.is_empty() {
+                    call.as_deref().unwrap_or_default()
+                } else {
+                    key
+                };
+                let status = match string(&frame["status"]) {
+                    "completed" => "completed",
+                    "error" | "failed" => "failed",
+                    _ => "interrupted",
+                };
+                self.end_tool(key, status, &frame["usage"]);
             }
             _ => {}
         }
@@ -736,9 +840,16 @@ impl Adapter {
         if info["status"] == "rejected"
             && info["isUsingOverage"] != true
             && info["overageInUse"] != true
-            && !string(&info["overageStatus"]).starts_with("allowed")
+            && !matches!(
+                string(&info["overageStatus"]),
+                "allowed" | "allowed_warning"
+            )
         {
             self.turn.claude.rejected = true;
+            self.turn
+                .claude
+                .limit_by
+                .get_or_insert_with(|| Instant::now() + LIMIT_WAIT);
         }
         for (window, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
             let named = info["rateLimitType"] == window;
@@ -758,7 +869,22 @@ impl Adapter {
     }
 
     fn claude_result(&mut self, result: &Value) {
-        self.turn.claude.usage.bill(result, &mut self.claude_meter);
+        let state = &mut self.turn.claude;
+        let first = &state.sent[0];
+        // On resume Claude can report a previous task's exit before reading
+        // the new prompt. Its zero-turn success belongs to neither this reply
+        // nor this turn's meter. An early error is still authoritative.
+        if self.turn.interrupt.is_none()
+            && state.unread.contains(first)
+            && result["subtype"] == "success"
+            && result["is_error"] != true
+            && result["num_turns"] == 0
+            && string(&result["result"]).is_empty()
+        {
+            return;
+        }
+        state.unread.remove(first);
+        state.usage.bill(result, &mut self.claude_meter);
         if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
             let error = result["result"]
                 .as_str()
@@ -779,25 +905,85 @@ impl Adapter {
             }
             self.turn.error = Some(fields);
         } else if self.turn.interrupt.is_none() {
-            if !self.turn.claude.tasks.is_empty() || self.turn.claude.follow_up {
+            self.turn.error = None;
+            if !state.unread.is_empty() {
+                state.read_by = Some(Instant::now() + READ_WAIT);
                 return;
             }
-            self.turn.error = None;
-            if let Some(text) = result["result"].as_str().filter(|s| !s.is_empty()) {
-                self.turn.reply = text.to_owned();
-            }
+            state.answered = Some(Answer {
+                text: result["result"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+                stop_reason: result["stop_reason"].clone(),
+            });
+            self.claude_finish_ready();
+            return;
         }
-        self.claude_settle(Some(result));
+        self.claude_settle(None);
+    }
+
+    fn claude_finish_ready(&mut self) {
+        let state = &mut self.turn.claude;
+        if !state.background
+            && self.turn.interrupt.is_none()
+            && let Some(answer) = state.answered.take()
+        {
+            if let Some(text) = answer.text {
+                self.turn.reply = text;
+            }
+            self.claude_settle(Some(answer.stop_reason));
+        }
+    }
+
+    pub(crate) fn claude_deadline(&self) -> Option<Instant> {
+        if self.runtime != Runtime::Claude || !self.active() || self.turn.interrupt.is_some() {
+            return None;
+        }
+        let state = &self.turn.claude;
+        [state.echo_by, state.read_by, state.limit_by]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    pub(crate) fn claude_timeout(&mut self) -> Vec<Effect> {
+        let state = &self.turn.claude;
+        let due = self.claude_deadline();
+        if due.is_some() && due == state.echo_by {
+            self.turn.error = Some(failure("Claude did not echo the prompt within 120 s"));
+        } else if due.is_some() && due == state.read_by {
+            self.emit(
+                "diagnostic",
+                json!({"end_reason":"Timeout: follow-up read limit (120 seconds)"}),
+            );
+            self.turn.error = Some(failure(
+                "Claude did not read a follow-up message within 120 s; it was not applied",
+            ));
+        }
+        self.exit(-1, "")
     }
 
     pub(super) fn claude_exit(&mut self) {
         if self.turn.error.is_none() && self.turn.claude.rejected {
             self.turn.error = Some(failure("Claude usage limit reached"));
+        } else if self.turn.error.is_none()
+            && self
+                .turn
+                .claude
+                .sent
+                .iter()
+                .skip(1)
+                .any(|key| self.turn.claude.unread.contains(key))
+        {
+            self.turn.error = Some(failure(
+                "Claude exited before reading a follow-up message; it was not applied",
+            ));
         }
         self.claude_settle(None);
     }
 
-    fn claude_settle(&mut self, result: Option<&Value>) {
+    fn claude_settle(&mut self, stop_reason: Option<Value>) {
         if let Some(usage) = self.turn.claude.usage.event() {
             self.emit("tokens", usage);
         }
@@ -821,9 +1007,88 @@ impl Adapter {
                         || message.contains("unexpected status 401"))
             );
             self.fail(error);
-        } else if let Some(result) = result {
+        } else if let Some(stop) = stop_reason {
             self.answer();
-            self.finish(json!({"status":"completed","stop_reason":result["stop_reason"]}));
+            self.finish(json!({"status":"completed","stop_reason":stop}));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{advance, sleep_until};
+
+    fn row<'a>(effects: &'a [Effect], kind: &str) -> &'a Value {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Event(event) if event["kind"] == kind => Some(event),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unread_timeout_starts_at_result_and_extends_on_output() {
+        let mut a = Adapter::new("claude", json!({})).unwrap();
+        a.begin("first");
+        a.steer("follow-up");
+        assert_eq!(a.claude_deadline(), None);
+        a.receive(json!({"type":"result","result":"first"}));
+        let start = Instant::now();
+        assert_eq!(a.claude_deadline(), Some(start + Duration::from_secs(120)));
+        advance(Duration::from_secs(119)).await;
+        a.receive(json!({"type":"system","subtype":"status"}));
+        sleep_until(a.claude_deadline().unwrap()).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(239));
+        let effects = a.claude_timeout();
+        assert!(row(&effects, "diagnostic")["end_reason"].is_string());
+        assert_eq!(row(&effects, "turn_failed")["limit"], false);
+        assert_eq!(a.claude_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_is_bounded_and_an_interrupt_cancels_the_deadline() {
+        for stop in [true, false] {
+            let mut a = Adapter::new("claude", json!({})).unwrap();
+            a.begin("question");
+            a.receive(json!({"type":"rate_limit_event","rate_limit_info":{
+                "status":"rejected","overageStatus":"allowed_warning"}}));
+            assert_eq!(a.claude_deadline(), None);
+            let start = Instant::now();
+            let event = json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}});
+            a.receive(event.clone());
+            assert!(a.steer("blocked").is_empty());
+            advance(Duration::from_secs(15)).await;
+            a.receive(event);
+            if stop {
+                a.interrupt();
+                assert_eq!(a.claude_deadline(), None);
+            } else {
+                sleep_until(a.claude_deadline().unwrap()).await;
+                assert_eq!(start.elapsed(), Duration::from_secs(20));
+                assert_eq!(row(&a.claude_timeout(), "turn_failed")["limit"], true);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_output_cannot_extend_a_warm_prompt_deadline() {
+        let mut a = Adapter::new("claude", json!({})).unwrap();
+        a.begin("first");
+        a.receive(json!({"type":"result","result":"done"}));
+        let start = Instant::now();
+        a.begin("second");
+        advance(Duration::from_secs(100)).await;
+        assert!(
+            a.receive(json!({"type":"result","result":"old"}))
+                .is_empty()
+        );
+        sleep_until(a.claude_deadline().unwrap()).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
+        let effects = a.claude_timeout();
+        assert_eq!(row(&effects, "turn_failed")["limit"], false);
+        assert!(!a.active());
     }
 }

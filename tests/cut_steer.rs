@@ -9,7 +9,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response, Sse, sse::Event},
-    routing::get,
+    routing::{get, post},
 };
 use futures_util::stream;
 use rusqlite::{Connection, OpenFlags};
@@ -32,6 +32,7 @@ use tokio::{
 enum Cut {
     StopTwice,
     Drain,
+    Update,
 }
 
 #[derive(Default)]
@@ -42,6 +43,10 @@ struct Hub {
     cutoffs: usize,
     starts: usize,
     polls: usize,
+    update: bool,
+    withheld: Option<tokio::time::Instant>,
+    completed_at: Option<tokio::time::Instant>,
+    updates: usize,
     acks: Vec<String>,
     first_ack_status: Option<StatusCode>,
     captures: Vec<Value>,
@@ -51,15 +56,39 @@ struct Hub {
 type Shared = Arc<Mutex<Hub>>;
 
 async fn events(State(shared): State<Shared>) -> Response {
-    let capacity = shared.lock().unwrap().capacity.clone();
-    let hints = stream::unfold(capacity, |wake| async move {
+    let (capacity, update) = {
+        let hub = shared.lock().unwrap();
+        (hub.capacity.clone(), hub.update)
+    };
+    let hints = stream::unfold(capacity, move |wake| async move {
         wake.notified().await;
-        let hint = Event::default()
-            .event("runner")
-            .data(r#"{"kind":"capacity"}"#);
+        let hint = if update {
+            Event::default()
+                .event("ready")
+                .data(r#"{"seq":1,"release":"next"}"#)
+        } else {
+            Event::default()
+                .event("runner")
+                .data(r#"{"kind":"capacity"}"#)
+        };
         Some((Ok::<_, Infallible>(hint), wake))
     });
     Sse::new(hints).into_response()
+}
+
+async fn inputs(State(shared): State<Shared>) -> Json<Value> {
+    {
+        let mut hub = shared.lock().unwrap();
+        hub.polls += 1;
+        if !hub.update || hub.polls == 1 {
+            return Json(
+                json!({"messages":[{"id":"m-late","body":"Include July.","from_actor":"human:test"}]}),
+            );
+        }
+        assert!(hub.withheld.replace(tokio::time::Instant::now()).is_none());
+    }
+    // Leave the second read unanswered even during interruption.
+    std::future::pending().await
 }
 
 async fn serve(
@@ -70,6 +99,9 @@ async fn serve(
 ) -> Response {
     let mut hub = shared.lock().unwrap();
     let data = match uri.path() {
+        "/api/v2/runners/desired" if hub.update => {
+            json!({"features":{"runner_drain":true,"planned_drain":true}})
+        }
         "/api/v2/runners/desired" => json!({}),
         "/api/v2/runners/assignments" => json!([{"bot":"ops","config":{"runtime":"codex"}}]),
         "/api/v2/runners/heartbeat" if hub.drain => {
@@ -84,9 +116,14 @@ async fn serve(
             json!({"started":true})
         }
         "/api/v2/attempts/a-cut/renew" => json!({"lease_seconds":120}),
-        "/api/v2/attempts/a-cut/inputs" => {
-            hub.polls += 1;
-            json!({"messages":[{"id":"m-late","body":"Include July.","from_actor":"human:test"}]})
+        "/api/v2/synthetic/update" => {
+            assert_eq!(hub.completions.len(), 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"release":"next"})
+            );
+            hub.updates += 1;
+            json!({"accepted":true})
         }
         "/api/v2/attempts/a-cut/inputs/m-late/ack" => {
             hub.acks
@@ -107,6 +144,7 @@ async fn serve(
             json!({})
         }
         "/api/v2/attempts/a-cut/complete" => {
+            hub.completed_at = Some(tokio::time::Instant::now());
             hub.completions
                 .push(serde_json::from_slice(&bytes).unwrap());
             json!({"accepted":true})
@@ -140,7 +178,7 @@ async fn cut_after_steer(child: &mut Child, hub: &Shared, path: &Path, cut: Cut)
             let seen = hub.lock().unwrap();
             ensure!(seen.completions.is_empty(), "turn ended before the cut");
             ensure!(seen.acks.is_empty(), "input acknowledged before the cut");
-            seen.polls > 0
+            seen.polls > 0 && (cut != Cut::Update || seen.withheld.is_some())
         };
         if polling && input_phase(&reader(path)?)? == "steered" {
             break;
@@ -159,6 +197,7 @@ async fn cut_after_steer(child: &mut Child, hub: &Shared, path: &Path, cut: Cut)
                 }
             }
         }
+        Cut::Update => hub.lock().unwrap().capacity.notify_one(),
         Cut::Drain => {
             let mut seen = hub.lock().unwrap();
             seen.drain = true;
@@ -210,7 +249,7 @@ async fn exercise(case: &str, cut: Cut, first_ack_status: Option<StatusCode>) ->
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let config = root.path().join("runner.json");
-    let settings = json!({"synthetic":true,"capacity":1,"url":url});
+    let settings = json!({"synthetic":true,"capacity":1,"url":url,"integrations":{"follow":{"drain_timeout_seconds":1}}});
     std::fs::write(&config, settings.to_string())?;
     let attempt = json!({
         "id":"a-cut","job_id":"j-cut","bot":"ops","lane":"task","lease_seconds":120,
@@ -220,11 +259,13 @@ async fn exercise(case: &str, cut: Cut, first_ack_status: Option<StatusCode>) ->
     });
     let shared = Arc::new(Mutex::new(Hub {
         attempt: Some(attempt),
+        update: cut == Cut::Update,
         first_ack_status,
         ..Hub::default()
     }));
     let app = Router::new()
         .route("/api/v2/runners/me/events", get(events))
+        .route("/api/v2/attempts/a-cut/inputs", post(inputs))
         .fallback(serve)
         .with_state(shared.clone());
     let mut child = Command::new(env!("CARGO_BIN_EXE_tico-runner"))
@@ -255,6 +296,16 @@ async fn exercise(case: &str, cut: Cut, first_ack_status: Option<StatusCode>) ->
     let completion: Value = serde_json::from_str(&stored)?;
     let hub = shared.lock().unwrap();
     assert_eq!(hub.cutoffs, usize::from(cut == Cut::Drain));
+    if cut == Cut::Update {
+        assert_eq!(hub.updates, 1);
+        assert_eq!(hub.polls, 2);
+        let elapsed =
+            hub.completed_at.context("no completion")? - hub.withheld.context("no held poll")?;
+        assert!(
+            (Duration::from_millis(950)..Duration::from_secs(5)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
     assert_eq!(hub.starts, 1);
     assert!(hub.polls > 0);
     assert_eq!(hub.completions.len(), 1);
@@ -304,6 +355,16 @@ async fn late_record_during_either_cut_acks_once_without_resteering() -> Result<
         exercise("cut-late", cut, None)
             .await
             .with_context(|| format!("{cut:?}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unanswered_second_poll_preserves_the_accepted_steer_across_update() -> Result<()> {
+    for case in ["cut-unread", "cut-late"] {
+        exercise(case, Cut::Update, None)
+            .await
+            .with_context(|| case)?;
     }
     Ok(())
 }

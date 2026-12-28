@@ -5,6 +5,7 @@ mod grant;
 mod handoff;
 mod inputs;
 mod leases;
+mod observations;
 mod process;
 mod settlement;
 pub(crate) use settlement::{PendingCompletion, SavedResult};
@@ -312,29 +313,7 @@ impl Worker {
                         .and_then(|obj| obj.remove("kind"))
                         .context("invalid event")?;
                     let kind = kind.as_str().context("expected event name")?;
-                    if matches!(kind, "message" | "delta") {
-                        if !report.output_seen {
-                            report.output_seen = true;
-                            flight::mark(store, id, "first_output");
-                        }
-                        if !report.text_seen
-                            && (kind == "message" || event["delta_kind"] != "thought")
-                            && event["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-                        {
-                            report.text_seen = true;
-                            flight::mark(store, id, "first_text");
-                        }
-                    }
-                    if kind == "tokens" {
-                        report.meter.record(&event);
-                        // Providers can repeat a cumulative observation. Keep
-                        // the latest sample, without billing it twice.
-                        report.tokens_in = event["input"].as_u64().or(report.tokens_in);
-                        report.tokens_out = event["output"].as_u64().or(report.tokens_out);
-                        if let Some(requests) = event["usage"]["requests"].as_array() {
-                            flight::model_calls(store, id, requests.len());
-                        }
-                    }
+                    report.observe(store, id, kind, &event);
                     match kind {
                         "turn_completed" => {
                             report.provider_ended = true;
@@ -1155,11 +1134,12 @@ impl Engine {
                 && attempt["message"]["refs"]["command"].is_null()
                 && matches!(runtime, "codex" | "pi" | "claude" | "claude-code");
             let mut worker = if let Some(w) = warm.as_mut()
-                && w.skills == skill_dir
+                && (w.skills == skill_dir || (runtime == "codex" && w.adapter.confirmed()))
                 && w.plan_home.as_ref().map(|h| h.slot) == account.antigravity_slot
                 && w.child.try_wait()?.is_none()
             {
                 w.adapter.refresh_pi_effort(&settings);
+                w.adapter.refresh_codex_skills(&settings);
                 reused = true;
                 warm.take().unwrap()
             } else {
@@ -1824,7 +1804,12 @@ impl Engine {
                 effects = Vec::new();
                 continue;
             }
+            let claude_due = worker.adapter.claude_deadline();
             effects = tokio::select! {
+                _=async{if let Some(at)=claude_due{sleep_until(at).await}},if grace.is_none() && claude_due.is_some()=>{
+                    let _=worker.child.kill().await;
+                    worker.adapter.claude_timeout()
+                },
                 _=inbox.timeout(),if grace.is_none() && worker.adapter.steer_pending()=>{
                     let _=worker.child.kill().await;
                     worker.adapter.exit(-1,"Provider steer response timed out")

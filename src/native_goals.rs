@@ -615,7 +615,8 @@ mod drain_tests {
 
     #[tokio::test]
     async fn only_an_established_running_goal_survives_a_drain() -> Result<()> {
-        let hub = Hub::new("http://127.0.0.1:1")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hub = Hub::new(&format!("http://{}", listener.local_addr()?))?;
         let attempt = json!({"task":{"goal":{"goal_id":"g"}},
             "chat_goal":{"id":"g","updated_at":"one","status":"active","objective":"Report"}});
         for cut in ["pending", "refused", "waiting", "between", "met"] {
@@ -649,6 +650,8 @@ mod drain_tests {
                 continue;
             }
             adapter.receive(json!({"id":request["id"],"result":{"turn":{"id":"a"}}}));
+            adapter.receive(json!({"method":"turn/started",
+                "params":{"threadId":"thread","turn":{"id":"a"}}}));
             if cut == "met" {
                 adapter.receive(json!({"method":"thread/goal/updated",
                     "params":{"threadId":"thread","goal":{"status":"complete"}}}));

@@ -449,6 +449,37 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("claude" | "claude-code", "user") => {
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                if case == "claude-background" {
+                    if frame["priority"].is_null() {
+                        send(
+                            json!({"type":"assistant","message":{"id":"launch","content":[
+                            {"type":"tool_use","id":"agent","name":"Agent",
+                            "input":{"run_in_background":true}}]}}),
+                        )?;
+                        send(
+                            json!({"type":"system","subtype":"task_started","task_id":"job",
+                            "tool_use_id":"agent","is_backgrounded":true}),
+                        )?;
+                        send(json!({"type":"system","subtype":"background_tasks_changed",
+                            "tasks":[{"task_id":"job","task_type":"local_agent"}]}))?;
+                        send(json!({"type":"result","result":"Started.",
+                            "usage":{"input_tokens":4,"output_tokens":2}}))?;
+                    } else {
+                        anyhow::ensure!(frame["priority"] == "next");
+                        anyhow::ensure!(
+                            frame["message"]["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.ends_with("continue"))
+                        );
+                        send(json!({"type":"result","result":"Updated.",
+                            "usage":{"input_tokens":3,"output_tokens":1}}))?;
+                        send(json!({"type":"system","subtype":"task_notification",
+                            "task_id":"job","status":"completed"}))?;
+                        send(json!({"type":"system","subtype":"background_tasks_changed",
+                            "tasks":[]}))?;
+                    }
+                    continue;
+                }
                 if case == "drain-wait"
                     && !frame["message"]["content"][0]["text"]
                         .as_str()
@@ -540,6 +571,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
                 if case == "hang" {
                     continue;
+                }
+                if case == "flight-metrics" {
+                    send(
+                        json!({"type":"stream_event","event":{"type":"content_block_delta",
+                        "delta":{"type":"thinking_delta","thinking":"hidden fixture"}}}),
+                    )?;
+                    for (request, count) in [("one", 1), ("one", 2), ("two", 3), ("three", 4)] {
+                        send(
+                            json!({"type":"stream_event","event":{"type":"message_start",
+                            "message":{"id":request,"usage":{"input_tokens":count,"output_tokens":1}}}}),
+                        )?;
+                    }
                 }
                 if case == "limit" {
                     send(

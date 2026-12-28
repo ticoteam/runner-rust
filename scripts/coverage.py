@@ -1480,6 +1480,61 @@ relate("hosts/antigravity", agy_turn, "newest_rpc_error_waits_for_earlier_answer
 relate("hosts/antigravity", agy_turn, "work_or_success_commits_a_replacement_even_if_the_prior_id_was_lost",
        "a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded")
 
+relate("drive", "src/turn/observations",
+       "reply_clock_and_listed_requests_follow_provider_evidence",
+       "first_text_is_the_replys_own_words_and_model_calls_are_the_listed_requests")
+supplement("drive", "tests/flight", "the_hub_feature_and_the_local_writer_are_independent",
+           "first_text_is_the_replys_own_words_and_model_calls_are_the_listed_requests")
+
+supplement("execute/tests","tests/cut_steer",
+           "unanswered_second_poll_preserves_the_accepted_steer_across_update",
+           "a_follow_up_codex_never_read_is_reported_undelivered_however_its_turn_is_cut_off",
+           "a_follow_up_codex_records_as_its_turn_is_cut_off_is_acknowledged_not_sent_again")
+
+codex_frames = "src/providers/codex/frames"
+relate("hosts/codex", codex_frames, "server_request_ids_never_consume_the_clients_pending_response",
+       "each_server_request_gets_a_deliberate_answer",
+       "a_server_request_is_answered_on_its_own_id")
+relate("hosts/codex", codex_frames, "only_an_unwritable_turn_returns_a_refused_steer_to_the_queue",
+       "a_steer_into_a_turn_that_just_ended_is_refused_not_failed")
+relate("hosts/codex", codex_frames, "thread_options_and_turn_mode_are_consistent_on_start_resume_and_fork",
+       "a_thread_gets_the_bots_verbosity_and_none_on_default")
+relate("hosts/codex", codex_frames, "only_the_first_valid_parent_turn_announces_the_thread",
+       "a_thread_is_confirmed_by_its_first_turn_not_by_thread_start")
+relate("hosts/codex", codex_frames, "explicit_skill_inputs_are_counted_once_per_item_and_only_by_name",
+       "only_a_skill_input_item_counts_as_a_skill_use")
+relate("hosts/codex", codex_frames, "staged_company_directory_goes_only_to_the_root_request",
+       "company_skills_are_a_root_of_the_runners_own_never_codex_home")
+relate("hosts/codex", codex_frames, "warm_root_changes_and_removal_precede_the_next_input",
+       "a_turns_own_company_skills_folder_keeps_the_app_server_and_is_given_to_it")
+
+claude_tasks = "tests/claude_background"
+relate("hosts/claude", "tests/runner", "claude_reads_a_hub_follow_up_before_background_completion",
+       "a_follow_up_is_answered_while_background_work_runs")
+relate("hosts/claude", claude_tasks, "either_the_snapshot_or_the_result_can_complete_an_answer",
+       "the_turn_ends_when_its_background_work_does")
+relate("hosts/claude", claude_tasks, "a_resume_notice_cannot_answer_the_prompt_or_charge_the_turn",
+       "a_resumed_sessions_empty_result_before_the_prompt_is_not_the_answer")
+relate("hosts/claude", claude_tasks, "a_steer_moves_only_open_main_agents_and_notifications_end_them_once",
+       "a_subagent_a_steer_moved_runs_on_until_it_ends_and_keeps_its_failure")
+relate("hosts/claude", claude_tasks, "only_a_provider_notice_blocks_steers_and_model_work_reopens_input",
+       "a_steer_after_a_limit_notice_waits_for_the_next_turn")
+
+sidecar = "src/follow/races"
+relate("follow", sidecar, "late_checks_preserve_launch_and_reinstate_a_lost_restart",
+       "a_docker_restart_seen_by_a_stale_check_still_holds_claims",
+       "a_check_that_ends_after_the_update_started_leaves_it_running")
+relate("follow", sidecar, "a_timeout_cannot_cancel_a_newer_drain_or_launch",
+       "a_drain_timeout_never_clears_a_newer_pending_update")
+relate("follow", sidecar, "main_check_delays_idle_launch_and_docker_skips_busy_timeout",
+       "a_release_update_waits_for_a_check_of_main_to_end_before_it_starts")
+relate("follow", sidecar, "only_the_named_outcome_ends_a_hold_across_restart",
+       "a_docker_runner_holds_work_until_the_updater_reports_how_an_unsettled_update_ended")
+relate("follow", sidecar, "failed_save_retries_and_bad_or_unremovable_holds_stay_closed",
+       "a_docker_hold_that_cannot_be_saved_or_read_still_holds")
+relate("follow", sidecar, "no_hold_keeps_claims_open_on_unavailable_or_failed_sidecar",
+       "a_docker_runner_whose_updater_does_not_answer_keeps_claiming")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

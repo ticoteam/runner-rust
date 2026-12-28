@@ -7,6 +7,7 @@ mod watchers;
 mod workers;
 
 pub use prompts::{PromptState, goal_event, prompt, task_goal, waiting_on};
+pub(crate) use skills::valid_skill_name;
 pub use skills::{
     SkillDelivery, StagedSkills, add_skill_commands, bundle_sha, configure_skills, prepare_skills,
     skill_menu,

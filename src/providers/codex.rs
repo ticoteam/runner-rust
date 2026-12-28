@@ -1,5 +1,7 @@
 use super::*;
 
+#[cfg(test)]
+mod frames;
 mod windows;
 pub(crate) use windows::CodexPlan;
 
@@ -10,6 +12,8 @@ pub(super) struct Session {
     tokens: Option<[u64; 3]>,
     limits: CodexPlan,
     delivered: Vec<Value>,
+    skill_roots: Vec<Value>,
+    announced: bool,
     unarchived: bool,
     voice: bool,
     resumed: bool,
@@ -18,6 +22,15 @@ pub(super) struct Session {
 fn policy() -> Value {
     json!({"granular":{"mcp_elicitations":true,"request_permissions":false,
         "rules":false,"sandbox_approval":false,"skill_approval":false}})
+}
+
+fn steer_closed(message: &str) -> bool {
+    // Only a refusal that establishes the input was never written can
+    // safely hand it back to the queue for a new turn.
+    message.contains("turn already ended")
+        || message.contains("no active turn to steer")
+        || message.contains("cannot steer a compact turn")
+        || message.contains("expected active turn id")
 }
 
 fn error_fields(error: &Value, terminal: bool) -> Value {
@@ -80,6 +93,34 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
 }
 
 impl Adapter {
+    pub(crate) fn refresh_codex_skills(&mut self, settings: &Value) {
+        if self.runtime == Runtime::Codex {
+            self.settings["skill_roots"] = settings["skill_roots"].clone();
+        }
+    }
+
+    pub(super) fn codex_setting_roots(&self) -> bool {
+        self.runtime == Runtime::Codex
+            && self.pending.values().any(|m| *m == "skills/extraRoots/set")
+    }
+
+    fn codex_prepare(&mut self) {
+        let roots = list(&self.settings["skill_roots"]);
+        if self.codex.skill_roots != roots {
+            self.request("skills/extraRoots/set", json!({"extraRoots":roots}));
+        } else {
+            self.codex_ready();
+        }
+    }
+
+    fn codex_ready(&mut self) {
+        if self.connected {
+            self.codex_prompt();
+        } else {
+            self.codex_open();
+        }
+    }
+
     // Resident calls need an admitted thread before they can read the
     // hub's current call state. Defer all input until that read completes.
     pub(crate) fn open_voice(&mut self) -> Vec<Effect> {
@@ -98,7 +139,7 @@ impl Adapter {
         {
             self.fail(failure("Codex continuation requires its original thread"));
         } else if self.connected {
-            self.codex_prompt();
+            self.codex_prepare();
         } else {
             self.codex = Session::default();
             self.request("initialize",json!({
@@ -236,7 +277,7 @@ impl Adapter {
                     self.confirmed = false;
                     self.codex_open();
                 }
-                "turn/steer" => self.emit("steer_refused", fields),
+                "turn/steer" if steer_closed(&text) => self.emit("steer_refused", fields),
                 "turn/interrupt" => self.emit("error", fields),
                 "thread/goal/set" if self.goal_fallback(&fields) => self.codex_send(),
                 "thread/goal/set" if self.turn.prompt == "/goal pause" => {
@@ -250,18 +291,28 @@ impl Adapter {
         match method {
             "initialize" => {
                 self.write(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
-                if list(&self.settings["skill_roots"]).is_empty() {
-                    self.codex_open();
-                } else {
-                    self.request(
-                        "skills/extraRoots/set",
-                        json!({"extraRoots":self.settings["skill_roots"]}),
-                    );
+                self.codex_prepare();
+            }
+            "skills/extraRoots/set" => {
+                if msg.get("error").is_none() && msg.get("result").is_some() {
+                    self.codex.skill_roots = list(&self.settings["skill_roots"]).to_vec();
+                } else if !self.codex.skill_roots.is_empty() {
+                    // An older server with no extra roots can continue without
+                    // them. A reused server might still expose the last set.
+                    self.connected = false;
+                    self.fail(failure("Codex could not replace the previous skill roots"));
+                    return;
+                }
+                if self.active() && self.turn.interrupt.is_none() {
+                    self.codex_ready();
                 }
             }
-            "thread/unarchive" | "skills/extraRoots/set" => self.codex_open(),
+            "thread/unarchive" => self.codex_open(),
             "thread/start" | "thread/resume" | "thread/fork" => {
-                if let Some(tid) = result["thread"]["id"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(tid) = result["thread"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
                     if (method == "thread/fork" && self.settings["fork_from"] == tid)
                         || (self.codex.voice
                             && method == "thread/resume"
@@ -271,6 +322,9 @@ impl Adapter {
                     {
                         self.fail(failure("Codex returned an unexpected thread"));
                         return;
+                    }
+                    if self.thread_id() != Some(tid) {
+                        self.confirmed = false;
                     }
                     self.thread = Some(tid.to_owned());
                     self.connected = true;
@@ -335,6 +389,9 @@ impl Adapter {
         }
         let tid = p["threadId"].as_str();
         let turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
+        if self.codex_setting_roots() && method != "account/rateLimits/updated" {
+            return;
+        }
         if !self.connected
             && (self.codex.voice || self.settings["require_existing_session"] == true)
         {
@@ -349,9 +406,10 @@ impl Adapter {
                     .pointer("/source/subAgent/thread_spawn/parent_thread_id")
                     .and_then(Value::as_str)
             });
-            if let Some(key) = thread["id"].as_str() {
+            if let Some(key) = thread["id"].as_str().filter(|s| !s.trim().is_empty()) {
                 if parent
                     .is_some_and(|v| self.thread_id() == Some(v) || self.codex.children.contains(v))
+                    && self.thread_id() != Some(key)
                 {
                     self.codex.children.insert(key.to_owned());
                 } else if self.thread.is_none() && parent.is_none() {
@@ -392,11 +450,13 @@ impl Adapter {
         }
         match method {
             "turn/started" => {
+                if tid.is_none_or(|id| id.trim().is_empty())
+                    || turn.is_none_or(|id| id.trim().is_empty())
+                {
+                    return;
+                }
                 if self.capacity_start_pending() {
-                    if !self.active()
-                        || tid != self.thread_id()
-                        || turn.is_none_or(|key| key.trim().is_empty())
-                    {
+                    if !self.active() || tid != self.thread_id() {
                         return;
                     }
                     self.turn.capacity = capacity::Retry::None;
@@ -412,7 +472,8 @@ impl Adapter {
                 self.codex.delivered.clear();
                 self.goal_started();
                 self.emit("status", json!({"state":"active","tool_events":true}));
-                if !self.confirmed {
+                if !self.codex.announced {
+                    self.codex.announced = true;
                     self.confirmed = true;
                     self.emit("thread_confirmed", json!({"session_id":self.thread}));
                 }
@@ -488,13 +549,40 @@ impl Adapter {
             "total":total["totalTokens"],"usage":{"input":added[0],"cached":added[1],"output":added[2]}}));
     }
 
+    fn codex_skills(&mut self, item: &Value) {
+        let id = string(&item["id"]);
+        if id.is_empty() || !self.active() || self.turn_id().is_none() {
+            return;
+        }
+        for entry in list(&item["content"]) {
+            let name = string(&entry["name"]);
+            if entry["type"] != "skill" || !crate::services::valid_skill_name(name) {
+                continue;
+            }
+            let call = format!("skill:{id}:{name}");
+            if self.turn.seen.insert(call.clone()) {
+                self.emit(
+                    "tool",
+                    json!({"tool":"Skill","item_id":call,"parent_id":null,
+                    "status":"started","summary":"","skill":name}),
+                );
+                self.emit(
+                    "tool",
+                    json!({"tool":"Skill","item_id":call,"parent_id":null,
+                    "status":"completed"}),
+                );
+            }
+        }
+    }
+
     fn codex_item(&mut self, item: &Value, done: bool, parent: Option<&str>) {
         let kind = string(&item["type"]);
         if kind == "userMessage" {
-            if parent.is_none()
-                && let Some(id) = item["clientId"].as_str()
-            {
-                self.turn.recorded_inputs.insert(id.to_owned());
+            if parent.is_none() {
+                if let Some(id) = item["clientId"].as_str() {
+                    self.turn.recorded_inputs.insert(id.to_owned());
+                }
+                self.codex_skills(item);
             }
             return;
         }
