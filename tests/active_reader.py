@@ -105,7 +105,8 @@ class Hub(BaseHTTPRequestHandler):
                 return self.reply({"attempt": None})
             return self.reply({"attempt": {
                 "id": name, "bot": "ops", "lane": name,
-                "message": {"id": name, "body": "reply"}, "conversation": {"id": name},
+                "start_reservation_seconds": 180, "conversation": {"id": name},
+                "message": {"id": name, "body": "reply", "from_actor": "human:fixture"},
                 "config": {"runtime": "codex", "model": "synthetic",
                            "synthetic_case": "hang" if name in ("lost", "crash") else "ok"},
                 "lease_seconds": 4 if name == "lost" else 60,

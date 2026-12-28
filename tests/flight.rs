@@ -189,7 +189,8 @@ async fn the_hub_feature_and_the_local_writer_are_independent() -> Result<()> {
         let queue = Arc::new(Mutex::new(Some(json!({
             "id":"item","bot":"demo","lane":"chat","conversation":{"id":"chat"},
             "config":{"runtime":"claude","model":"synthetic","synthetic_case":"ok"},
-            "message":{"id":"m","body":"private-input"}
+            "start_reservation_seconds":180,
+            "message":{"id":"m","body":"private-input","from_actor":"human:fixture"}
         }))));
         let app = Router::new()
             .route("/api/v2/runners/assignments",get(||async{Json(json!([{"bot":"demo","config":{"runtime":"claude"}}]))}))
