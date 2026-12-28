@@ -2091,7 +2091,13 @@ impl Engine {
                 checking_goal = false;
             }
             worker
-                .apply(effects, stream, report, &self.store, id)
+                .apply(
+                    std::mem::take(&mut effects),
+                    stream,
+                    report,
+                    &self.store,
+                    id,
+                )
                 .await?;
             if !started {
                 started = true;

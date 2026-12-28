@@ -1,1 +1,1 @@
-ACP logical thread, buffered delivery, background work and checkout lifecycle
+Consume each effect batch once across an interrupted shell deadline
