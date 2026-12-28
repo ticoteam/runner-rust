@@ -1149,6 +1149,7 @@ impl Engine {
             let mut worker = if let Some(w) = warm.as_mut()
                 && (w.skills == skill_dir || (runtime == "codex" && w.adapter.confirmed()))
                 && w.plan_home.as_ref().map(|h| h.slot) == account.antigravity_slot
+                && w.adapter.acp_compatible(&settings)
                 && w.child.try_wait()?.is_none()
             {
                 w.adapter.refresh_pi_effort(&settings);
@@ -1156,6 +1157,13 @@ impl Engine {
                 reused = true;
                 warm.take().unwrap()
             } else {
+                // A changed ACP selection can point at the same conversation.
+                // Retire its previous writer before opening it again.
+                if matches!(runtime, "antigravity" | "agy")
+                    && let Some(mut previous) = warm.take()
+                {
+                    previous.child.kill().await?;
+                }
                 let home = account
                     .antigravity_slot
                     .map(|slot| antigravity::Home::new(&self.store, slot))
@@ -1463,7 +1471,11 @@ impl Engine {
             } else {
                 None
             };
-            plan.stage_with_drain(thread, report.outcome, &report.error, drained_goal)?;
+            if report.outcome == "failed" && worker.adapter.acp_broken() {
+                plan.stage_broken_acp()?;
+            } else {
+                plan.stage_with_drain(thread, report.outcome, &report.error, drained_goal)?;
+            }
             notes = plan.notes();
             if index == 0 {
                 primary_limited = report.limit;
@@ -1833,7 +1845,11 @@ impl Engine {
                 continue;
             }
             let claude_due = worker.adapter.claude_deadline();
+            let acp_due = worker.adapter.acp_silence_deadline();
             effects = tokio::select! {
+                _=async{if let Some(at)=acp_due{sleep_until(at).await}},if grace.is_none() && acp_due.is_some()=>{
+                    worker.adapter.acp_silence()
+                },
                 _=async{if let Some(at)=claude_due{sleep_until(at).await}},if grace.is_none() && claude_due.is_some()=>{
                     if let Some(done) = worker.adapter.claude_summary_ready() {
                         done

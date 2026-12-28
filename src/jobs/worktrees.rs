@@ -150,6 +150,14 @@ fn plain_folder(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn without_incoming_label(line: &str) -> &str {
+    if line.starts_with(">>>>>>> ") {
+        ">>>>>>> "
+    } else {
+        line
+    }
+}
+
 impl Tree {
     async fn load(root: &Path, repo: Repository, row: &Value) -> Result<Self> {
         Self::load_for(root, repo, row, None).await
@@ -328,7 +336,7 @@ impl Tree {
     /// Reproduce the merge in Git's object store. Compare all index stages,
     /// then use Git's original AUTO_MERGE tree for the exact on-disk bytes
     /// (including marker labels, which depend on the original arguments).
-    async fn clear_merge(&self) -> Result<()> {
+    async fn clear_merge(&self, can_snapshot: bool) -> Result<()> {
         let registration = self.registration()?;
         ensure!(
             !other_operation(&registration)?,
@@ -356,29 +364,35 @@ impl Tree {
         );
         let conflicts = self.conflicts().await?;
         ensure!(!conflicts.is_empty(), "merge has no unresolved paths");
-        for args in [
-            &[
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "AUTO_MERGE",
-                result,
-            ][..],
-            &[
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "--cached",
-                "AUTO_MERGE",
-            ],
-            &["diff", "--no-renames", "--name-only", "-z"],
-        ] {
+        let original = git(&self.dir, &["rev-parse", "--verify", "AUTO_MERGE^{tree}"]).await?;
+        let original = revision(&original)?;
+        let diff = |a, b| ["diff", "--no-renames", "--name-only", "-z", a, b];
+        for args in [diff(original, result), diff("--cached", original)] {
             ensure!(
-                self.paths(args).await?.is_subset(&conflicts),
+                self.paths(&args).await?.is_subset(&conflicts),
                 "merge contains edits"
             );
+        }
+        // Abort restores paths changed by the merge, including deletions.
+        // A file recreated at a deleted path looks untracked to Git.
+        let changed = self.paths(&diff("HEAD", result)).await?;
+        let mut edits = self
+            .paths(&["diff", "--no-renames", "--name-only", "-z"])
+            .await?;
+        edits.retain(|name| !conflicts.contains(name));
+        edits.extend(self.paths(&["ls-files", "--others", "-z"]).await?);
+        ensure!(
+            changed.is_disjoint(&edits)
+                && changed
+                    .iter()
+                    .chain(&conflicts)
+                    .chain(&edits)
+                    .all(|name| !name.contains('\u{fffd}')),
+            "edited or ambiguous merge path"
+        );
+        if !edits.is_empty() {
+            ensure!(can_snapshot, "kept dirty merge");
+            Self::validate_files(&self.dir, &edits)?;
         }
         for path in conflicts {
             let file = inside(&self.dir, &path)?;
@@ -402,7 +416,7 @@ impl Tree {
                 ensure!(fields.next() == Some("100644"), "unsupported conflict mode");
                 let oid = revision(fields.next().context("missing blob")?)?;
                 let blob = git(&self.dir, &["cat-file", "blob", oid]).await?;
-                ensure!(!blob.contains('\0'), "binary conflict");
+                ensure!(!blob.contains(['\0', '\u{fffd}']), "ambiguous conflict");
                 match fields.next() {
                     Some("2") => sides[0] = true,
                     Some("3") => sides[1] = true,
@@ -411,18 +425,28 @@ impl Tree {
                 }
             }
             ensure!(sides == [true, true], "missing conflict side");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                ensure!(
-                    file.metadata()?.permissions().mode() & 0o111 == 0,
-                    "mode changed"
-                );
-            }
-            let written = git(&self.dir, &["rev-parse", &format!("AUTO_MERGE:{path}")]).await?;
-            let actual = git(&self.dir, &["hash-object", "--no-filters", "--", &path]).await?;
-            ensure!(written == actual, "conflict file was edited");
+            // The replay labels the incoming side by object ID. The original
+            // tree below additionally pins the exact labels and line endings.
+            let replay = git(
+                &self.dir,
+                &["cat-file", "blob", &format!("{result}:{path}")],
+            )
+            .await?;
+            ensure!(
+                contents
+                    .trim_end_matches('\n')
+                    .split('\n')
+                    .map(without_incoming_label)
+                    .eq(replay.split('\n').map(without_incoming_label)),
+                "conflict differs from replay"
+            );
+            git(
+                &self.dir,
+                &["rev-parse", "--verify", &format!("{original}:{path}")],
+            )
+            .await?;
         }
+        self.verify_tracked_bytes(original, &edits).await?;
         git(&self.dir, &["merge", "--abort"]).await?;
         Ok(())
     }
@@ -819,20 +843,35 @@ impl Tree {
         Ok(())
     }
 
-    /// Status may trust cached metadata or index flags. Compare raw files
-    /// against the saved commit, independent of the checkout's index.
-    async fn verify_tracked_bytes(&self, saved: &str) -> Result<()> {
+    /// Status may trust cached metadata or index flags. Check the original
+    /// merge tree except for edits reserved for a snapshot. At removal the
+    /// saved commit must match every tracked file without exceptions.
+    async fn verify_tracked_bytes(&self, saved: &str, edits: &BTreeSet<String>) -> Result<()> {
         let tree = git(&self.dir, &["ls-tree", "-r", "-z", saved]).await?;
         let mut files = Vec::new();
         for entry in tree.split_terminator('\0') {
             let (meta, name) = entry.split_once('\t').context("invalid tree entry")?;
+            if edits.contains(name) {
+                continue;
+            }
             let mut fields = meta.split_whitespace();
+            let mode = fields.next().context("missing file mode")?;
+            let file = inside(&self.dir, name)?;
             ensure!(
-                matches!(fields.next(), Some("100644" | "100755"))
+                matches!(mode, "100644" | "100755")
                     && fields.next() == Some("blob")
-                    && inside(&self.dir, name)?.is_file(),
+                    && file.is_file(),
                 "unsupported or missing tracked file"
             );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let executable = file.metadata()?.permissions().mode() & 0o111;
+                ensure!(
+                    executable == if mode == "100755" { 0o111 } else { 0 },
+                    "tracked mode changed during cleanup"
+                );
+            }
             let oid = revision(fields.next().context("missing blob id")?)?;
             files.push((name, oid));
         }
@@ -901,7 +940,7 @@ impl Tree {
             self.check_release(&head).await?;
             head
         } else {
-            self.clear_merge().await?;
+            self.clear_merge(row["task_closed"] == true).await?;
             if !git(&self.dir, &["status", "--porcelain", "-z"])
                 .await?
                 .is_empty()
@@ -924,7 +963,7 @@ impl Tree {
             self.keep_ignored(&ignored)?;
         }
         before_byte_check(&self.dir)?;
-        self.verify_tracked_bytes(&saved).await?;
+        self.verify_tracked_bytes(&saved, &BTreeSet::new()).await?;
         let current = self.verify().await?;
         ensure!(
             saved == current

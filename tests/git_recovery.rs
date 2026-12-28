@@ -7,6 +7,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "git_recovery/conflict_preservation.rs"]
+mod conflict_preservation;
+
 struct Fixture {
     root: tempfile::TempDir,
     jobs: Jobs,
@@ -17,7 +20,7 @@ struct Fixture {
     record: PathBuf,
 }
 
-fn git_status(dir: &Path, args: &[&str], code: i32) -> Result<String> {
+fn git_bytes(dir: &Path, args: &[&str], code: i32) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .current_dir(dir)
         .env_clear()
@@ -42,7 +45,13 @@ fn git_status(dir: &Path, args: &[&str], code: i32) -> Result<String> {
         "unexpected git {} status",
         args[0]
     );
-    Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
+    Ok(out.stdout)
+}
+
+fn git_status(dir: &Path, args: &[&str], code: i32) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(dir, args, code)?)?
+        .trim_end()
+        .to_owned())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -51,11 +60,18 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 impl Fixture {
     async fn new() -> Result<Self> {
+        Self::with_files(json!({
+            ".gitignore":"private/\ntarget/\n", "file":"start\n", "[file]":"start\n"
+        }))
+        .await
+    }
+
+    async fn with_files(files: Value) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let jobs = Jobs::new(root.path())?;
         let row = json!({
             "repo":"fixture/test", "task_id":"issue", "link_id":"link", "branch":"topic",
-            "files":{".gitignore":"private/\ntarget/\n", "file":"start\n", "[file]":"start\n"}
+            "files":files
         });
         for op in ["seed", "sync", "add"] {
             jobs.worktree(op, &row).await?;

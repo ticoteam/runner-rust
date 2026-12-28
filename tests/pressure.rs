@@ -145,7 +145,13 @@ impl Fixture {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", socket.local_addr()?);
         let path = dir.path().join("runner.json");
-        state::write(&path, &json!({"synthetic":true,"url":url,"capacity":3}))?;
+        // The heartbeat should retain a ready Pi bot alongside uncovered
+        // peers even when instruction payloads are successively halved.
+        state::write(
+            &path,
+            &json!({"synthetic":true,"url":url,"capacity":3,
+            "integrations":{"accounts":{"bot_keys":{"a":["pi"]}}}}),
+        )?;
         let config = Config::open(&path)?;
         let trace = Arc::new(Mutex::new(Trace {
             answers: answers.into(),
@@ -289,6 +295,12 @@ async fn heartbeat_halves_then_negotiates_and_retries_only_the_unanswered_claim(
             beats[0].body["mail_agent_instructions"]
         );
         assert_eq!(beat.body["readiness"]["bots"]["a"]["ready"], true);
+        assert_eq!(beat.body["readiness"]["bots"]["b"]["ready"], false);
+        assert_eq!(beat.body["readiness"]["bots"]["b"]["sign_in"], "missing");
+        assert_eq!(
+            beat.body["readiness"]["runtimes"]["pi"]["authenticated"],
+            "missing"
+        );
     }
     assert!(beats[0].body["mail_agent_instructions"]["d"].is_string());
     let mut supported = beats[2].body.clone();

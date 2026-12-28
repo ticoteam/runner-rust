@@ -220,10 +220,10 @@ fn observe(db: &Connection, scope: &Scope) -> Result<(bool, bool)> {
     Ok((clear, reset))
 }
 
-// Old Pi slots hashed the raw effort string (including "" for the default).
+// Old Pi and Antigravity slots hashed the raw effort ("" for the default).
 // Prefer an exact old binding or a unique known candidate. Never guess among
 // several histories or move a reservation that is awaiting settlement.
-fn pi_slot(
+fn effort_slot(
     tx: &rusqlite::Transaction<'_>,
     canonical: String,
     required: &str,
@@ -326,6 +326,7 @@ struct Saved {
     interrupted: bool,
     away: bool,
     refusal: Option<String>,
+    needs_history: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -334,7 +335,7 @@ struct Proposal {
     prompt: PromptState,
     discard: bool,
     job: Option<String>,
-    thread: String,
+    thread: Option<String>,
     cursor: Option<String>,
     interrupted: bool,
     refusal: Option<String>,
@@ -501,9 +502,18 @@ impl Plan {
                 &json!(effort),
             ))
         } else {
-            let slot = slot_for(state::session(&binding, settings));
-            if persist && runtime == "pi" {
-                pi_slot(&tx, slot, required, &effort, release, |level| {
+            let acp = matches!(runtime.as_str(), "antigravity" | "agy");
+            let slot = if acp {
+                // Model and effort select the ACP process. The conversation
+                // belongs to its original account, harness and workspace.
+                let mut shared = settings.clone();
+                shared["model"] = Value::Null;
+                slot_for(state::session_with_effort(&binding, &shared, &Value::Null))
+            } else {
+                slot_for(state::session(&binding, settings))
+            };
+            if persist && (runtime == "pi" || acp) {
+                effort_slot(&tx, slot, required, &effort, release, |level| {
                     slot_for(state::session_with_effort(
                         &binding,
                         settings,
@@ -526,10 +536,11 @@ impl Plan {
                     prompt: PromptState::default(),
                     thread: row.get(1)?, cursor: row.get(2)?, interrupted: row.get(3)?,
                     away: row.get(4)?, refusal: row.get(5)?, job: row.get(7)?,
+                    needs_history: false,
                 }, row.get::<_, Option<String>>(6)?))
             ).optional()?;
             if let Some((nonce, record, owner)) = existing {
-                if release && record.thread.is_some() {
+                if release && (record.thread.is_some() || record.refusal.is_some()) {
                     persist = false;
                 } else {
                     ensure!(owner.is_none(), "session is still in use");
@@ -538,6 +549,12 @@ impl Plan {
                     key = nonce;
                     if !restart_hop {
                         old = record;
+                    }
+                    // The replacement started work but never completed a
+                    // turn with the replay. It can resume and still needs it.
+                    if old.refusal.as_deref() == Some("needs_history") {
+                        old.needs_history = true;
+                        old.refusal = None;
                     }
                     if old.thread.is_some() && old.refusal.is_none() {
                         let saved: Option<String> = tx
@@ -688,15 +705,16 @@ impl Plan {
     fn render_prompt(&self, attempt: &Value, why: Option<&str>) -> String {
         let mut input = attempt.clone();
         let replacement = matches!(why, Some("not_found" | "resume_failed" | "compact_failed"));
-        if replacement
-            && (self.previous.thread.is_none() || why != self.why)
+        if (self.previous.needs_history
+            || (replacement && (self.previous.thread.is_none() || why != self.why)))
             && input["moved_history"].is_array()
         {
             input["history"] = input["moved_history"].take();
         }
         let after = self.previous.cursor.as_deref().filter(|id| !id.is_empty());
         let pack = !self.clear
-            && ((self.side && why.is_some())
+            && (self.previous.needs_history
+                || (self.side && why.is_some())
                 || (self.previous.away && after.is_none())
                 || (self.replay && matches!(why, Some("none_saved" | "fresh" | "forked")))
                 || (replacement
@@ -801,6 +819,20 @@ impl Plan {
         self.stage_with_drain(confirmed, outcome, error, None)
     }
 
+    /// Only a signature error confirmed by the ACP adapter can drop a broken
+    /// conversation. Keep a replay marker through failed recovery attempts.
+    pub(crate) fn stage_broken_acp(&self) -> Result<()> {
+        self.propose(Proposal {
+            prompt: PromptState::default(),
+            discard: self.chat_side,
+            thread: None,
+            cursor: self.previous.cursor.clone(),
+            interrupted: false,
+            refusal: Some("resume_failed".into()),
+            job: None,
+        })
+    }
+
     pub(crate) fn stage_with_drain(
         &mut self,
         confirmed: Option<&str>,
@@ -808,11 +840,12 @@ impl Plan {
         error: &Value,
         drained_goal: Option<String>,
     ) -> Result<()> {
-        let Some(slot) = &self.slot else {
+        if self.slot.is_none() {
             return Ok(());
-        };
+        }
+        let acp = matches!(self.runtime.as_str(), "antigravity" | "agy");
         let refusal = if outcome == "failed" && self.previous.thread.is_some() {
-            refusal(text(error))
+            refusal(text(error), acp)
         } else {
             None
         };
@@ -824,6 +857,10 @@ impl Plan {
         if switched {
             self.why = Some("not_found");
         }
+        let replay = acp
+            && outcome != "completed"
+            && (self.previous.needs_history
+                || matches!(self.why, Some("resume_failed" | "not_found")));
         let job = self.job.clone().filter(|_| {
             outcome == "interrupted" || (outcome == "failed" && providers::is_limit(text(error)))
         });
@@ -835,18 +872,26 @@ impl Plan {
             // The interrupted prompt and context are still uncommitted.
             prompt.native_goal = drained_goal;
         }
-        let proposal = Proposal {
+        self.propose(Proposal {
             prompt,
             discard: self.chat_side && job.is_none(),
-            thread: thread.to_owned(),
+            thread: Some(thread.to_owned()),
             cursor: if outcome == "completed" {
                 self.cursor.clone()
             } else {
                 self.previous.cursor.clone()
             },
             interrupted: outcome == "interrupted",
-            refusal: refusal.map(str::to_owned),
+            refusal: refusal
+                .or(replay.then_some("needs_history"))
+                .map(str::to_owned),
             job,
+        })
+    }
+
+    fn propose(&self, proposal: Proposal) -> Result<()> {
+        let Some(slot) = &self.slot else {
+            return Ok(());
         };
         database(&self.store)?.execute(
             "UPDATE bindings SET proposal=?1 WHERE slot=?2 AND owner=?3 AND nonce=?4",
@@ -856,11 +901,12 @@ impl Plan {
     }
 }
 
-fn refusal(error: &str) -> Option<&'static str> {
+fn refusal(error: &str, acp: bool) -> Option<&'static str> {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("invalid_encrypted_content")
-        || (lower.contains("signature")
-            && (lower.contains("thinking") || lower.contains("invalid_request")))
+    if !acp
+        && (lower.contains("invalid_encrypted_content")
+            || (lower.contains("signature")
+                && (lower.contains("thinking") || lower.contains("invalid_request"))))
     {
         Some("resume_failed")
     } else if [
@@ -935,7 +981,7 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
             }
         } else {
             tx.execute(
-                "DELETE FROM bindings WHERE slot=?1 AND thread IS NULL",
+                "DELETE FROM bindings WHERE slot=?1 AND thread IS NULL AND refusal IS NULL",
                 [&slot],
             )?;
             tx.execute(

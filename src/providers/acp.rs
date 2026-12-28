@@ -4,10 +4,12 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 mod diagnostics;
+mod steps;
 
 enum Answer {
     Stop(String),
     Failed(Value),
+    Broken,
 }
 
 // Only a resume without a model selector needs explicit confirmation.
@@ -38,6 +40,8 @@ pub(super) struct Stream {
     notice: Option<String>,
     spent: [u64; 3],
     last: Option<Answer>,
+    log: Option<steps::Log>,
+    broken: bool,
 }
 
 impl Stream {
@@ -71,6 +75,30 @@ fn can_steer(version: &str) -> bool {
         let minor = parts[2].parse::<u64>().unwrap_or(0);
         (major, minor) >= (1, 5)
     })
+}
+
+fn selection(settings: &Value) -> (&str, &str) {
+    let effort = ["reasoning_effort", "effort"]
+        .into_iter()
+        .map(|field| string(&settings[field]).trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("high");
+    let requested = settings["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini-4-neon");
+    let model = requested
+        .rsplit_once('-')
+        .filter(|(_, level)| {
+            *level == effort
+                || matches!(
+                    *level,
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+        })
+        .map_or(requested, |(base, _)| base);
+    (model, effort)
 }
 
 fn quota_notice(text: &str) -> bool {
@@ -154,6 +182,12 @@ fn refused(reason: &str) -> Value {
 }
 
 impl Adapter {
+    pub(crate) fn acp_compatible(&self, settings: &Value) -> bool {
+        self.runtime != Runtime::Antigravity
+            || (self.thread_id() == settings["thread_id"].as_str()
+                && selection(&self.settings) == selection(settings))
+    }
+
     pub(super) fn acp_diagnostic(&self, text: &str) -> String {
         diagnostics::safe(text, &self.settings["env"])
     }
@@ -224,6 +258,15 @@ impl Adapter {
     }
 
     pub(super) fn acp_prompt(&mut self, text: &str) {
+        if self.turn.acp.log.is_none() {
+            match steps::Log::fixture(string(&self.settings["synthetic_case"])) {
+                Ok(log) => self.turn.acp.log = log,
+                Err(_) => {
+                    self.fail(failure("Antigravity fixture log unavailable"));
+                    return;
+                }
+            }
+        }
         self.turn.acp.last = None;
         self.request(
             "session/prompt",
@@ -293,22 +336,8 @@ impl Adapter {
             "Antigravity resumed without a model list and did not confirm the requested ",
             "model and effort. The next turn will reopen this conversation."
         );
-        let mut effort = self.effort().to_owned();
-        if effort.is_empty() {
-            effort = "high".into();
-        }
-        let requested = self.setting("model", "gemini-4-neon");
-        let model = requested
-            .rsplit_once('-')
-            .filter(|(_, level)| {
-                *level == effort
-                    || matches!(
-                        *level,
-                        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                    )
-            })
-            .map_or(requested, |(base, _)| base)
-            .to_owned();
+        let (model, effort) = selection(&self.settings);
+        let (model, effort) = (model.to_owned(), effort.to_owned());
         let legacy = format!("{model}-{effort}");
         let state = &mut self.turn.acp;
         let prior = std::mem::take(&mut state.options);
@@ -562,6 +591,14 @@ impl Adapter {
     fn acp_update(&mut self, update: &Value) {
         let text = string(&update["content"]["text"]);
         match string(&update["sessionUpdate"]) {
+            "fixture_step" => {
+                if let Some(log) = &mut self.turn.acp.log
+                    && log.record_error().is_err()
+                {
+                    self.fail(failure("Antigravity fixture step unavailable"));
+                }
+                return;
+            }
             "agent_message_chunk" if !text.is_empty() => {
                 if quota_notice(text) {
                     self.turn.acp.notice = Some(text.to_owned());
@@ -634,7 +671,14 @@ impl Adapter {
         }
         if id == self.next {
             self.turn.acp.last = Some(match error {
-                Some(e) => Answer::Failed(self.acp_failure(e)),
+                Some(e) => {
+                    let failure = self.acp_failure(e);
+                    if failure["class"] == "provider_error" && steps::rejected(e) {
+                        Answer::Broken
+                    } else {
+                        Answer::Failed(failure)
+                    }
+                }
                 None if result.is_object() => {
                     Answer::Stop(string(&result["stopReason"]).to_owned())
                 }
@@ -646,6 +690,7 @@ impl Adapter {
         }
         let stop = match self.turn.acp.last.take() {
             Some(Answer::Stop(stop)) => stop,
+            Some(Answer::Broken) => return self.acp_forget(),
             Some(Answer::Failed(details)) => return self.fail(details),
             None => return self.fail(failure("Antigravity answered without a result")),
         };
@@ -667,6 +712,8 @@ impl Adapter {
                 _ => "error",
             };
             self.fail(failure(&format!("Antigravity stopped: {reason}")));
+        } else if stop != "cancelled" && self.acp_broken_step() {
+            self.acp_forget();
         } else if self.turn.acp.notice.is_some() || stop == "refusal" {
             let mut fields = refused(
                 "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)",

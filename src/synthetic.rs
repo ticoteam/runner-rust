@@ -614,8 +614,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("antigravity" | "agy", "session/new" | "session/resume" | "session/load") => {
                 if let Some(old) = p["sessionId"].as_str() {
+                    resumed = true;
                     if case == "acp-refuse-replacement" {
-                        resumed = true;
                         send(json!({"id":id,"error":{"code":-32603,"message":"Unavailable"}}))?;
                         continue;
                     }
@@ -655,6 +655,21 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("antigravity" | "agy", "session/prompt") => {
                 anyhow::ensure!(!waiting_for_cancel, "unanswered idle permission");
+                if matches!(case, "acp-broken" | "acp-broken-silent") {
+                    let prompt = p["prompt"][0]["text"].as_str().unwrap_or_default();
+                    if acp_model == "damaged" {
+                        send(json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":thread,"update":{"sessionUpdate":"fixture_step"}}}))?;
+                        if case == "acp-broken" {
+                            send(answer(json!({"stopReason":"end_turn"})))?;
+                        }
+                        continue;
+                    }
+                    if prompt.contains("recover fixture") {
+                        anyhow::ensure!(!resumed && prompt.contains("earlier public fixture"));
+                        anyhow::ensure!(!prompt.contains("limited fixture"));
+                    }
+                }
                 if case == "acp-refuse-replacement" && resumed {
                     let prompt = p["prompt"][0]["text"].as_str().unwrap_or_default();
                     anyhow::ensure!(prompt.contains("earlier public fixture"));

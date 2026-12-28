@@ -1676,6 +1676,44 @@ for check in ["recovery_replaces_the_original_reservation_after_two_memory_waits
     supplement("execute/tests", memory_admission, check,
                "memory_pressure_parks_a_granted_start_until_memory_recovers")
 
+agy_sessions = "tests/agy_sessions"
+relate("hosts/antigravity", agy_sessions,
+       "managed_settings_changes_resume_cold_and_broken_steps_require_new_history",
+       "a_new_process_resumes_the_conversation_on_any_effort",
+       "a_new_model_or_effort_is_never_run_in_a_process_kept_on_another",
+       "a_thread_whose_conversation_has_a_broken_thinking_signature_goes_on_in_a_new_one_told_everything",
+       "a_broken_signature_agy_logs_before_going_silent_still_lets_the_conversation_go",
+       "an_error_the_session_log_records_fails_the_turn_agy_ended_as_an_answer")
+relate("hosts/antigravity", agy_sessions, "folder_delivery_requires_an_advertised_capability_on_every_open",
+       "an_agy_that_takes_no_folders_is_sent_none")
+supplement("hosts/antigravity", "src/providers/acp/steps",
+           "only_a_new_final_error_can_invalidate_the_conversation",
+           "an_error_the_session_log_records_fails_the_turn_agy_ended_as_an_answer")
+supplement("hosts/antigravity", agy_sessions, "a_partial_replacement_retains_history_until_a_successful_turn",
+           "a_thread_whose_conversation_has_a_broken_thinking_signature_goes_on_in_a_new_one_told_everything")
+
+conflicts = "tests/git_recovery/conflict_preservation"
+relate("worktrees", conflicts, "missing_side_and_recreated_deletion_keep_the_merge",
+       "a_modify_delete_conflict_without_markers_is_kept")
+relate("worktrees", conflicts, "release_and_overlapping_operations_never_abort",
+       "another_operation_beside_a_merge_is_kept")
+relate("worktrees", conflicts, "added_deleted_and_literal_sibling_paths_keep_the_merge",
+       "a_staged_deletion_paired_with_an_identical_addition_is_kept",
+       "a_staged_addition_the_merge_did_not_make_is_kept")
+relate("worktrees", conflicts, "manual_partial_and_complete_resolutions_stay_in_place",
+       "every_conflict_resolved_and_staged_with_the_merge_open_is_kept")
+relate("worktrees", conflicts, "either_side_is_a_resolution_even_when_identical_to_a_parent",
+       "a_resolution_taking_main_beside_a_conflict_is_kept")
+relate("worktrees", conflicts, "staged_and_hidden_disk_modes_are_preserved",
+       "a_staged_mode_change_on_a_path_the_merge_touched_is_kept")
+relate("worktrees", conflicts, "invalid_stages_and_lossy_rewrites_stay_in_place",
+       "a_conflict_edited_to_replacement_characters_over_invalid_stage_bytes_is_kept",
+       "a_conflicted_file_that_is_not_utf8_is_kept")
+relate("worktrees", conflicts, "ambiguous_merged_names_keep_the_merge",
+       "a_merged_path_name_that_is_not_text_is_kept")
+relate("worktrees", conflicts, "only_safe_unrelated_edits_are_saved_with_the_task_side",
+       "an_unrelated_unstaged_edit_that_is_not_utf8_is_saved_and_removed")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
