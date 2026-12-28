@@ -118,3 +118,79 @@ impl Inbox {
         Ok(())
     }
 }
+
+/// The supervisor gives every active turn its own Notify permit. Consume
+/// it before sending a request, so work arriving during that request gets
+/// another read. No notice can advance the one-second request boundary.
+pub(super) struct Cadence {
+    pub next: Instant,
+    recovery: Instant,
+}
+
+impl Cadence {
+    pub(super) fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            next: now + Duration::from_secs(1),
+            recovery: now,
+        }
+    }
+
+    pub(super) fn tick(&mut self, live: bool, wake: &tokio::sync::Notify) -> bool {
+        use futures_util::FutureExt;
+        let now = Instant::now();
+        if now < self.next {
+            return false;
+        }
+        self.next = now + Duration::from_secs(1);
+        let noticed = wake.notified().now_or_never().is_some();
+        if live && !noticed && now < self.recovery {
+            return false;
+        }
+        let spread = (uuid::Uuid::new_v4().as_u128() % 6001) as u64;
+        self.recovery = now + Duration::from_millis(12_000 + spread);
+        true
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.recovery = self.next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{sync::Notify, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn notices_coalesce_but_failures_and_disconnects_retry_next_step() {
+        let mut cadence = Cadence::new();
+        let wake = Notify::new();
+        let tick = Duration::from_secs(1);
+        advance(tick).await;
+        assert!(cadence.tick(true, &wake));
+        advance(tick).await;
+        assert!(!cadence.tick(true, &wake));
+        for _ in 0..20 {
+            wake.notify_one();
+        }
+        assert!(!cadence.tick(true, &wake));
+        advance(tick).await;
+        assert!(cadence.tick(true, &wake));
+        advance(tick).await;
+        assert!(!cadence.tick(true, &wake));
+        cadence.failed();
+        advance(tick).await;
+        assert!(cadence.tick(true, &wake));
+        for _ in 0..10 {
+            advance(tick).await;
+            assert!(cadence.tick(false, &wake));
+        }
+        let due = cadence.recovery.duration_since(Instant::now());
+        assert!((Duration::from_secs(12)..=Duration::from_secs(18)).contains(&due));
+        advance(due - tick).await;
+        assert!(!cadence.tick(true, &wake));
+        advance(tick).await;
+        assert!(cadence.tick(true, &wake));
+    }
+}

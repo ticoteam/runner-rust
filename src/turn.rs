@@ -215,6 +215,11 @@ impl Worker {
     ) -> Result<Vec<Effect>> {
         let mut held = Vec::new();
         while self.adapter.opening() {
+            // A resumed ACP conversation can open and then refuse a required
+            // selection. Preserve that terminal batch, including its cause.
+            if !self.adapter.active() && self.adapter.acp_selection_failed() {
+                break;
+            }
             ensure!(self.adapter.active(), "provider rejected session");
             for effect in batch {
                 match effect {
@@ -1348,7 +1353,11 @@ impl Engine {
                     break;
                 }
             }
-            if let Some(call) = call {
+            if worker.adapter.acp_selection_failed() {
+                worker
+                    .apply(effects, &stream, &mut report, &self.store, id)
+                    .await?;
+            } else if let Some(call) = call {
                 call.run(
                     self,
                     &mut worker,
@@ -1617,7 +1626,8 @@ impl Engine {
         let mut inbox = inputs::Inbox::default();
         let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
         let mut carrying = false;
-        let mut poll = Instant::now() + Duration::from_secs(1);
+        let mut poll = inputs::Cadence::new();
+        let mut checking_goal = false;
         // One in-flight request, owned by this turn. Provider output and
         // interrupts remain readable while a quiet hub holds the response.
         let mut inputs = FuturesUnordered::new();
@@ -1670,6 +1680,23 @@ impl Engine {
             }
             if carried {
                 carrying = false;
+            }
+            // The hub can hand over a follow-up while the last provider
+            // frame is arriving. Finish that read before closing this turn.
+            if !worker.adapter.active()
+                && let Some(answer) = inputs.next().await
+            {
+                let answer: Result<Value> = answer;
+                match answer {
+                    Ok(body) => inbox.receive(&body, &mut worker.adapter, report)?,
+                    Err(err) if err.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
+                        authority.signal.send_replace(Control::Lost);
+                        return worker
+                            .buffered(stream, report, &self.store, id, Vec::new())
+                            .await;
+                    }
+                    Err(_) => poll.failed(),
+                }
             }
             inbox.update(
                 &worker.adapter,
@@ -1734,6 +1761,7 @@ impl Engine {
             }
             let timer = worker.adapter.goal_timer();
             let watching = grace.is_none() && worker.adapter.goal_running();
+            checking_goal &= watching;
             let can_poll = grace.is_none()
                 && !carrying
                 && !inbox.waiting()
@@ -1759,23 +1787,30 @@ impl Engine {
                     None=>worker.finish_exit().await?,
                 },
                 _=timer,if grace.is_none()=>Vec::new(),
-                latest=monitor.next(),if watching=>match latest {
-                    Err(error) if error.is::<LeaseLost>() => {
-                        authority.signal.send_replace(Control::Lost);
-                        Vec::new()
+                latest=monitor.next(),if checking_goal=>{
+                    checking_goal=false;
+                    match latest {
+                        Err(error) if error.is::<LeaseLost>() => {
+                            authority.signal.send_replace(Control::Lost);
+                            Vec::new()
+                        }
+                        result => worker.adapter.check_goal(&result?),
                     }
-                    result => worker.adapter.check_goal(&result?),
                 },
                 _=control.changed(),if grace.is_none()=>Vec::new(),
                 _=async{if let Some(t)=grace{sleep_until(t).await}},if grace.is_some()=>{
                     let _=worker.child.kill().await;
                     worker.adapter.exit(-1,"")
                 }
-                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if can_poll && inputs.is_empty()=>{
-                    poll=Instant::now()+Duration::from_secs(1);
-                    inputs.push(async {
-                        self.hub.post(&format!("attempts/{id}/inputs"), &json!({}), "").await
-                    });
+                _=sleep_until(poll.next),if (can_poll || watching) && inputs.is_empty() && !checking_goal=>{
+                    if poll.tick(self.integrations.turn_stream_live(),wake) {
+                        checking_goal=watching;
+                        if can_poll {
+                            inputs.push(async {
+                                self.hub.post(&format!("attempts/{id}/inputs"), &json!({}), "").await
+                            });
+                        }
+                    }
                     Vec::new()
                 },
                 Some(answer)=inputs.next(),if can_poll && !inputs.is_empty()=>{
@@ -1783,6 +1818,8 @@ impl Engine {
                         authority.signal.send_replace(Control::Lost);
                     } else if let Ok(body)=answer{
                         inbox.receive(&body,&mut worker.adapter,report)?;
+                    } else {
+                        poll.failed();
                     }
                     Vec::new()
                 },

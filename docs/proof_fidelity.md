@@ -37,3 +37,5 @@ The initial projection omitted `epoch`, `dEpoch` and `dVerdict`. The expanded tr
 Use the trusted GitHub-hosted verification job and inspect both the Rust schedule tests and [scripts/proof.py](../scripts/proof.py). The latter checks conformance, individual broken-model controls and the rejected update race. A trace file alone gives no EveryState verdict.
 
 One delegated contributor worked on this change on 2026-12-28 UTC. Work started at 12:34:35, the implementation was handed off for centralized checks by 12:38:17 and documentation finished at 12:38:50. There were no nested contributors or local check attempts. Compilation, test and proof results remain pending at handoff. Model time, wait time, cache reads, cache writes, uncached input, output and cost are unknown.
+
+At b49bf86 [hosted x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52329282421) accepted the expanded traces on the two good models. It rejected each of the three field mutations at line 2, and the unchanged race on the broken model at line 6. The complete runner tests included the stale observation check on deferral and exit.

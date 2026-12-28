@@ -183,8 +183,16 @@ pub(super) async fn setup(work: &Path, description: &str) -> Result<()> {
 }
 
 pub(super) async fn git_status(work: &Path, args: &[&str]) -> Result<(ExitStatus, String)> {
+    tracked_git(work, args, None).await
+}
+
+async fn tracked_git(
+    work: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+) -> Result<(ExitStatus, String)> {
     let began = std::time::Instant::now();
-    let result = git_output(work, args, None).await;
+    let result = git_output(work, args, index).await;
     let (code, fault) = match &result {
         Ok((status, _)) => (status.code(), None),
         Err(err) if err.is::<tokio::time::error::Elapsed>() => (None, Some("timeout")),
@@ -264,7 +272,15 @@ async fn git_output(
 }
 
 pub(super) async fn git(work: &Path, args: &[&str]) -> Result<String> {
-    let (status, text) = git_status(work, args).await?;
+    git_with_index(work, args, None).await
+}
+
+pub(super) async fn git_with_index(
+    work: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+) -> Result<String> {
+    let (status, text) = tracked_git(work, args, index).await?;
     ensure!(status.success(), "Git {} failed", args[0]);
     Ok(text)
 }

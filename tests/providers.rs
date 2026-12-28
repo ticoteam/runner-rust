@@ -127,7 +127,7 @@ fn acp_chooses_legacy_model_and_never_guesses_user_consent() {
     let set = reply(
         &mut a,
         &resume[0],
-        json!({"configOptions":[{"id":"model","currentValue":"other","options":[{"value":"demo-high"}]}]}),
+        json!({"configOptions":[{"type":"select","id":"model","currentValue":"other","options":[{"value":"demo-high"}]}]}),
     );
     assert_eq!(set[0]["params"]["value"], "demo-high");
     let prompt = reply(&mut a, &set[0], json!({}));

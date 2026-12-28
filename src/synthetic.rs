@@ -490,7 +490,15 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("antigravity" | "agy", "session/set_config_option") => {
                 let mut level = "high";
                 if p["configId"] == "model" {
+                    if case == "acp-refuse-model" {
+                        send(json!({"jsonrpc":"2.0","id":id,
+                            "error":{"code":-32602,"message":"Invalid config option"}}))?;
+                        continue;
+                    }
                     acp_model = p["value"].clone();
+                } else if case == "acp-bare-effort" {
+                    send(answer(json!({})))?;
+                    continue;
                 } else {
                     level = p["value"].as_str().unwrap_or("high");
                 }

@@ -65,6 +65,10 @@ impl Integrations {
         }
     }
 
+    pub(crate) fn turn_stream_live(&self) -> bool {
+        self.0.state.lock().unwrap().hints.last.is_some()
+    }
+
     pub(crate) fn relay_pushed(&self) -> bool {
         let state = self.0.state.lock().unwrap();
         state.hints.relay

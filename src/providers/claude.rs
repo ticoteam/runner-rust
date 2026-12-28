@@ -1,14 +1,58 @@
 use super::*;
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Stream {
-    tools: HashMap<String, Value>,
+    tools: HashMap<String, Call>,
+    thought_at: Option<Instant>,
+    progress: Option<Progress>,
     tasks: HashSet<String>,
     follow_up: bool,
     awaiting_echo: Option<String>,
     last_message: Option<(String, String)>,
     rejected: bool,
     usage: Usage,
+}
+
+struct Call {
+    fields: Value,
+    awaiting_input: bool,
+}
+
+// Claude 5.1+ can place an introduction immediately after a thinking block.
+// Remember only the message id for the first block, never its contents.
+struct Progress {
+    message: String,
+    line: Option<String>,
+}
+
+fn has_progress_lines(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("claude-") else {
+        return false;
+    };
+    let mut parts = version.split('-');
+    let family = parts.next().unwrap_or_default();
+    if family.is_empty() || !family.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    match parts.next().and_then(|s| s.parse::<u32>().ok()) {
+        Some(5) => parts
+            .next()
+            .filter(|s| s.len() <= 2) // A date after the major version is not a minor.
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|minor| minor >= 1),
+        Some(major) => major > 5,
+        None => false,
+    }
+}
+
+fn skill_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && name.bytes().enumerate().all(|(i, byte)| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || (i > 0 && b"._-".contains(&byte))
+        })
 }
 
 #[derive(Default)]
@@ -350,28 +394,24 @@ impl Adapter {
             return;
         }
         self.turn.claude.usage.record(frame);
-        let main = frame["parent_tool_use_id"].is_null();
+        let parent = frame["parent_tool_use_id"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let main = parent.is_none();
         let msg = &frame["message"];
         match string(&frame["type"]) {
             "system" if main && frame["subtype"] == "compact_boundary" => self.compacted(),
             "system" => self.claude_system(frame),
-            "stream_event" if main => {
-                let delta = &frame["event"]["delta"];
-                match string(&delta["type"]) {
-                    "text_delta" => {
-                        self.emit("delta", json!({"delta_kind":"text","text":delta["text"]}))
-                    }
-                    "thinking_delta" => self.emit(
-                        "delta",
-                        json!({"delta_kind":"thought","text":delta["thinking"]}),
-                    ),
-                    _ => {}
-                }
-            }
+            "stream_event" => self.claude_stream(&frame["event"], parent),
             "assistant" => {
                 let blocks = list(&msg["content"]);
-                for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
-                    self.claude_tool(block, &frame["parent_tool_use_id"]);
+                for block in blocks {
+                    if main {
+                        self.claude_progress(msg, block);
+                    }
+                    if block["type"] == "tool_use" {
+                        self.claude_tool(block, parent, false);
+                    }
                 }
                 if main {
                     self.turn.context = msg["usage"]
@@ -385,11 +425,17 @@ impl Adapter {
                         .iter()
                         .rposition(|b| b["type"] == "tool_use")
                         .map_or(0, |i| i + 1);
-                    let mut text: String =
-                        blocks[start..].iter().map(|b| string(&b["text"])).collect();
+                    let words = |slice: &[Value]| -> String {
+                        slice
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .map(|b| string(&b["text"]))
+                            .collect()
+                    };
+                    let mut text = words(&blocks[start..]);
                     let progress = start > 0 && text.is_empty();
                     if progress {
-                        text = blocks[..start].iter().map(|b| string(&b["text"])).collect();
+                        text = words(&blocks[..start]);
                     }
                     if start > 0 {
                         self.turn.reply.clear();
@@ -447,6 +493,70 @@ impl Adapter {
         }
     }
 
+    fn claude_stream(&mut self, event: &Value, parent: Option<&str>) {
+        let block = &event["content_block"];
+        let delta = &event["delta"];
+        let kind = string(&event["type"]);
+        let start = kind == "content_block_start";
+        if start && block["type"] == "tool_use" {
+            // These tools need completed input for their labels or lifecycle.
+            if !matches!(
+                string(&block["name"]),
+                "" | "Bash" | "Skill" | "Task" | "Agent" | "Monitor"
+            ) {
+                self.claude_tool(block, parent, true);
+            }
+            return;
+        }
+        if parent.is_some() {
+            return;
+        }
+        if kind == "message_start" {
+            self.claude_progress_boundary(&event["message"]);
+        } else if kind == "content_block_delta" && delta["type"] == "text_delta" {
+            if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                self.emit("delta", json!({"delta_kind":"text","text":text}));
+            }
+        } else if (start && block["type"] == "thinking")
+            || (kind == "content_block_delta" && delta["type"] == "thinking_delta")
+        {
+            let now = Instant::now();
+            let last = &mut self.turn.claude.thought_at;
+            if start || last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10)) {
+                *last = Some(now);
+                self.emit("delta", json!({"delta_kind":"thought","text":""}));
+            }
+        }
+    }
+
+    fn claude_progress_boundary(&mut self, message: &Value) {
+        let pending = &mut self.turn.claude.progress;
+        if pending.as_ref().is_some_and(|p| message["id"] != p.message) {
+            *pending = None;
+        }
+    }
+
+    fn claude_progress(&mut self, message: &Value, block: &Value) {
+        self.claude_progress_boundary(message);
+        let pending = &mut self.turn.claude.progress;
+        if block["type"] == "thinking" && !string(&message["id"]).is_empty() {
+            let line = if pending.is_some() && has_progress_lines(string(&message["model"])) {
+                block["thinking"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            *pending = Some(Progress {
+                message: string(&message["id"]).to_owned(),
+                line,
+            });
+        } else if block["type"] != "tool_use" {
+            *pending = None;
+        }
+    }
+
     fn claude_system(&mut self, frame: &Value) {
         let key = string(&frame["tool_use_id"]);
         match string(&frame["subtype"]) {
@@ -482,45 +592,85 @@ impl Adapter {
         }
     }
 
-    fn claude_tool(&mut self, block: &Value, parent: &Value) {
+    fn claude_tool(&mut self, block: &Value, parent: Option<&str>, early: bool) {
+        let introduction = if parent.is_none() {
+            self.turn.claude.progress.take()
+        } else {
+            None
+        };
         let key = string(&block["id"]);
-        if key.is_empty() || !self.turn.seen.insert(key.to_owned()) {
+        if key.is_empty() {
             return;
         }
         let name = string(&block["name"]);
-        let input = &block["input"];
+        let first = self.turn.seen.insert(key.to_owned());
+        let was_background = if first {
+            if let Some(Progress {
+                message,
+                line: Some(line),
+            }) = introduction
+            {
+                self.emit(
+                    "message",
+                    json!({"item_id":format!("{message}:thinking"),"text":line,
+                        "progress":true,"final":false}),
+                );
+            }
+            false
+        } else {
+            // A repeat can only finish an open streamed call once. The seen
+            // set outlives the call so a late frame cannot reopen it.
+            let Some(call) = self.turn.claude.tools.get(key) else {
+                return;
+            };
+            if early || !call.awaiting_input || call.fields["tool"] != name {
+                return;
+            }
+            call.fields["background"] == true
+        };
+        let input = if early { &Value::Null } else { &block["input"] };
         let mut fields = json!({"tool":name,"parent_id":parent,"item_id":key,"status":"started"});
-        if input["run_in_background"] == true {
+        let background = name == "Monitor" || input["run_in_background"] == true;
+        if background || was_background {
             fields["background"] = json!(true);
         }
         if matches!(name, "Task" | "Agent") {
             fields["subagent"] = json!({"id":key,"parent_id":parent,"type":input["subagent_type"],
                 "model":input["model"],"status":"started"});
         }
-        self.turn
-            .claude
-            .tools
-            .insert(key.to_owned(), fields.clone());
+        self.turn.claude.tools.insert(
+            key.to_owned(),
+            Call {
+                fields: fields.clone(),
+                awaiting_input: early,
+            },
+        );
         if name == "Bash" {
             if let Value::Object(labels) = shell_fields(string(&input["command"])) {
                 fields.as_object_mut().unwrap().extend(labels);
             }
         } else {
-            fields["summary"] = if name.starts_with("mcp__") {
+            fields["summary"] = if early || name.starts_with("mcp__") || name == "Skill" {
                 json!("")
             } else {
                 json!(tool_summary(input))
             };
+            if name == "Skill" && skill_label(string(&input["skill"])) {
+                fields["skill"] = input["skill"].clone();
+            }
+            if !first && fields["summary"] == "" && (!background || was_background) {
+                return;
+            }
         }
         self.emit("tool", fields);
     }
 
     fn background_tool(&mut self, key: &str) {
-        if let Some(tool) = self.turn.claude.tools.get_mut(key)
-            && tool["background"] != true
+        if let Some(call) = self.turn.claude.tools.get_mut(key)
+            && call.fields["background"] != true
         {
-            tool["background"] = json!(true);
-            let mut fields = tool.clone();
+            call.fields["background"] = json!(true);
+            let mut fields = call.fields.clone();
             fields.as_object_mut().unwrap().remove("subagent");
             fields["status"] = json!("backgrounded");
             self.emit("tool", fields);
@@ -528,9 +678,10 @@ impl Adapter {
     }
 
     fn end_tool(&mut self, key: &str, status: &str, usage: &Value) {
-        let Some(mut tool) = self.turn.claude.tools.remove(key) else {
+        let Some(call) = self.turn.claude.tools.remove(key) else {
             return;
         };
+        let mut tool = call.fields;
         tool["status"] = json!(status);
         if tool["subagent"].is_object() {
             let agent = &mut tool["subagent"];

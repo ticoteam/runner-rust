@@ -96,6 +96,41 @@ async fn memory_commit_keeps_staged_delete_and_both_versions_of_unrelated_code()
 }
 
 #[tokio::test]
+async fn staged_memory_deletion_never_commits_an_ignored_replacement() -> Result<()> {
+    let f = Fixture::new().await?;
+    let head = f.git(&["rev-parse", "HEAD"])?;
+    f.git(&["rm", "--cached", "memory/old"])?;
+    fs::write(f.tree.join(".gitignore"), "memory/old\n")?;
+    fs::write(f.tree.join("memory/old"), "ignored draft")?;
+    fs::write(f.tree.join("memory/new"), "new note")?;
+    let status = [
+        "status",
+        "--porcelain",
+        "--ignored",
+        "--untracked-files=all",
+    ];
+    let before = f.git(&status)?;
+    assert!(before.contains("!! memory/old"));
+    let error = f.run("finish").await.unwrap_err();
+    assert!(error.to_string().contains("deletion has a replacement"));
+    assert_eq!(f.git(&["rev-parse", "HEAD"])?, head);
+    assert_eq!(f.git(&status)?, before);
+    assert_eq!(
+        fs::read_to_string(f.tree.join("memory/old"))?,
+        "ignored draft"
+    );
+
+    fs::rename(f.tree.join("memory/old"), f.tree.join("draft"))?;
+    f.run("finish").await?;
+    assert_eq!(
+        f.git(&["ls-tree", "-r", "--name-only", "HEAD", "memory"])?,
+        "memory/new"
+    );
+    assert_eq!(fs::read_to_string(f.tree.join("draft"))?, "ignored draft");
+    Ok(())
+}
+
+#[tokio::test]
 async fn stateless_and_ambiguous_memory_leave_the_index_alone() -> Result<()> {
     let mut f = Fixture::new().await?;
     let start = f.git(&["rev-parse", "HEAD"])?;

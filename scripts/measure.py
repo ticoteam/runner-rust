@@ -120,7 +120,17 @@ def measure(row, root):
     with stage(row, "noop_check"):
         run("cargo", "check", "--frozen", "--all-targets")
     with stage(row, "tests"):
-        tests = run("cargo", "test", "--frozen", "--all-targets", "--no-fail-fast")
+        # Only the optional single-worker comparison opts in. Keep fetch,
+        # checks, normal builds and both edited builds on their usual profiles.
+        reduced = os.getenv("TEST_PROFILE_TRIAL") == "reduced"
+        if reduced:
+            assert "CARGO_PROFILE_TEST_DEBUG" not in os.environ
+            os.environ["CARGO_PROFILE_TEST_DEBUG"] = "0"
+        try:
+            tests = run("cargo", "test", "--frozen", "--all-targets", "--no-fail-fast")
+        finally:
+            if reduced:
+                del os.environ["CARGO_PROFILE_TEST_DEBUG"]
         counts = re.findall(
             r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;", tests, re.M
         )
@@ -166,6 +176,9 @@ def main():
         },
         "rows": [],
     }
+    if trial := os.getenv("TEST_PROFILE_TRIAL"):
+        assert trial in {"normal", "reduced"}
+        pair["test_debug"] = "0" if trial == "reduced" else "default"
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
         for cache in ("cold", "warm"):
             row = {"cache": cache, "started": utc(), "seconds": {}}
@@ -175,6 +188,9 @@ def main():
             except Exception as exc:
                 row.setdefault("failed", "setup")
                 row.setdefault("error", type(exc).__name__)
+            if os.getenv("TEST_PROFILE_TRIAL") and "failed" not in row:
+                if row["passed"] != 564 or row["ignored"] != 0:
+                    row["failed"] = "unexpected_test_count"
             row["ended"] = utc()
             if "failed" in row:
                 break

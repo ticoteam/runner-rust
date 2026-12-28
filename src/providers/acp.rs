@@ -3,13 +3,26 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use std::sync::LazyLock;
 
+// Only a resume without a model selector needs explicit confirmation.
+// A model reply may change the available levels. A level reply is final.
+#[derive(Default, PartialEq)]
+enum Selection {
+    #[default]
+    Opening,
+    Discover,
+    Model,
+    Effort,
+    Rejected,
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub(super) junk: String,
     capabilities: Value,
     options: Value,
-    configured: HashSet<String>,
+    selection: Selection,
     recover_options: bool,
+    bare_change: bool,
     replaced: bool,
     message: Option<String>,
     paragraph: bool,
@@ -33,14 +46,10 @@ impl Stream {
 fn values(option: &Value) -> Vec<&str> {
     let mut out = Vec::new();
     for item in list(&option["options"]) {
-        if let Some(v) = item["value"].as_str() {
+        if let Some(group) = item["options"].as_array() {
+            out.extend(group.iter().filter_map(|v| v["value"].as_str()));
+        } else if let Some(v) = item["value"].as_str() {
             out.push(v);
-        } else {
-            out.extend(
-                list(&item["options"])
-                    .iter()
-                    .filter_map(|v| v["value"].as_str()),
-            );
         }
     }
     out
@@ -197,14 +206,28 @@ impl Adapter {
         self.request(method, params);
     }
 
+    pub(crate) fn acp_selection_failed(&self) -> bool {
+        self.turn.acp.selection == Selection::Rejected
+    }
+
+    fn reject_selection(&mut self, details: Value) {
+        self.turn.acp.selection = Selection::Rejected;
+        self.fail(details);
+    }
+
+    fn acp_set(&mut self, next: Selection, key: &str, value: &str) {
+        self.turn.acp.selection = next;
+        self.request(
+            "session/set_config_option",
+            json!({"sessionId":self.thread,"configId":key,"value":value}),
+        );
+    }
+
     fn acp_configure(&mut self, response: &Value, resumed: bool) {
-        let unconfirmed = "Antigravity did not confirm the resumed session's model and effort";
-        if response["configOptions"].is_array() {
-            self.turn.acp.options = response["configOptions"].clone();
-        } else if self.turn.acp.recover_options {
-            self.fail(failure(unconfirmed));
-            return;
-        }
+        const UNCONFIRMED: &str = concat!(
+            "Antigravity resumed without a model list and did not confirm the requested ",
+            "model and effort. The next turn will reopen this conversation."
+        );
         let mut effort = self.effort().to_owned();
         if effort.is_empty() {
             effort = "high".into();
@@ -221,58 +244,62 @@ impl Adapter {
             })
             .map_or(requested, |(base, _)| base)
             .to_owned();
-        let menu = self.turn.acp.options.clone();
-        let options = list(&menu);
-        let model_menu = options.iter().find(|o| o["id"] == "model");
-        let thinking = options.iter().find(|o| o["category"] == "thought_level");
+        let legacy = format!("{model}-{effort}");
+        let state = &mut self.turn.acp;
+        let prior = std::mem::take(&mut state.options);
+        let menu = if response["configOptions"].is_array() {
+            &response["configOptions"]
+        } else {
+            state.bare_change |= state.selection != Selection::Opening;
+            &prior
+        };
+        let mut selectors = list(menu).iter().filter(|o| o["type"] == "select");
+        let model_menu = selectors.clone().find(|o| o["id"] == "model");
+        let thinking = selectors.find(|o| o["category"] == "thought_level");
         if resumed && model_menu.is_none() {
-            self.turn.acp.recover_options = true;
-            self.request(
-                "session/set_config_option",
-                json!({"sessionId":self.thread,"configId":"model","value":model}),
-            );
+            state.recover_options = true;
+            self.acp_set(Selection::Discover, "model", &model);
             return;
         }
-        if self.turn.acp.recover_options && model_menu.is_none() {
-            self.fail(failure(unconfirmed));
+        if state.selection == Selection::Discover && model_menu.is_none() {
+            self.reject_selection(failure(UNCONFIRMED));
             return;
         }
-        for option in [model_menu, thinking].into_iter().flatten() {
-            let key = string(&option["id"]);
+        if matches!(state.selection, Selection::Opening | Selection::Discover)
+            && let Some(option) = model_menu
+        {
             let offered = values(option);
-            let want = if key == "model" {
-                if offered.contains(&model.as_str()) {
-                    model.clone()
-                } else {
-                    format!("{model}-{effort}")
-                }
+            let target = if offered.contains(&model.as_str()) {
+                &model
+            } else if offered.contains(&legacy.as_str()) {
+                &legacy
             } else {
-                effort.clone()
+                self.reject_selection(failure("Antigravity model unavailable for this session"));
+                return;
             };
-            if !offered.contains(&want.as_str()) {
-                if key == "model" {
-                    self.fail(failure("Antigravity model unavailable for this session"));
-                    return;
-                }
-                continue;
-            }
-            if option["currentValue"] != want && self.turn.acp.configured.insert(key.to_owned()) {
-                self.request(
-                    "session/set_config_option",
-                    json!({"sessionId":self.thread,"configId":key,"value":want}),
-                );
+            if option["currentValue"] != target.as_str() {
+                // A bare acknowledgement can still use a previously listed
+                // thinking selector. It can never prove recovery.
+                state.options = menu.clone();
+                self.acp_set(Selection::Model, "model", target);
                 return;
             }
         }
-        if self.turn.acp.recover_options {
-            let selected = model_menu
-                .map(|m| string(&m["currentValue"]))
-                .unwrap_or_default();
-            let level = thinking
-                .map(|m| string(&m["currentValue"]))
-                .unwrap_or_default();
-            if selected != format!("{model}-{effort}") && (selected != model || level != effort) {
-                self.fail(failure(unconfirmed));
+        if state.selection != Selection::Effort
+            && let Some(option) = thinking
+            && option["currentValue"] != effort
+            && values(option).contains(&effort.as_str())
+        {
+            self.acp_set(Selection::Effort, string(&option["id"]), &effort);
+            return;
+        }
+        if state.recover_options {
+            let selected = model_menu.and_then(|o| o["currentValue"].as_str());
+            let level = thinking.and_then(|o| o["currentValue"].as_str());
+            let confirmed = selected == Some(legacy.as_str())
+                || (selected == Some(model.as_str()) && level == Some(effort.as_str()));
+            if state.bare_change || !confirmed {
+                self.reject_selection(failure(UNCONFIRMED));
                 return;
             }
         }
@@ -316,8 +343,11 @@ impl Adapter {
             let reason = error["message"]
                 .as_str()
                 .unwrap_or("Antigravity request failed");
-            let details = refused(reason);
-            if matches!(method, "session/load" | "session/resume")
+            let mut details = refused(reason);
+            if method == "session/set_config_option" {
+                details["error"] = json!(format!("Antigravity {method} failed: {reason}"));
+                self.reject_selection(details);
+            } else if matches!(method, "session/load" | "session/resume")
                 && self.settings["require_existing_session"] != true
                 && details["class"] == "provider_error"
             {

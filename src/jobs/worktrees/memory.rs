@@ -1,8 +1,13 @@
 //! Commit only the two documented memory folders in a sealed fixture.
 use super::{Tree, git, inside, other_operation, revision};
+use crate::jobs::process::git_with_index;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, fs::File, io, path::Path};
+use tempfile::TempPath;
+
+#[cfg(test)]
+mod tests;
 
 fn available(admin: &Path) -> Result<()> {
     ensure!(
@@ -14,10 +19,27 @@ fn available(admin: &Path) -> Result<()> {
     Ok(())
 }
 
+// Use Git's own lock name to exclude concurrent index writers. Git uses
+// a separate lock for updates to the copy named by GIT_INDEX_FILE.
+fn copy_index(admin: &Path, index: &Path) -> Result<TempPath> {
+    let pending = inside(admin, "index.lock")?;
+    let mut output = File::create_new(&pending)?;
+    let pending = TempPath::try_from_path(pending)?;
+    let mut input = File::open(index)?;
+    let metadata = input.metadata()?;
+    ensure!(metadata.len() <= 20_000_000, "index too large");
+    io::copy(&mut input, &mut output)?;
+    // Git uses the index timestamp to spot same-tick working tree edits.
+    output.set_modified(metadata.modified()?)?;
+    Ok(pending)
+}
+
 pub(super) async fn commit(dir: &Path, admin: &Path, run_id: &str) -> Result<bool> {
     crate::hub::segment(run_id)?;
     available(admin)?;
-    let status = git(
+    let index = inside(admin, "index")?;
+    let pending = copy_index(admin, &index)?;
+    let status = git_with_index(
         dir,
         &[
             "status",
@@ -29,6 +51,7 @@ pub(super) async fn commit(dir: &Path, admin: &Path, run_id: &str) -> Result<boo
             "memory/",
             "knowledge/",
         ],
+        Some(&pending),
     )
     .await?;
     if status.is_empty() {
@@ -43,8 +66,14 @@ pub(super) async fn commit(dir: &Path, admin: &Path, run_id: &str) -> Result<boo
             name.starts_with("memory/") || name.starts_with("knowledge/"),
             "unexpected memory path"
         );
-        // Never replace a staged version with a second edit. A staged
-        // deletion followed by a new draft produces two separate records.
+        // An ignored replacement for a staged deletion has no second
+        // status record. A path-limited commit would read it from disk.
+        if record.starts_with("D  ") {
+            ensure!(
+                !inside(dir, name)?.try_exists()?,
+                "staged memory deletion has a replacement"
+            );
+        }
         let simple = matches!(
             &record[..3],
             "?? " | " A " | " M " | " D " | "A  " | "M  " | "D  "
@@ -64,7 +93,7 @@ pub(super) async fn commit(dir: &Path, admin: &Path, run_id: &str) -> Result<boo
     if !new.is_empty() {
         let mut args = vec!["--literal-pathspecs", "add", "--intent-to-add", "--"];
         args.extend(new);
-        git(dir, &args).await?;
+        git_with_index(dir, &args, Some(&pending)).await?;
     }
     let message = format!("Memory from run {run_id}\n\nTico-Run: {run_id}");
     let mut args = vec![
@@ -76,7 +105,8 @@ pub(super) async fn commit(dir: &Path, admin: &Path, run_id: &str) -> Result<boo
         "--",
     ];
     args.extend(paths.iter().map(String::as_str));
-    git(dir, &args).await?;
+    git_with_index(dir, &args, Some(&pending)).await?;
+    pending.persist(index).map_err(|error| error.error)?;
     Ok(true)
 }
 
