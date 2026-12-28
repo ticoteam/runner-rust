@@ -54,6 +54,17 @@ fn runtime(name: &str) -> Option<Runtime> {
     }
 }
 
+/// A specific harness cannot change which runtime was selected by the hub.
+/// Older synthetic claims may provide only one field or a known alias.
+pub(crate) fn mismatched_harness(config: &Value) -> bool {
+    let requested = string(&config["runtime"]);
+    let harness = string(&config["harness"]);
+    !requested.is_empty()
+        && !harness.is_empty()
+        && requested != harness
+        && (runtime(requested).is_none() || runtime(requested) != runtime(harness))
+}
+
 fn id() -> String {
     Uuid::new_v4().to_string()
 }

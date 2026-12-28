@@ -114,7 +114,11 @@ impl Accounts {
                         .as_str()
                         .is_some_and(|s| s.starts_with("tico-"))
                 {
+                    // Never reset the age of the borrowed key on a hop.
                     hop["synthetic_integrations"] = json!({"gateway":true});
+                    if let Some(age) = config["synthetic_integrations"].get("gateway_age_seconds") {
+                        hop["synthetic_integrations"]["gateway_age_seconds"] = age.clone();
+                    }
                 }
                 if let Some(profile) = config.get("profile") {
                     hop["profile"] = profile.clone();

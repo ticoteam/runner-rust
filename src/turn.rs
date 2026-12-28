@@ -1139,7 +1139,8 @@ impl Engine {
             Ok(Some(value)) if self.attempt_grants => Some(value),
             _ => return self.unstarted(id, &control, false).await,
         };
-        let mut held = if grant.is_none() {
+        let mismatched = crate::providers::mismatched_harness(&attempt["config"]);
+        let mut held = if grant.is_none() && !mismatched {
             held::Hold::read(&attempt["config"])
         } else {
             None
@@ -1204,7 +1205,15 @@ impl Engine {
         let burst = attempt["burst_repository"].as_str();
         let mut burst_problem = None;
         let mut burst_screen = crate::redaction::Redactor::default();
-        let placement = if space.scratch() || *control.borrow() != Control::Run {
+        let placement = if mismatched {
+            // A legacy server may still pair Antigravity with Gemini. Do
+            // not activate a login, prepare Git or try a fallback on its behalf.
+            let reason = "The harness and runtime differ. Update the server and retry this turn.";
+            stream.append("error", json!({"error":reason})).await?;
+            report.error = json!(reason);
+            providers.clear();
+            Ok(None)
+        } else if space.scratch() || *control.borrow() != Control::Run {
             Ok(None)
         } else {
             let preparing = control.clone();

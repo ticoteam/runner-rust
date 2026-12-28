@@ -57,15 +57,6 @@ fn hop(config: &Value, row: &Value, name: &str, model: &str, effort: Option<&str
         }
     }
     if gateway(&next) {
-        // A replacement lease inherits the gateway grant only. Other
-        // integrations belong to the original provider.
-        let grants = &config["synthetic_integrations"];
-        if grants["gateway"] == true {
-            next["synthetic_integrations"] = json!({"gateway":true});
-            if let Some(age) = grants.get("gateway_age_seconds") {
-                next["synthetic_integrations"]["gateway_age_seconds"] = age.clone();
-            }
-        }
         for field in ["gateway_inputs", "gateway_limits"] {
             if let Some(catalog) = config.get(field) {
                 next[field] = catalog.clone();

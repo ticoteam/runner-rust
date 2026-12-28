@@ -567,3 +567,39 @@ async fn expired_gateway_primary_is_refused_before_its_harness_starts() -> Resul
 async fn expired_gateway_fallback_is_refused_before_its_harness_starts() -> Result<()> {
     gateway_before_launch(true).await
 }
+
+#[tokio::test]
+async fn mismatched_harness_never_starts_a_provider_or_fallback() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    for (id, runtime, harness) in [
+        ("legacy", "gemini", "antigravity"),
+        ("wrong", "codex", "claude"),
+    ] {
+        let mut config = with_side("normal", "side");
+        config["runtime"] = json!(runtime);
+        config["harness"] = json!(harness);
+        let turn = fixture.run_with_starts(claim(id, &config), 0).await?;
+        assert_eq!(turn.result()["outcome"], "interrupted");
+        assert_eq!(turn.moves(), 0);
+        assert!(turn.events.iter().any(|event| {
+            event["kind"] == "error"
+                && event["payload"]["error"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("harness and runtime differ"))
+        }));
+    }
+    let log = std::fs::read_to_string(fixture.root.path().join("runner-state/flight.ndjson"))?;
+    let rows = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in ["legacy", "wrong"] {
+        let row = rows
+            .iter()
+            .find(|r| r["attempt"] == id)
+            .expect("missing turn");
+        assert!(row["phases"].get("harness_started").is_none());
+        assert!(row["phases"].get("harness_spawned").is_none());
+    }
+    Ok(())
+}

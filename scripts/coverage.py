@@ -2915,6 +2915,9 @@ relate("execute/tests", "tests/fallback_sessions", "expired_gateway_primary_is_r
 relate("execute/tests", "tests/fallback_sessions", "expired_gateway_fallback_is_refused_before_its_harness_starts",
        "an_expired_gateway_fallback_is_refused_before_its_harness_starts")
 
+relate("execute/tests", "tests/fallback_sessions", "mismatched_harness_never_starts_a_provider_or_fallback",
+       "a_harness_on_another_runtime_fails_the_turn_without_starting_any_cli")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
