@@ -322,11 +322,10 @@ mod tests {
         pause();
         let expired = response.chunk();
         tokio::pin!(expired);
-        tokio::select! {
-            biased;
-            _ = &mut expired => panic!("stream did not reset the inactivity timer"),
-            _ = advance(Duration::from_secs(91)) => {}
-        }
+        assert!(futures_util::poll!(&mut expired).is_pending());
+        advance(Duration::from_secs(89)).await;
+        assert!(futures_util::poll!(&mut expired).is_pending());
+        advance(Duration::from_secs(2)).await;
         assert!(expired.await.unwrap_err().is_timeout());
         Ok(())
     }

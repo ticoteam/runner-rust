@@ -58,6 +58,7 @@ struct Data {
     burst: bool,
     start_keys: Vec<String>,
     thread_posts: Vec<(String, Value)>,
+    faults: Vec<Value>,
     compute: bool,
     stop_compute: bool,
     refuse_end: Option<StatusCode>,
@@ -133,6 +134,10 @@ async fn route(
     let k = key(&headers);
     let parts: Vec<_> = path.split('/').collect();
     let reply = match parts.as_slice() {
+        ["runners", "errors"] => {
+            hub.faults.push(body);
+            json!({})
+        }
         ["runners", "heartbeat"] => {
             hub.beats.push(body.clone());
             if hub.reject_indices && hub.beats.len() == 1 {
@@ -1349,13 +1354,16 @@ async fn negotiated_source_identity_precedes_work_and_retries_without_a_second_p
         assert_eq!(saved["model"], "fixture");
         assert_eq!(result["outcome"], "completed");
         assert_eq!(result["text"], "Synthetic reply");
-        assert_eq!(
-            hub.events[id]
-                .iter()
-                .filter(|event| event["kind"] == "message")
-                .count(),
-            1
-        );
+        // Claude sends an assistant block followed by the finalized reply.
+        let replies: Vec<_> = hub.events[id]
+            .iter()
+            .filter(|event| event["kind"] == "message")
+            .map(|event| &event["payload"])
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["final"], false);
+        assert_eq!(replies[1]["final"], true);
+        assert!(replies.iter().all(|row| row["text"] == "Synthetic reply"));
     }
     Ok(())
 }
@@ -1372,5 +1380,34 @@ async fn confirmed_primary_session_updates_only_a_negotiated_hub() -> Result<()>
     assert_eq!(body.as_object().unwrap().len(), 1);
     assert_ne!(body["thread_id"], hub.start_bodies[0]["thread_id"]);
     assert_eq!(hub.saved["complete:primary"]["outcome"], "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_panic_recovers_ordered_output_and_frees_the_lane() -> Result<()> {
+    let crash = attempt("crash", "codex", "worker-panic");
+    let mut next = attempt("next", "codex", "ok");
+    next["lane"] = crash["lane"].clone();
+    let f = Fixture::new(vec![crash, next]).await?;
+    let mut cfg = Config::open(&f.root.path().join("runner.json"))?;
+    cfg.integrations = json!({"faults":{"synthetic":true}});
+    cfg.save()?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.completed, ["crash", "next"]);
+    assert_eq!(h.starts, h.completed);
+    let failed = &h.saved["complete:crash"];
+    assert_eq!(failed["outcome"], "interrupted");
+    assert_eq!(failed["text"], "Turn interrupted by a worker fault");
+    assert_eq!(failed["last_seq"], 1);
+    assert_eq!(h.events["crash"].len(), 1);
+    assert_eq!(h.events["crash"][0]["kind"], "status");
+    assert_eq!(h.saved["complete:next"]["text"], "Synthetic reply");
+    assert_eq!(h.faults.len(), 1);
+    let notices = h.faults[0]["panics"].as_array().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["file"], "src/turn.rs");
+    assert_eq!(notices[0].as_object().unwrap().len(), 2);
+    assert!(!h.faults[0].to_string().contains("synthetic worker fault"));
     Ok(())
 }

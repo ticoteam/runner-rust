@@ -1038,6 +1038,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "futures-util",
  "hyper",
  "hyper-util",
  "libc",

@@ -2,7 +2,7 @@
 //! Replay discards only an unterminated suffix and rejects malformed complete records.
 
 use super::Row;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -153,8 +153,7 @@ impl Journal {
             .read(true)
             .append(true)
             .open(path)?;
-        file.try_lock()
-            .map_err(|_| anyhow::anyhow!("delivery log unavailable"))?;
+        file.try_lock().context("delivery log unavailable")?;
         #[cfg(unix)]
         {
             File::open(&dir)?.sync_all()?;

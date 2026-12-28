@@ -4,6 +4,7 @@ mod diagnostics;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use runner_rust::{
+    faults::Faults,
     hub::{Refusal, segment},
     state::Config,
     supervisor, synthetic,
@@ -178,7 +179,11 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("tico-runner: {e}");
+            if e.chain().any(|cause| cause.is::<tokio::task::JoinError>()) {
+                eprintln!("tico-runner: worker stopped unexpectedly");
+            } else {
+                eprintln!("tico-runner: {e}");
+            }
             if e.is::<Refusal>() {
                 ExitCode::FAILURE
             } else {
@@ -249,7 +254,21 @@ async fn dispatch(cli: Cli) -> Result<bool> {
     let mut success = true;
     let result = match cli.command {
         Action::Run { once } => {
-            supervisor::run(cfg, once, signal()).await?;
+            // This process runs exactly one synthetic supervisor. The default
+            // hook would print the payload, source path and possibly a trace.
+            let faults = Faults::default();
+            let recorder = faults.clone();
+            std::panic::set_hook(Box::new(move |info| recorder.capture(info)));
+            let fixture = &cfg.integrations["faults"];
+            if cfg!(panic = "unwind")
+                && fixture["synthetic"] == true
+                && fixture["panic_before_maintenance"] == true
+            {
+                for _ in 0..2 {
+                    let _ = std::panic::catch_unwind(|| panic!("synthetic panic payload"));
+                }
+            }
+            supervisor::run_with_faults(cfg, once, signal(), faults).await?;
             return Ok(true);
         }
         Action::Doctor => {

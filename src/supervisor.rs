@@ -106,6 +106,7 @@ struct Active {
     control: watch::Sender<Control>,
 }
 struct Supervisor {
+    faults: crate::faults::Faults,
     config: Config,
     engine: Engine,
     jobs: Jobs,
@@ -222,6 +223,7 @@ impl Supervisor {
         forced: bool,
     ) -> Result<()> {
         let hub = &self.engine.hub;
+        self.faults.report(hub).await;
         if let Some(answer) = self.update.poll(hub).await? {
             let features = &answer["features"];
             self.engine.thread_features(features);
@@ -806,6 +808,15 @@ impl Supervisor {
 }
 
 pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
+    run_with_faults(config, once, shutdown, crate::faults::Faults::default()).await
+}
+
+pub async fn run_with_faults(
+    config: Config,
+    once: bool,
+    shutdown: impl Future<Output = ()>,
+    faults: crate::faults::Faults,
+) -> Result<()> {
     let engine = Engine::new(&config)?;
     let _lock = engine.store.acquire()?;
     let _flight = crate::state::flight::start(&engine.store);
@@ -822,6 +833,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
     let side = SideJobs::new(&engine.store.0)?;
     let update = Policy::new(&config)?;
     let mut runner = Supervisor {
+        faults,
         limit: config.capacity,
         config,
         engine,
@@ -854,5 +866,6 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
     let result = runner.drive(once, shutdown).await;
     runner.report_shutdown.send_replace(true);
     runner.side.stop().await;
+    runner.faults.report(&runner.engine.hub).await;
     result.and(runner.engine.close_kept().await)
 }

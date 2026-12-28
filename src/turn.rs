@@ -16,6 +16,7 @@ use crate::{
     state::{self, Store, flight},
 };
 use anyhow::{Context, Result, ensure};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -393,6 +394,7 @@ pub struct Engine {
     goals: crate::providers::native_goals::GoalCounts,
     python_pi: bool,
     bot_workspaces: bool,
+    synthetic_faults: bool,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
@@ -418,6 +420,7 @@ impl Engine {
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
             bot_workspaces: config.integrations["bot_workspaces"] == true,
+            synthetic_faults: config.integrations["faults"]["synthetic"] == true,
             catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
             hub,
@@ -589,19 +592,7 @@ impl Engine {
                     .and_then(|n| n.to_str())
                     .context("bad pending id")?,
             )?;
-            let mut body: Value = state::read(&path)?;
-            match self.delivery.start(&self.store.0, id, self.publisher()) {
-                Ok(stream) => body["last_seq"] = json!(stream.finish().await?),
-                Err(err) if err.is::<LeaseLost>() => {
-                    self.delivery.retire(&self.store.0, id)?;
-                    continuity::settle(&self.store, id, false)?;
-                    shared::finish(&self.store, id)?;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-            state::write(&path, &body)?;
-            if let Err(e) = self.complete(id, &body).await {
+            if let Err(e) = self.recover_pending(id, false).await {
                 if e.is::<LeaseLost>() {
                     self.delivery.retire(&self.store.0, id)?;
                     continuity::settle(&self.store, id, false)?;
@@ -613,6 +604,39 @@ impl Engine {
         }
         Ok(())
     }
+    async fn recover_pending(&self, id: &str, worker_failed: bool) -> Result<()> {
+        if shared::finished(&self.store, id)? {
+            return Ok(());
+        }
+        let path = self.store.pending(id)?;
+        let mut body: Value = state::read(&path)?;
+        if worker_failed && body.get("error").is_some() {
+            body["error"] = json!("Turn interrupted by a worker fault");
+        }
+        // Dropping the stream requests cancellation. Its final file write
+        // can briefly retain the lock. Never open a second writer.
+        let until = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            match self.delivery.start(&self.store.0, id, self.publisher()) {
+                Ok(stream) => break stream,
+                Err(err)
+                    if worker_failed
+                        && Instant::now() < until
+                        && matches!(
+                            err.downcast_ref::<std::fs::TryLockError>(),
+                            Some(std::fs::TryLockError::WouldBlock)
+                        ) =>
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        body["last_seq"] = json!(stream.finish().await?);
+        state::write(&path, &body)?;
+        self.complete(id, &body).await
+    }
+
     pub async fn run(
         &self,
         attempt: Value,
@@ -670,10 +694,19 @@ impl Engine {
                 }
             });
         });
+        // Keep the reservation and its renewal alive while recovering the
+        // failed worker. The failed future is dropped before reopening its log.
+        let work = async {
+            let run = self.execute(id, &attempt, control.clone(), wake, places, gate);
+            match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                Ok(outcome) => outcome,
+                Err(_) => self.recover_pending(id, true).await,
+            }
+        };
         let result = tokio::select! {
             biased;
             _=lost.wait_for(|v|*v==Control::Lost)=>Err(LeaseLost.into()),
-            result=self.execute(id,&attempt,control.clone(),wake,places,gate)=>result,
+            result=work=>result,
         };
         supervisors.shutdown().await;
         flight::end(
@@ -1063,6 +1096,9 @@ impl Engine {
                 }
                 acknowledged = true;
                 stream.append("status", json!({"waiting":""})).await?;
+                if self.synthetic_faults && settings["synthetic_case"] == "worker-panic" {
+                    panic!("synthetic worker fault");
+                }
                 if let Some(note) = checkout.as_ref().and_then(|c| c.warning.as_ref()) {
                     stream.append("diagnostic", json!({"text": note})).await?;
                 }

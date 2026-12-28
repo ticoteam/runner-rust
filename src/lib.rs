@@ -5,6 +5,7 @@ pub mod continuity;
 pub mod delivery;
 pub mod disk_cleanup;
 mod drain;
+pub mod faults;
 pub mod follow;
 pub mod harnesses;
 pub mod host_readiness;
