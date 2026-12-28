@@ -45,6 +45,12 @@ The tests through the executable are in [tests/codex_reaper.rs](../tests/codex_r
 
 The engine loads a synthetic control at startup. When a Codex child cannot be kept, the attempt waits for the cleanup watch and appends a diagnostic if the wait fails or expires. The detached task still owns the child. [Hosted x64 at 89fa2a0](https://github.com/ticoteam/runner-rust/actions/runs/52372096444) passed the executable controls and the unit check for eventual reaping.
 
+## Writer identity during cleanup
+
+The [later managed checks](../tests/codex_reaper.rs) originally switched from one synthetic case to another. That changes the [session identity](../src/state.rs). The [32280c1 run](https://github.com/ticoteam/runner-rust/actions/runs/52380544456) failed both the delayed and unconfirmed replacement checks. Their corrected fixture uses one case with different requests. Before acknowledging each completion the test hub reads the primary slot owned by that attempt from the disposable database in read-only mode. The two attempts must use the same slot for both refusal and delay checks. Changing only the conversation must produce two slots and allow the second start. The observation does not log slot values.
+
+These three checks require a new run. Their delay assertion uses the time between starts, so a sufficiently slow claim can satisfy the lower bound by itself. The independent paused-clock keeper tests exercise the wait without relying on wall time.
+
 ## Limits
 
 - No real child refuses to be reaped here. The pending control delays the wait. An uninterruptible child remains unproved.

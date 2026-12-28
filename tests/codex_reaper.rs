@@ -7,8 +7,10 @@ use axum::{
     extract::{Path, State},
     routing::{get, post},
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -18,6 +20,8 @@ const LIMIT: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 struct Hub {
+    database: Option<PathBuf>,
+    slots: Vec<rusqlite::Result<String>>,
     offer: Option<Value>,
     next: Option<Value>,
     second_started: Option<Instant>,
@@ -27,6 +31,37 @@ struct Hub {
     events: Vec<Value>,
     /// The result, how long after the start it came, and the events by then.
     done: Vec<(Value, Duration, usize)>,
+}
+
+impl Hub {
+    /// Observe the reservation while completion is still unacknowledged.
+    /// A later query can miss a binding released by settlement.
+    fn observe_slot(&mut self, attempt: &str) {
+        let Some(path) = &self.database else { return };
+        let slot =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|db| {
+                db.busy_timeout(Duration::from_millis(100))?;
+                db.query_row(
+                    "SELECT slot FROM bindings WHERE owner=?1 AND side=0",
+                    [attempt],
+                    |row| row.get::<_, String>(0),
+                )
+            });
+        self.slots.push(slot);
+    }
+
+    fn check_slots(&self, same: bool) {
+        let [first, second] = self.slots.as_slice() else {
+            panic!("expected two attempts to reach completion");
+        };
+        let first = first.as_ref().expect("primary binding for attempt one");
+        let second = second.as_ref().expect("primary binding for attempt two");
+        assert_eq!(
+            first == second,
+            same,
+            "unexpected conversation slot selection"
+        );
+    }
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -55,6 +90,7 @@ async fn answer(
             json!({"ack_seq":hub.second_events.len()})
         }
         "attempts/two/complete" => {
+            hub.observe_slot("two");
             assert!(hub.second_result.replace(body).is_none());
             json!({"accepted":true})
         }
@@ -70,6 +106,7 @@ async fn answer(
         }
         "attempts/one/complete" => {
             let after = hub.started.unwrap().elapsed();
+            hub.observe_slot("one");
             let events = hub.events.len();
             hub.done.push((body, after, events));
             hub.offer = hub.next.take();
@@ -124,6 +161,12 @@ async fn launch(hub: &Shared, control: &str) -> Result<()> {
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
     let root = tempfile::tempdir()?;
+    {
+        let mut data = hub.lock().unwrap();
+        if data.next.is_some() {
+            data.database = Some(root.path().join("runner-state/continuity.sqlite"));
+        }
+    }
     let config = root.path().join("runner.json");
     let settings = json!({
         "synthetic":true, "url":format!("http://{address}"), "capacity":1,
@@ -239,6 +282,7 @@ async fn the_next_writer_waits_past_the_cleanup_diagnostic() -> Result<()> {
     let hub = consecutive();
     launch(&hub, "pending").await?;
     let state = hub.lock().unwrap();
+    state.check_slots(true);
     assert_eq!(state.done.len(), 1);
     assert_eq!(state.done[0].0["outcome"], "failed");
     assert!(state.events.iter().any(|row| {
@@ -266,6 +310,7 @@ async fn an_unconfirmed_exit_refuses_the_next_writer() -> Result<()> {
     let hub = consecutive();
     launch(&hub, "interrupted").await?;
     let state = hub.lock().unwrap();
+    state.check_slots(true);
     assert_eq!(state.done.len(), 1);
     assert_eq!(state.done[0].0["outcome"], "failed");
     assert!(state.second_started.is_none());
@@ -290,6 +335,7 @@ async fn an_unconfirmed_exit_does_not_block_a_different_conversation() -> Result
     hub.lock().unwrap().next.as_mut().unwrap()["conversation"]["id"] = json!("elsewhere");
     launch(&hub, "interrupted").await?;
     let state = hub.lock().unwrap();
+    state.check_slots(false);
     assert_eq!(state.done.len(), 1);
     assert_eq!(state.done[0].0["outcome"], "failed");
     assert!(state.second_started.is_some());
