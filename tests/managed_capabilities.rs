@@ -71,7 +71,7 @@ const ROLLBACK: [usize; 41] = [
 
 fn initial(without: &[usize]) -> Vec<&'static str> {
     (1..=PIN.len())
-        .filter(|p| ![17, 29, 31, 32, 41].contains(p))
+        .filter(|p| ![17, 41].contains(p))
         .filter(|p| cfg!(target_os = "linux") || ![35, 36, 40].contains(p))
         .filter(|p| !without.contains(p))
         .map(|p| PIN[p - 1])
@@ -83,7 +83,7 @@ fn fixture() -> Value {
         "local":{"synthetic":true,"capacity":1,"screen":true,"integrations":{
             "profile_logins":true,"claude_login":true,"antigravity_plan":true,
             "inbox_rewrites":true,"attempt_grants":true,"accounts":{"disabled":[]},
-            "screen_fixture":true,"browser_fixture":true,
+            "screen_fixture":true,"browser_fixture":true,"model_exit_fixture":true,
             "compute_jobs_v2":{"work_bytes":2147483648_u64,"docker_access":false}
         }},
         "features":{"screen_v1":true,"readiness_browser":true,
@@ -104,7 +104,7 @@ struct Hub {
 
 // Accept a reduced list before the 20-post limit, then issue another
 // heartbeat hint to check that the refused names stay out on a fresh post.
-const FIRST_BATCH: usize = 18;
+const INTERMEDIATE: [usize; 2] = [20, 39];
 
 async fn serve(State(shared): State<Arc<Mutex<Hub>>>, uri: Uri, body: Bytes) -> Response {
     let mut hub = shared.lock().unwrap();
@@ -142,7 +142,7 @@ async fn serve(State(shared): State<Arc<Mutex<Hub>>>, uri: Uri, body: Bytes) -> 
             let post = hub.beats.len();
             if !hub.rollback || empty {
                 json!({"restart":true})
-            } else if post == 1 || post == FIRST_BATCH + 2 {
+            } else if post == 1 || INTERMEDIATE.contains(&post) {
                 hub.wake.send(()).unwrap();
                 json!({"burst_lease":{"confirmed_at_ms":post,"run_seconds":90,"draining":false}})
             } else {
@@ -190,9 +190,9 @@ async fn all_opt_ins_keep_pin_order_through_every_supported_rollback() -> Result
     expected.push("burst_lease_v1");
     assert_eq!(
         expected.len(),
-        if cfg!(target_os = "linux") { 37 } else { 34 }
+        if cfg!(target_os = "linux") { 40 } else { 37 }
     );
-    assert_eq!(beats.len(), expected.len() + 3);
+    assert_eq!(beats.len(), expected.len() + 2 + INTERMEDIATE.len());
     assert_eq!(beats[1]["capabilities"], json!(expected));
     let mut post = 2;
     for position in ROLLBACK {
@@ -203,7 +203,7 @@ async fn all_opt_ins_keep_pin_order_through_every_supported_rollback() -> Result
         expected.remove(index);
         assert_eq!(beats[post]["capabilities"], json!(expected), "drop {name}");
         post += 1;
-        if post == FIRST_BATCH + 2 {
+        if INTERMEDIATE.contains(&post) {
             assert_eq!(beats[post]["capabilities"], json!(expected), "fresh post");
             post += 1;
         }
@@ -244,6 +244,11 @@ async fn disabling_one_gate_preserves_every_unrelated_offer() -> Result<()> {
         ("/local/integrations/screen_fixture", json!(false), &[36]),
         ("/features/screen_v1", json!(false), &[36]),
         ("/local/integrations/browser_fixture", json!("true"), &[37]),
+        (
+            "/local/integrations/model_exit_fixture",
+            json!("true"),
+            &[29, 31, 32],
+        ),
         ("/features/readiness_browser", json!(false), &[]),
         ("/config/computer_logins_v1", json!(false), &[39]),
         ("/primary/0/computer_logins_v1", json!(false), &[39]),

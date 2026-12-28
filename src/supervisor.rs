@@ -461,6 +461,7 @@ impl Supervisor {
             readiness["browser"] = browser;
         }
         let offers = offers::Enabled {
+            model_exit: local.integrations["model_exit_fixture"] == true,
             logins: logins_enabled,
             claude: self.plans.is_some(),
             screen: offers_screen,
@@ -621,6 +622,9 @@ impl Supervisor {
             }
         };
         self.negotiation.accepted(&heartbeat);
+        self.engine
+            .integrations
+            .model_accepted(&body["capabilities"], heartbeat.model_exit == Some(true));
         self.engine
             .integrations
             .accepted_offers(&body["capabilities"]);

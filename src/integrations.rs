@@ -6,6 +6,7 @@ mod browser;
 mod files;
 mod hints;
 pub mod mcp;
+mod model_exit;
 mod relay;
 mod screen;
 mod session;
@@ -34,6 +35,7 @@ struct State {
     hints: hints::Hints,
     screen: screen::Screen,
     managed_browser: browser::Managed,
+    model: Option<model_exit::Listener>,
     voice: BTreeMap<(String, String), Weak<Notify>>,
     permissions: access::Permissions,
 }

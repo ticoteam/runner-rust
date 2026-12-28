@@ -275,19 +275,6 @@ impl Usage {
     }
 }
 
-// Claude uses its own default window unless the turn supplies a positive
-// token count. Keep integer precision before truncating fractional numbers.
-fn compact_window(value: &Value) -> Option<i64> {
-    let tokens = match value {
-        Value::String(raw) => raw.trim().parse().ok()?,
-        Value::Bool(true) => 1,
-        _ => value
-            .as_i64()
-            .or_else(|| value.as_f64().map(|n| n as i64))?,
-    };
-    (tokens > 0).then_some(tokens)
-}
-
 impl Adapter {
     fn claude_memory_dir(&self) -> Option<&str> {
         self.settings["memory_dir"]

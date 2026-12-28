@@ -5,6 +5,7 @@ use serde_json::Value;
 #[derive(Clone, Copy)]
 enum Gate {
     Base,
+    ModelExit,
     Logins,
     Claude,
     Plain,
@@ -48,7 +49,10 @@ const OFFERS: &[(&str, Gate, i8)] = &[
     ("voice_session_resume_v1", Base, 15),
     ("voice_inputs_v1", Base, 14),
     ("relay_hints_v1", Base, 13),
+    ("model_exit_v1", ModelExit, 11),
     ("antigravity_plan_v1", Antigravity, 10),
+    ("model_exit_claude_v1", ModelExit, 9),
+    ("model_exit_codex_v1", ModelExit, 8),
     ("burst_preparation_v1", Base, 7),
     ("antigravity_acp_v1", Antigravity, 6),
     ("compute_jobs_v1", Linux, 3),
@@ -61,6 +65,7 @@ const OFFERS: &[(&str, Gate, i8)] = &[
 ];
 
 pub(super) struct Enabled {
+    pub model_exit: bool,
     pub logins: bool,
     pub claude: bool,
     pub plain: bool,
@@ -80,6 +85,7 @@ impl Enabled {
             .filter_map(|&(name, gate, _)| {
                 match gate {
                     Base => true,
+                    ModelExit => self.model_exit,
                     Linux => cfg!(target_os = "linux"),
                     Logins => self.logins,
                     Claude => self.claude,

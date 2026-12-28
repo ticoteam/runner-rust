@@ -187,6 +187,23 @@ impl Hub {
         Self::bounded_response(request, Duration::from_secs(40)).await
     }
 
+    pub(crate) async fn browser_file(&self, id: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
+        let path = format!("runner-browser-commands/{}/file", segment(id)?);
+        let response = self
+            .client
+            .post(self.endpoint(&path)?)
+            .query(&[("name", name)])
+            .bearer_auth("synthetic-runner")
+            .header("Idempotency-Key", format!("browser-file-{id}"))
+            .header("Content-Type", "application/octet-stream")
+            .timeout(Duration::from_secs(10))
+            .body(bytes)
+            .send()
+            .await?;
+        ensure!(response.status().is_success(), "browser transfer refused");
+        Ok(())
+    }
+
     async fn bounded_response(
         request: reqwest::RequestBuilder,
         timeout: Duration,

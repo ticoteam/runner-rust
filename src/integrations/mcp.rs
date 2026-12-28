@@ -177,11 +177,20 @@ impl Launch {
                 cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
             }
         }
-        let Some(raw) = lease.environment().get("SYNTHETIC_MCP_SERVERS") else {
-            return Ok(Self::Empty);
+        let gateway = if runtime == "pi" {
+            crate::providers::pi_gateway(settings, lease)
+        } else {
+            None
         };
-        cmd.env_remove("SYNTHETIC_MCP_SERVERS");
-        let planned: BTreeMap<String, Server> = serde_json::from_str(raw)?;
+        let raw = lease.environment().get("SYNTHETIC_MCP_SERVERS");
+        let planned: BTreeMap<String, Server> = match raw {
+            Some(raw) => {
+                cmd.env_remove("SYNTHETIC_MCP_SERVERS");
+                serde_json::from_str(raw)?
+            }
+            None if gateway.is_some() => BTreeMap::new(),
+            None => return Ok(Self::Empty),
+        };
         let mut servers = Map::new();
         let allowed = transports(runtime, settings);
         for (name, server) in planned {
@@ -203,13 +212,13 @@ impl Launch {
             };
             servers.insert(name, row);
         }
-        if servers.is_empty() {
+        if servers.is_empty() && gateway.is_none() {
             return Ok(Self::Empty);
         }
         if runtime == "codex" {
             return Ok(Self::Codex(Value::Object(servers)));
         }
-        let config = json!({"mcpServers":servers}).to_string();
+        let config = json!({"mcpServers":servers});
         if runtime == "pi" {
             let dir = tempfile::Builder::new()
                 .prefix("pi-agent-")
@@ -219,12 +228,23 @@ impl Launch {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
             }
-            let mut file = std::fs::File::create_new(dir.path().join("mcp.json"))?;
-            file.write_all(config.as_bytes())?;
+            let write = |name: &str, data: &Value| -> Result<()> {
+                let mut file = std::fs::File::create_new(dir.path().join(name))?;
+                file.write_all(&serde_json::to_vec(data)?)?;
+                Ok(())
+            };
+            write("mcp.json", &config)?;
+            if let Some((settings, catalog)) = gateway {
+                write("settings.json", &settings)?;
+                write("models.json", &catalog)?;
+            } else {
+                // No OpenRouter window is known. Leave the reserve to Pi.
+                write("settings.json", &json!({}))?;
+            }
             cmd.env("PI_CODING_AGENT_DIR", dir.path());
             return Ok(Self::Pi { _directory: dir });
         }
-        Ok(Self::Claude(config))
+        Ok(Self::Claude(config.to_string()))
     }
 }
 

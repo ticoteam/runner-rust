@@ -1,5 +1,36 @@
 use super::*;
 
+mod settings;
+pub(crate) use settings::pi_gateway;
+
+// One adapter owns one Pi thread. A maintenance turn can finish before
+// anyone reads its report, so keep these observations outside the turn.
+#[derive(Default)]
+pub(super) struct Report {
+    compacted: bool,
+    context: Option<u64>,
+}
+
+impl Report {
+    pub(super) fn record(&mut self, turn: &Turn) {
+        self.compacted |= turn.compacted;
+        if let Some(size) = turn.context.filter(|n| *n > 0) {
+            self.context = Some(size);
+        }
+    }
+}
+
+fn has_result(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(ok) => *ok,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     prompt: String,
@@ -172,6 +203,16 @@ fn model_error(reason: &str, gateway: bool) -> Value {
 }
 
 impl Adapter {
+    /// Consume the compaction notice for this thread's finished turns.
+    pub fn take_pi_compaction(&mut self) -> bool {
+        std::mem::take(&mut self.pi_report.compacted)
+    }
+
+    /// Consume the latest positive context estimate independently.
+    pub fn take_pi_context(&mut self) -> Option<u64> {
+        self.pi_report.context.take()
+    }
+
     fn pi_level(&self) -> &'static str {
         match self.effort().to_ascii_lowercase().as_str() {
             "xhigh" | "max" => "max",
@@ -498,16 +539,11 @@ impl Adapter {
                 }
                 self.turn.error = Some(error);
             }
-            "compaction_end"
-                if !self.turn.pi.manual && msg["result"].is_object() && msg["aborted"] != true =>
-            {
-                self.compacted()
-            }
             "compaction_end" if self.turn.pi.manual && msg["reason"] == "manual" => {
                 let err = string(&msg["errorMessage"]);
                 if msg["result"].is_object() || err.contains("Already compacted") {
-                    let size = count(&msg["result"]["estimatedTokensAfter"]);
-                    self.turn.context = (size > 0).then_some(size);
+                    self.turn.context = compact_window(&msg["result"]["estimatedTokensAfter"])
+                        .map(|size| size as u64);
                     self.turn.compacted = true;
                     self.pi_confirm();
                     if msg["result"]["usage"].is_object() {
@@ -526,6 +562,7 @@ impl Adapter {
                     self.pi_settle(msg["aborted"] == true);
                 }
             }
+            "compaction_end" if has_result(&msg["result"]) => self.compacted(),
             "agent_settled" if !self.turn.pi.manual => {
                 let queued = std::mem::take(&mut self.turn.pi.queued);
                 if self.turn.interrupt.is_none() && msg["aborted"] != true && !queued.is_empty() {

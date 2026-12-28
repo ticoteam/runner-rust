@@ -1407,6 +1407,43 @@ relate("drain", "src/drain", "stale_shorter_and_duplicate_grants_do_not_move_the
        "burst_deadline_survives_a_lost_stale_or_shorter_reply")
 
 
+pi_compact = "tests/pi_compaction"
+relate("hosts/pi", pi_compact, "gateway_fallback_uses_its_own_limits_and_reserve_bounds",
+       "compact_at_is_the_windows_room_for_pi_within_its_floor_and_default")
+relate("hosts/pi", pi_compact, "gateway_settings_and_catalog_share_the_selected_window",
+       "a_gateway_turn_compacts_at_compact_at_and_keeps_its_retry_and_shell_settings",
+       "a_gateway_model_takes_images_only_where_the_server_says_it_reads_them")
+relate("hosts/pi", pi_compact, "openrouter_defers_to_pi_even_with_gateway_metadata",
+       "an_openrouter_turn_keeps_pis_compaction_until_its_model_has_a_known_window")
+relate("hosts/pi", pi_compact, "an_empty_or_failed_automatic_result_does_not_mark_the_thread",
+       "a_compaction_with_a_result_marks_the_turn_and_one_that_failed_or_aborted_does_not")
+relate("hosts/pi", pi_compact, "automatic_compaction_is_reported_once_after_the_turn_ends",
+       "a_turn_that_compacts_the_session_is_recorded_for_its_thread_once")
+supplement("hosts/pi", pi_compact, "manual_estimates_and_compaction_notices_are_consumed_independently",
+           "compact_is_pis_compact_and_ends_at_its_compaction_end")
+
+browser_verbs = "src/integrations/browser/tests"
+relate("browser/verbs", browser_verbs, "browser_limits_measure_encoded_images_decoded_files_and_unicode",
+       "browser_limits_match_the_hub")
+relate("browser/verbs", browser_verbs, "references_keys_names_and_click_targets",
+       "refs_keys_and_names_are_read_the_way_a_bot_writes_them")
+relate("browser/verbs", browser_verbs, "downloads_follow_the_session",
+       "the_newest_finished_download_is_found_and_a_running_one_waited_for")
+
+model_link = "managed_model_fixture_requires_selection_and_stops_on_removal"
+relate("model_exit/tests", "tests/model_fixture", model_link,
+       "only_allowed_provider_response_headers_are_forwarded",
+       "model_exit_rechecks_wire_authority_path_method_and_framing_at_the_exit")
+supplement("model_exit/tests", "tests/model_fixture", model_link,
+           "model_exit_swaps_headers_and_streams_only_completed_responses",
+           "codex_exit_tracks_inference_and_compaction_but_refuses_all_other_requests",
+           "claude_message_targets_allow_only_the_exact_beta_query")
+relate("model_exit/tests", "src/integrations/model_exit/wire",
+       "model_requests_require_a_single_identity_and_explicit_bounded_length",
+       "request_with_content_encoding_is_rejected_before_forwarding",
+       "model_exit_caps_the_body_at_32_mib_including_on_the_wire")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

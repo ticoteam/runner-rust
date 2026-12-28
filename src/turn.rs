@@ -1446,10 +1446,6 @@ impl Engine {
                 }
                 account.finish(&self.hub, id).await?;
             }
-            let thread = worker
-                .adapter
-                .thread_id()
-                .filter(|_| worker.adapter.confirmed());
             if report.outcome == "completed" {
                 let (context, compacted) = worker.adapter.prompt_context();
                 plan.context(context, compacted);
@@ -1458,6 +1454,10 @@ impl Engine {
                 plan.refreshed();
             }
             plan.set_native_goal(worker.adapter.goal_revision());
+            let thread = worker
+                .adapter
+                .thread_id()
+                .filter(|_| worker.adapter.confirmed());
             plan.stage(thread, report.outcome, &report.error)?;
             notes = plan.notes();
             if index == 0 {

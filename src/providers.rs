@@ -16,6 +16,7 @@ mod tools;
 pub(crate) use codex::CodexPlan;
 pub use failure::{failure, is_limit};
 pub use models::listed_models;
+pub(crate) use pi::pi_gateway;
 pub use routing::{Cooldowns, choices, history};
 pub use tools::{shell_fields, tool_summary};
 
@@ -64,6 +65,19 @@ fn list(v: &Value) -> &[Value] {
 
 fn count(v: &Value) -> u64 {
     v.as_u64().or_else(|| string(v).parse().ok()).unwrap_or(0)
+}
+
+// Keep integer precision before truncating fractional numbers. Each
+// provider chooses its own default when the requested count is absent.
+fn compact_window(value: &Value) -> Option<i64> {
+    let tokens = match value {
+        Value::String(raw) => raw.trim().parse().ok()?,
+        Value::Bool(true) => 1,
+        _ => value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|n| n as i64))?,
+    };
+    (tokens > 0).then_some(tokens)
 }
 
 fn iso(v: &Value) -> Value {
@@ -120,6 +134,7 @@ pub struct Adapter {
     claude_meter: claude::Meter,
     acp_steers: bool,
     pi_thinking: Option<&'static str>,
+    pi_report: pi::Report,
     mcp: crate::integrations::mcp::Launch,
     next: u64,
     pending: HashMap<u64, &'static str>,
@@ -160,6 +175,7 @@ impl Adapter {
             claude_meter: claude::Meter::default(),
             acp_steers: false,
             pi_thinking: None,
+            pi_report: pi::Report::default(),
             mcp: Default::default(),
             pending: HashMap::new(),
             next: 0,
@@ -198,7 +214,13 @@ impl Adapter {
         self.turn.restore = restore;
     }
 
-    pub(crate) fn prompt_context(&self) -> (u64, bool) {
+    pub(crate) fn prompt_context(&mut self) -> (u64, bool) {
+        if self.runtime == Runtime::Pi && !self.active() {
+            return (
+                self.take_pi_context().unwrap_or_default(),
+                self.take_pi_compaction(),
+            );
+        }
         (self.turn.context.unwrap_or_default(), self.turn.compacted)
     }
 
@@ -514,6 +536,9 @@ impl Adapter {
 
     fn terminal(&mut self, kind: &str, fields: Value) {
         if self.turn.active {
+            if self.runtime == Runtime::Pi {
+                self.pi_report.record(&self.turn);
+            }
             self.turn.active = false;
             self.emit(kind, fields);
             if self.runtime != Runtime::Codex {

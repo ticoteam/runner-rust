@@ -1,12 +1,17 @@
 //! Browser simulation. URLs identify fixtures, never request destinations.
+mod key;
 mod managed;
 mod outline;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) use managed::Managed;
 
 use super::Integrations;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use key::Key;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +34,8 @@ struct Session {
     next_tab: u64,
     generation: u64,
     refs: Vec<usize>,
+    download: Option<Download>,
+    pending: bool,
 }
 
 struct Tab {
@@ -72,6 +79,8 @@ struct Node {
     value: Option<String>,
     level: Option<usize>,
     disabled: bool,
+    #[serde(alias = "readOnly")]
+    readonly: bool,
     hidden: bool,
     required: bool,
     checked: bool,
@@ -93,7 +102,23 @@ impl Node {
     }
 
     fn editable(&self) -> bool {
-        self.role == "textbox" && self.kind != "file" && !self.disabled && !self.protected()
+        self.role == "textbox"
+            && !self.disabled
+            && !self.readonly
+            && !self.protected()
+            && !matches!(
+                self.kind.trim().to_ascii_lowercase().as_str(),
+                "file"
+                    | "checkbox"
+                    | "radio"
+                    | "button"
+                    | "submit"
+                    | "reset"
+                    | "hidden"
+                    | "image"
+                    | "range"
+                    | "color"
+            )
     }
 
     fn hit(&self, x: f64, y: f64) -> bool {
@@ -101,6 +126,11 @@ impl Node {
             && self.rect.is_some_and(|[left, top, width, height]| {
                 (left..left + width).contains(&x) && (top..top + height).contains(&y)
             })
+    }
+
+    fn centre(&self) -> Option<(f64, f64)> {
+        let [x, y, width, height] = self.rect?;
+        (width >= 1.0 && height >= 1.0).then_some((x + width / 2.0, y + height / 2.0))
     }
 }
 
@@ -133,6 +163,8 @@ impl Browser {
         if verb == "close" {
             session.tabs.clear();
             session.refs.clear();
+            session.download = None;
+            session.pending = false;
             return Ok(json!({"ok":true}));
         }
         let mut access = services.browser_access(bot)?;
@@ -201,8 +233,19 @@ impl Tab {
 }
 
 impl Session {
-    fn navigate(&mut self, page: Page, new_tab: bool) -> u64 {
+    fn navigate(&mut self, mut page: Page, new_tab: bool) -> u64 {
         self.refs.clear();
+        // The fixture lists arrivals in order. A pending transfer never
+        // displaces the latest complete file, even across page changes.
+        for file in page.fixture.downloads.drain(..) {
+            let leaf = file.name.rsplit(['/', '\\']).next().unwrap_or_default();
+            if file.pending || leaf.ends_with(".crdownload") {
+                self.pending = true;
+            } else if !leaf.is_empty() && !leaf.starts_with('.') {
+                self.download = Some(file);
+                self.pending = false;
+            }
+        }
         if !new_tab && let Some(tab) = self.tabs.last_mut() {
             tab.history.push(page);
             return tab.id;
@@ -228,7 +271,6 @@ impl Session {
         } else {
             id
         };
-        ensure!(number.bytes().all(|b| b.is_ascii_digit()), "bad ref");
         let index = number.parse::<usize>()?.checked_sub(1).context("bad ref")?;
         self.refs.get(index).copied().context("stale ref")
     }
@@ -271,6 +313,12 @@ impl Session {
                 self.refs.clear();
                 return Ok(tab.current().outline(self.generation, &mut self.refs));
             }
+            "download" => {
+                let file = self.download.as_ref().context("no download")?;
+                checked_bytes(&file.data, MAX_DOWNLOAD)?;
+                let name = filename(&file.name);
+                return Ok(json!({"ok":true,"text":name,"file":{"name":name,"data":file.data}}));
+            }
             _ => {
                 let index = match verb {
                     "click" | "type" | "fill" | "upload" => Some(self.resolve(input)?),
@@ -287,9 +335,7 @@ impl Session {
 fn filename(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = leaf.chars().filter(|c| !c.is_control()).collect();
-    let name = clean
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '.')
-        .trim_end();
+    let name = clean.trim().trim_start_matches('.');
     if name.is_empty() {
         "upload".into()
     } else {
@@ -297,7 +343,19 @@ fn filename(raw: &str) -> String {
     }
 }
 
+fn checked_bytes(encoded: &str, limit: usize) -> Result<usize> {
+    // Reject oversized requests before allocating a decode buffer.
+    ensure!(encoded.len() <= limit.div_ceil(3) * 4, "file limit");
+    let size = STANDARD.decode(encoded)?.len();
+    ensure!(size <= limit, "file limit");
+    Ok(size)
+}
+
 impl Page {
+    fn hit_target(&self, x: f64, y: f64) -> Option<usize> {
+        self.fixture.elements.iter().rposition(|n| n.hit(x, y))
+    }
+
     fn activate(&mut self, index: usize) -> Result<Option<(Url, bool)>> {
         let node = &mut self.fixture.elements[index];
         ensure!(!node.disabled && !node.protected(), "inaccessible field");
@@ -321,6 +379,9 @@ impl Page {
     }
 
     fn insert(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
         let index = self.focused()?;
         let node = &mut self.fixture.elements[index];
         ensure!(node.editable(), "not editable");
@@ -347,7 +408,14 @@ impl Page {
         navigation: &mut Option<(Url, bool)>,
     ) -> Result<Value> {
         match verb {
-            "click" => *navigation = self.activate(index.context("no target")?)?,
+            "click" => {
+                let i = index.context("no target")?;
+                let target = self.fixture.elements[i]
+                    .centre()
+                    .and_then(|(x, y)| self.hit_target(x, y))
+                    .unwrap_or(i);
+                *navigation = self.activate(target)?;
+            }
             "input_click" => {
                 let x = input["x"].as_f64().context("missing point")?;
                 let y = input["y"].as_f64().context("missing point")?;
@@ -356,10 +424,7 @@ impl Page {
                     "bad point"
                 );
                 let target = self
-                    .fixture
-                    .elements
-                    .iter()
-                    .rposition(|n| n.hit(x, y + self.scroll))
+                    .hit_target(x, y + self.scroll)
                     .context("missing hit target")?;
                 *navigation = self.activate(target)?;
             }
@@ -381,8 +446,9 @@ impl Page {
             }
             "input_type" => self.insert(input["text"].as_str().context("missing text")?)?,
             "press" | "input_key" => {
-                let key = input["key"].as_str().context("missing key")?;
-                *navigation = self.press(key)?;
+                let key = Key::parse(input["key"].as_str().context("missing key")?)?;
+                *navigation = self.press(&key)?;
+                return Ok(json!({"ok":true,"ref":input["ref"],"key_event":key}));
             }
             "scroll" | "input_scroll" => {
                 let delta = input["dy"]
@@ -395,30 +461,14 @@ impl Page {
             "upload" => {
                 let node = &mut self.fixture.elements[index.context("no target")?];
                 ensure!(
-                    node.kind == "file" && !node.disabled && !node.protected(),
+                    node.kind.eq_ignore_ascii_case("file") && !node.disabled && !node.protected(),
                     "not file input"
                 );
-                let bytes =
-                    STANDARD.decode(input["data"].as_str().context("missing data")?.trim())?;
-                ensure!(bytes.len() <= MAX_UPLOAD, "upload limit");
+                let data = input["data"].as_str().context("missing data")?.trim();
+                let size = checked_bytes(data, MAX_UPLOAD)?;
                 let name = filename(input["name"].as_str().unwrap_or_default());
                 node.value = Some(name.clone());
-                return Ok(json!({"ok":true,"name":name,"size":bytes.len()}));
-            }
-            "download" => {
-                let file = self
-                    .fixture
-                    .downloads
-                    .iter()
-                    .rev()
-                    .find(|file| !file.pending)
-                    .context("no download")?;
-                ensure!(
-                    STANDARD.decode(&file.data)?.len() <= MAX_DOWNLOAD,
-                    "download limit"
-                );
-                let name = filename(&file.name);
-                return Ok(json!({"ok":true,"text":name,"file":{"name":name,"data":file.data}}));
+                return Ok(json!({"ok":true,"name":name,"size":size}));
             }
             "screenshot" => {
                 let image = self.fixture.image.as_ref().context("no synthetic image")?;
@@ -435,32 +485,15 @@ impl Page {
         Ok(json!({"ok":true,"ref":input["ref"]}))
     }
 
-    fn press(&mut self, key: &str) -> Result<Option<(Url, bool)>> {
-        let mut shift = false;
-        let mut modifier = false;
-        let mut key = key.trim();
-        while key != "+"
-            && let Some((prefix, rest)) = key.split_once('+')
-        {
-            match prefix.trim().to_ascii_lowercase().as_str() {
-                "shift" => shift = true,
-                "alt" | "option" | "ctrl" | "control" | "cmd" | "command" | "meta" => {
-                    modifier = true
-                }
-                _ => bail!("bad modifier"),
-            }
-            key = rest.trim();
-        }
-        let lower = key.to_ascii_lowercase();
-        if modifier {
-            if lower == "a" {
+    fn press(&mut self, event: &Key) -> Result<Option<(Url, bool)>> {
+        if event.shortcut() {
+            if event.key.eq_ignore_ascii_case("a") {
                 self.selected = true;
             }
-            ensure!(key.chars().count() == 1, "unmodeled shortcut");
             return Ok(None);
         }
-        match lower.as_str() {
-            "tab" => {
+        match event.key.as_str() {
+            "Tab" => {
                 let fields: Vec<_> = self
                     .fixture
                     .elements
@@ -472,7 +505,7 @@ impl Page {
                 let current = fields.iter().position(|&i| Some(i) == self.focus);
                 let count = fields.len();
                 if count > 0 {
-                    let next = match (current, shift) {
+                    let next = match (current, event.shifted()) {
                         (Some(i), true) => (i + count - 1) % count,
                         (Some(i), false) => (i + 1) % count,
                         (None, true) => count - 1,
@@ -482,41 +515,45 @@ impl Page {
                 }
                 self.selected = false;
             }
-            "escape" | "esc" => {
+            "Escape" => {
                 self.focus = None;
                 self.selected = false;
             }
-            "enter" | "return" => return self.activate(self.focused()?),
-            "space"
-                if self
-                    .focus
-                    .is_some_and(|i| !self.fixture.elements[i].editable()) =>
+            "Enter" if self.focus.is_some() => return self.activate(self.focused()?),
+            " " if self
+                .focus
+                .is_some_and(|i| !self.fixture.elements[i].editable()) =>
             {
                 return self.activate(self.focused()?);
             }
-            "backspace" | "delete" | "del" => {
+            "Backspace" | "Delete" => {
+                if !self
+                    .focus
+                    .is_some_and(|i| self.fixture.elements[i].editable())
+                {
+                    return Ok(None);
+                }
                 let index = self.focused()?;
                 let node = &mut self.fixture.elements[index];
-                ensure!(node.editable(), "not editable");
                 let value = node.value.get_or_insert_default();
                 if self.selected {
                     value.clear();
-                } else if lower == "backspace" {
+                } else if event.key == "Backspace" {
                     value.pop();
                 }
                 self.selected = false;
             }
-            "space" => self.insert(" ")?,
-            "arrowup" | "up" | "arrowdown" | "down" | "arrowleft" | "left" | "arrowright"
-            | "right" | "home" | "end" | "pageup" | "pagedown" => self.selected = false,
-            _ if key.chars().count() == 1 => {
-                if shift {
-                    self.insert(&key.to_uppercase())?;
+            _ => {
+                if let Some(text) = &event.text
+                    && self
+                        .focus
+                        .is_some_and(|i| self.fixture.elements[i].editable())
+                {
+                    self.insert(text)?;
                 } else {
-                    self.insert(key)?;
+                    self.selected = false;
                 }
             }
-            _ => bail!("unknown key"),
         }
         Ok(None)
     }

@@ -65,6 +65,13 @@ pub fn choices(config: &Value) -> Vec<Value> {
         if key == "tico-gateway" && string(&config["gateway_fallback"]).starts_with("tico-") {
             next["model"] = config["gateway_fallback"].clone();
         }
+        if key == "tico-gateway" {
+            for field in ["gateway_inputs", "gateway_limits"] {
+                if let Some(catalog) = config.get(field) {
+                    next[field] = catalog.clone();
+                }
+            }
+        }
         if let Some(effort) = row
             .get("reasoning_effort")
             .or_else(|| row.get("effort"))

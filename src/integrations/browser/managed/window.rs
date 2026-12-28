@@ -1,5 +1,5 @@
-//! Only these two pages and their fixed inputs exist. A site is a label,
-//! never a location to fetch. No account data or opaque values enter a page.
+//! Only these two pages exist. A site is a label, never a location to fetch.
+//! Text and file payloads are fixed samples. No account values enter a page.
 use super::super::{Fixture, MAX_PAGES, Page, Session};
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -57,7 +57,7 @@ fn action(row: &Value) -> Action {
     let Some(verb) = row["verb"].as_str() else {
         return bad;
     };
-    let reference = args["ref"].as_str().filter(|s| s.len() <= 24);
+    let reference = args["ref"].as_str().filter(|s| s.chars().count() <= 40);
     match verb {
         "open" => {
             if !row["sites"]
@@ -66,7 +66,7 @@ fn action(row: &Value) -> Action {
             {
                 return Action::Refuse("not_on_site");
             }
-            let url = match args["url"].as_str() {
+            let url = match args["url"].as_str().map(str::trim) {
                 Some(INDEX) => INDEX,
                 Some(DETAILS) => DETAILS,
                 _ => return Action::Refuse("not_on_site"),
@@ -76,6 +76,18 @@ fn action(row: &Value) -> Action {
         "close" => Action::Close,
         "read" => Action::Event("read", Value::Null),
         "screenshot" => Action::Event("screenshot", Value::Null),
+        "download" => Action::Event("download", Value::Null),
+        "upload" => {
+            let data = match args["data"].as_str().map(str::trim) {
+                Some("c2FtcGxl") => "c2FtcGxl",
+                Some("ZGVtbw==") => "ZGVtbw==",
+                _ => return bad,
+            };
+            let Some(name) = args["name"].as_str().filter(|s| s.chars().count() <= 255) else {
+                return bad;
+            };
+            Action::Event("upload", json!({"ref":reference,"name":name,"data":data}))
+        }
         "back" => Action::Event("back", Value::Null),
         "click" => Action::Event("click", json!({"ref":reference})),
         "input_click" => Action::Event(
@@ -83,7 +95,7 @@ fn action(row: &Value) -> Action {
             json!({"x":args["x"].as_f64(),"y":args["y"].as_f64()}),
         ),
         "scroll" | "input_scroll" => Action::Event("scroll", json!({"dy":args["dy"].as_f64()})),
-        "type" | "input_type" if matches!(args["text"].as_str(), Some("sample" | "demo")) => {
+        "type" | "input_type" if matches!(args["text"].as_str(), Some("" | "sample" | "demo")) => {
             let event = if verb == "type" { "type" } else { "input_type" };
             Action::Event(
                 event,
@@ -91,9 +103,7 @@ fn action(row: &Value) -> Action {
             )
         }
         "press" | "input_key" => match args["key"].as_str() {
-            Some("Tab" | "Shift+Tab" | "Enter" | "Escape" | "Space" | "Backspace" | "Ctrl+A") => {
-                Action::Event("press", json!({"key":args["key"]}))
-            }
+            Some(key) if key.chars().count() <= 40 => Action::Event("press", json!({"key":key})),
             _ => bad,
         },
         _ => bad,
@@ -105,12 +115,14 @@ fn page(url: &'static str) -> Page {
         json!({"title":"Notebook","image":"/9j/2Q==","elements":[
             {"role":"textbox","label":"Topic","rect":[0,0,100,25]},
             {"role":"checkbox","label":"Pinned","rect":[0,40,25,25]},
-            {"role":"link","label":"Details","href":DETAILS,"rect":[0,660,90,25]}
+            {"role":"link","label":"Details","href":DETAILS,"rect":[0,660,90,25]},
+            {"role":"button","label":"Import","type":"file"}
         ]})
     } else {
-        json!({"title":"Details","image":"/9j/2Q==","elements":[
-            {"role":"heading","label":"Sample note","level":1}
-        ]})
+        json!({"title":"Details","image":"/9j/2Q==",
+            "elements":[{"role":"heading","label":"Sample note","level":1}],
+            "downloads":[{"name":"Sample note.txt","data":"c2FtcGxl"}]
+        })
     })
     .expect("fixed browser fixture");
     Page {
@@ -140,14 +152,16 @@ impl Window {
     }
 
     fn event(&mut self, verb: &str, args: &Value) -> Value {
-        if matches!(verb, "click" | "type") && self.session.resolve(args).is_err() {
+        if matches!(verb, "click" | "type" | "upload") && self.session.resolve(args).is_err() {
             return failure("stale_ref");
         }
         let mut next = None;
-        let Ok(result) = self.session.apply(verb, args, &mut next) else {
+        let Ok(mut result) = self.session.apply(verb, args, &mut next) else {
             return failure(match verb {
                 "back" => "no_history",
-                "type" | "input_type" => "no_field",
+                "type" | "input_type" | "upload" => "no_field",
+                "download" if self.session.pending => "browser_timeout",
+                "download" => "no_download",
                 _ => "bad_request",
             });
         };
@@ -158,23 +172,25 @@ impl Window {
             self.show(DETAILS);
         }
         let mut body = success();
-        for field in ["text", "image"] {
-            if let Some(value) = result.get(field) {
-                body[field] = value.clone();
+        for field in ["text", "image", "file"] {
+            if let Some(value) = result.get_mut(field) {
+                body[field] = value.take();
             }
         }
         body
     }
 }
 
-fn failure(code: &str) -> Value {
+pub(super) fn failure(code: &str) -> Value {
     let message = match code {
         "session_lost" => "Open a fixture page before sending events.",
         "browser_timeout" => "The command deadline has passed.",
         "not_on_site" => "Choose one of the permitted fixture pages.",
         "stale_ref" => "Read the page to refresh its references.",
         "no_history" => "There is no earlier page.",
-        "no_field" => "Choose the sample text field.",
+        "no_field" => "Choose a compatible sample field.",
+        "no_download" => "No sample file has downloaded.",
+        "upload_failed" => "The sample file transfer failed.",
         _ => "The fixture cannot handle that request.",
     };
     json!({"ok":false,"error":code,"text":message,"signed_in":null})

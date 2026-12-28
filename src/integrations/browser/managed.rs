@@ -2,8 +2,12 @@
 //! across profiles, while each profile waits for its preceding report.
 mod window;
 
+#[cfg(test)]
+mod tests;
+
 use super::Integrations;
 use crate::hub::{Hub, Refusal, segment};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
@@ -108,7 +112,23 @@ async fn batch(hub: Hub) -> Option<(impl Iterator<Item = Command>, Hub)> {
     }
 }
 
-async fn report(hub: &Hub, cmd: Command, body: Value) -> String {
+async fn report(hub: &Hub, cmd: Command, mut body: Value) -> String {
+    // Separate the synthetic attachment from the report before any retries.
+    if let Some(file) = body
+        .as_object_mut()
+        .and_then(|fields| fields.remove("file"))
+    {
+        let name = file["name"].as_str().expect("fixture download name");
+        let bytes = STANDARD
+            .decode(file["data"].as_str().expect("fixture download data"))
+            .expect("validated fixture download");
+        if hub.browser_file(&cmd.id, name, bytes).await.is_err() {
+            let mut failure = window::failure("upload_failed");
+            failure["url"] = body["url"].take();
+            failure["title"] = body["title"].take();
+            body = failure;
+        }
+    }
     let path = format!("runner-browser-commands/{}/report", cmd.id);
     let key = format!("browser-report-{}", cmd.id);
     for attempt in 0..3 {
