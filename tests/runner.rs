@@ -386,8 +386,14 @@ async fn route(
                         return None;
                     }
                     let method = row["frame"]["method"].as_str()?;
-                    matches!(method, "thread/start" | "thread/resume" | "turn/start")
-                        .then(|| method.to_owned())
+                    matches!(
+                        method,
+                        "thread/start"
+                            | "thread/resume"
+                            | "turn/start"
+                            | "thread/backgroundTerminals/list"
+                    )
+                    .then(|| method.to_owned())
                 })
                 .collect();
             assert!(hub.codex_methods.insert(id.to_string(), methods).is_none());
@@ -2811,6 +2817,63 @@ async fn managed_claude_sets_launch_flags_from_the_selected_logins_probe() -> Re
         assert_eq!(
             state.saved[&format!("complete:{case}")]["outcome"],
             "completed",
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_codex_command_without_a_terminal_ends_in_its_own_attempt() -> Result<()> {
+    for (case, pages, exited) in [
+        ("codex-settle", 1, true),
+        ("codex-settle-pages", 2, true),
+        ("codex-settle-live", 1, false),
+        ("codex-settle-refused", 1, false),
+    ] {
+        let mut first = attempt("initial", "codex", case);
+        first["config"]["capture_stream"] = json!("on");
+        let mut next = first.clone();
+        next["id"] = json!("subsequent");
+        next["message"]["id"] = json!("second");
+        let f = Fixture::new(vec![first, next]).await?;
+        let mut cfg = Config::open(&f.root.path().join("runner.json"))?;
+        cfg.integrations = json!({"faults":{"synthetic":true}});
+        cfg.save()?;
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        assert_eq!(hub.completed, ["initial", "subsequent"], "{case}");
+        assert_eq!(
+            hub.saved["complete:initial"]["outcome"], "completed",
+            "{case}"
+        );
+        let next = &hub.saved["complete:subsequent"];
+        assert_eq!(next["outcome"], "completed", "{case}");
+        assert_eq!(next["timings"]["warm"], true, "{case}");
+        let mut expected = vec!["thread/start", "turn/start"];
+        expected.extend(std::iter::repeat_n(
+            "thread/backgroundTerminals/list",
+            pages,
+        ));
+        assert_eq!(hub.codex_methods["initial"], expected, "{case}");
+        assert_eq!(hub.codex_methods["subsequent"], ["turn/start"], "{case}");
+        let tools = hub.events["initial"]
+            .iter()
+            .filter(|row| row["kind"] == "tool")
+            .map(|row| &row["payload"])
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), if exited { 2 } else { 1 }, "{case}");
+        assert_eq!(tools[0]["status"], "started");
+        if exited {
+            assert_eq!(tools[1]["status"], "interrupted");
+            assert_eq!(tools[1]["item_id"], "shell-item");
+            assert_eq!(tools[1]["turn_id"], tools[0]["turn_id"]);
+            assert_eq!(tools[1]["reads_only"], tools[0]["reads_only"]);
+        }
+        assert!(
+            hub.events["subsequent"]
+                .iter()
+                .all(|row| row["kind"] != "tool"),
             "{case}"
         );
     }

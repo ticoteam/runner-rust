@@ -410,6 +410,35 @@ where
         }
     }
 
+    /// Only consume a reply to this turn's terminal check. Preserve any
+    /// intervening notification, request or read error for its usual owner.
+    pub(crate) async fn terminal_page(&mut self, id: &Value) -> Option<(String, Value)> {
+        let pipe = self.active.as_mut()?;
+        let record = poll_fn(|cx| pipe.poll_record(cx)).await;
+        if let Ok(Some(line)) = &record
+            && let Ok(mut frame) = serde_json::from_str::<Value>(line)
+            && frame["id"] == *id
+            && frame["method"].is_null()
+        {
+            let page = if frame["error"].is_null() {
+                frame["result"].take()
+            } else {
+                Value::Null
+            };
+            return Some((line.clone(), page));
+        }
+        pipe.pending = Some(record);
+        None
+    }
+
+    pub(crate) fn command_ended(&mut self, item: &str) {
+        if let Some(pipe) = &mut self.active
+            && let Activity::Codex(open, ..) = &mut pipe.activity
+        {
+            open.remove(item);
+        }
+    }
+
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.resume();
         let pipe = self.active.as_mut().expect("resumed pipe");
@@ -566,6 +595,33 @@ mod ready_tests {
         assert_eq!(reader.next_line().await?.as_deref(), Some(end));
         drop(child);
         assert!(reader.ready_pi_tool(256).is_none());
+        assert!(reader.next_line().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_check_leaves_interleaved_and_partial_frames_intact() -> io::Result<()> {
+        let (mut child, pipe) = duplex(1024);
+        let mut reader = SessionOutput::with_input(BufReader::new(pipe), "codex", sink());
+        let check = json!("settle:one");
+        let frame = r#"{"method":"turn/started","params":{"turn":{"id":"b"}}}"#;
+        child.write_all(format!("{frame}\n").as_bytes()).await?;
+        assert!(reader.terminal_page(&check).await.is_none());
+        assert_eq!(reader.next_line().await?.as_deref(), Some(frame));
+        child.write_all(b"{\"id\":\"settle:").await?;
+        assert!(
+            timeout(Duration::from_secs(10), reader.terminal_page(&check))
+                .await
+                .is_err()
+        );
+        child
+            .write_all(b"two\",\"result\":{\"data\":[]}}\n")
+            .await?;
+        assert!(reader.terminal_page(&check).await.is_none());
+        let (_, answer) = reader.terminal_page(&json!("settle:two")).await.unwrap();
+        assert_eq!(answer, json!({"data":[]}));
+        drop(child);
+        assert!(reader.terminal_page(&check).await.is_none());
         assert!(reader.next_line().await?.is_none());
         Ok(())
     }

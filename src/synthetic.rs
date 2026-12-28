@@ -228,6 +228,25 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"method":"thread/goal/cleared","params":{"threadId":thread}}))?;
                 send(answer(json!({})))?;
             }
+            ("codex", "thread/backgroundTerminals/list") if case.starts_with("codex-settle") => {
+                anyhow::ensure!(p["threadId"] == thread);
+                match case {
+                    "codex-settle-live" => send(answer(json!({"data":[{"processId":"live"}]})))?,
+                    "codex-settle-refused" => send(json!({"jsonrpc":"2.0","id":id,
+                        "error":{"code":-32601,"message":"listing unavailable"}}))?,
+                    "codex-settle-pages" if p["cursor"].is_null() => {
+                        send(answer(json!({"data":[],"nextCursor":"more"})))?;
+                    }
+                    "codex-settle-pages" => {
+                        anyhow::ensure!(p["cursor"] == "more");
+                        send(answer(json!({"data":[]})))?;
+                    }
+                    _ => {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        send(answer(json!({"data":[]})))?;
+                    }
+                }
+            }
             ("codex", "turn/start" | "review/start") => {
                 anyhow::ensure!(parked_goal.is_none(), "prompt before goal interruption");
                 if matches!(case, "release-0.170.0" | "release-0.171.0") {
@@ -302,11 +321,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         anyhow::ensure!(prompt == "Participant utterance:\nContinue");
                     }
                 }
+                let settle = case.starts_with("codex-settle") && turn.is_empty();
                 turn = Uuid::new_v4().to_string();
                 send(answer(json!({"turn":{"id":turn}})))?;
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
+                if settle {
+                    send(
+                        json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,
+                        "item":{"type":"commandExecution","id":"shell-item","command":"ls","processId":"live"}}}),
+                    )?;
+                }
                 if case == "interrupted-fragments" {
                     let mut batch = Vec::new();
                     for word in ["first", "second"] {

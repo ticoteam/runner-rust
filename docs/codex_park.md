@@ -40,9 +40,13 @@ The rewrite tests are in [codex_park.rs](../tests/codex_park.rs). All pinned nam
 | `managed_attempt_reuses_the_process_after_its_parked_goal_turn_is_stopped` | `the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed` | Shipped command against a loopback hub, with warm reuse confirmed. |
 | `managed_compact_command_is_followed_by_a_fresh_process` | `an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept` | Shipped command. The compact half only. |
 
+## Main turn ownership after the second review series
+
+The [managed fixture](../tests/runner.rs) exercises `a_codex_command_without_a_terminal_ends_in_its_own_attempt` against the behavior of [the pinned settlement test](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L5075). A delayed empty list and a two-page empty list must deliver the interrupted shell event to the first attempt. A live process or a refused list must leave the command open. All four schedules expect a warm second attempt with no shell event. The pin can transfer the host while the list is outstanding. This implementation delays transfer until the check ends. A paused-clock [reader test](../src/lifecycle/output.rs) exercises interleaved notifications, a partial record, a different request ID and EOF.
+
 ## Limitations
 
-- The pin reports an exited command as an `interrupted` tool event before the attempt ends. Here the check happens after the attempt, so it only releases the process and no event is uploaded. `a_settled_turns_end_goes_to_its_own_attempt_not_the_next` therefore has no equivalent.
+- At c10612f the terminal check happens after the attempt. The follow-up in [commands.rs](../src/turn/commands.rs) checks the main turn before applying its final event. All pages share a ten-second deadline and a change in lease control stops the check. An interleaved frame is left for the normal reader and cancels this check. In that case the parked reader can release the process later without a tool end reaching the old attempt. The same limitation applies to an interrupted shutdown, a subagent or an unreadable list.
 - The pin waits up to 15 seconds for an acknowledged interrupt to finish. The shared driver here allows two seconds and then retires the process.
 - A goal start that the operating system has not yet delivered at takeover can still be read by the next attempt. The pipe is drained first, which narrows that race without removing it.
 - The compact gate looks at the last prompt. The pin remembers `/compact` for the life of the process, so input carried into a second turn after `/compact` can keep a process here that the pin would retire.

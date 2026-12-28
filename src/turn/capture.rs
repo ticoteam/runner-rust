@@ -151,6 +151,7 @@ fn tag(value: &Value) -> Value {
             value.clone()
         }
         "turn/steer" | "turn/interrupt" | "turn/completed" => value.clone(),
+        "thread/backgroundTerminals/list" => value.clone(),
         "item/started" | "item/completed" | "item/agentMessage/delta" => value.clone(),
         "agentMessage" | "userMessage" | "user" | "assistant" => value.clone(),
         "system" | "init" | "text" | "result" | "stream_event" => value.clone(),

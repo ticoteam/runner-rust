@@ -3010,6 +3010,10 @@ supplement("gittests", "tests/managed_restore", "release_checks_the_source_even_
        "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
 
 
+relate("hosts/codex", "tests/runner", "a_codex_command_without_a_terminal_ends_in_its_own_attempt",
+       "a_settled_turns_end_goes_to_its_own_attempt_not_the_next")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

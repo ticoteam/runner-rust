@@ -3,6 +3,7 @@ mod authority;
 pub(crate) mod background;
 mod capacity;
 mod capture;
+mod commands;
 mod failed_tools;
 mod fragments;
 mod grant;
@@ -2398,6 +2399,9 @@ impl Engine {
                 effects = batch;
                 monitor = worker.adapter.goal_monitor(&self.hub, id);
                 checking_goal = false;
+            }
+            if !worker.adapter.active() && grace.is_none() {
+                worker.settle_commands(&mut effects, control).await;
             }
             worker
                 .apply(

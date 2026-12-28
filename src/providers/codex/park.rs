@@ -20,6 +20,8 @@ struct Command {
     thread: String,
     turn: String,
     process: Option<String>,
+    reads_only: bool,
+    outside: Value,
 }
 
 #[derive(Clone)]
@@ -33,6 +35,33 @@ struct Listing {
     until: Instant,
     cursor: Option<String>,
     live: HashSet<String>,
+}
+
+impl Listing {
+    fn params(&self) -> Value {
+        let mut params = json!({"threadId":self.target.thread});
+        if let Some(cursor) = &self.cursor {
+            params["cursor"] = json!(cursor);
+        }
+        params
+    }
+
+    /// None leaves all commands running. True ends pagination.
+    fn accept(&mut self, page: &Value) -> Option<bool> {
+        let data = page["data"].as_array()?;
+        self.live.extend(
+            data.iter()
+                .filter_map(|terminal| terminal["processId"].as_str())
+                .map(str::to_owned),
+        );
+        if let Some(next) = page["nextCursor"].as_str()
+            && self.cursor.as_deref() != Some(next)
+        {
+            self.cursor = Some(next.to_owned());
+            return Some(false);
+        }
+        Some(true)
+    }
 }
 
 enum Op {
@@ -81,14 +110,16 @@ impl CodexPark {
                     return;
                 }
                 let process = item["processId"].as_str().map(str::to_owned);
-                let command = self
-                    .commands
-                    .entry(key.to_owned())
-                    .or_insert_with(|| Command {
+                let command = self.commands.entry(key.to_owned()).or_insert_with(|| {
+                    let labels = shell_fields(string(&item["command"]));
+                    Command {
                         thread: thread.to_owned(),
                         turn: string(&p["turnId"]).to_owned(),
                         process: None,
-                    });
+                        reads_only: labels["reads_only"] == true,
+                        outside: labels["outside_actions"].clone(),
+                    }
+                });
                 command.process = process.or_else(|| command.process.take());
             }
             "item/completed" => {
@@ -225,22 +256,22 @@ impl CodexPark {
     }
 
     fn listed(&mut self, mut list: Listing, page: &Value) -> Vec<String> {
-        // A refusal has no data either. Without a list the commands stay.
-        let Some(data) = page["data"].as_array() else {
-            return Vec::new();
-        };
-        list.live.extend(
-            data.iter()
-                .filter_map(|terminal| terminal["processId"].as_str())
-                .map(str::to_owned),
-        );
-        if let Some(next) = page["nextCursor"].as_str()
-            && list.cursor.as_deref() != Some(next)
-        {
-            list.cursor = Some(next.to_owned());
-            self.queue.push_back(Op::List(list));
-            return Vec::new();
+        match list.accept(page) {
+            None => return Vec::new(),
+            Some(false) => {
+                self.queue.push_back(Op::List(list));
+                return Vec::new();
+            }
+            Some(true) => {}
         }
+        let exited = self.exited(&list);
+        for item in &exited {
+            self.commands.remove(item);
+        }
+        exited
+    }
+
+    fn exited(&self, list: &Listing) -> Vec<String> {
         let claimed: HashSet<&str> = self
             .commands
             .values()
@@ -249,8 +280,7 @@ impl CodexPark {
         // Codex might never name a command's process. Any live terminal that
         // no other command names could be the one it is running in.
         let unclaimed = list.live.iter().any(|p| !claimed.contains(p.as_str()));
-        let exited: Vec<_> = self
-            .commands
+        self.commands
             .iter()
             .filter(|(_, c)| c.thread == list.target.thread && c.turn == list.target.turn)
             .filter(|(_, c)| match &c.process {
@@ -258,11 +288,7 @@ impl CodexPark {
                 None => !unclaimed,
             })
             .map(|(item, _)| item.clone())
-            .collect();
-        for item in &exited {
-            self.commands.remove(item);
-        }
-        exited
+            .collect()
     }
 
     /// The next request to write. Pending registers the earliest deadline,
@@ -309,13 +335,11 @@ impl CodexPark {
                 json!({"threadId":target.thread,"turnId":target.turn}),
                 None,
             ),
-            Op::List(list) => {
-                let mut params = json!({"threadId":list.target.thread});
-                if let Some(cursor) = &list.cursor {
-                    params["cursor"] = json!(cursor);
-                }
-                ("thread/backgroundTerminals/list", params, Some(list.until))
-            }
+            Op::List(list) => (
+                "thread/backgroundTerminals/list",
+                list.params(),
+                Some(list.until),
+            ),
         };
         let frame = json!({"jsonrpc":"2.0","id":key,"method":method,"params":params});
         // Nothing depends on the interrupt's answer.
@@ -373,5 +397,82 @@ impl Adapter {
         park.waiting.clear();
         park.timer = None;
         self.codex.park = park;
+    }
+}
+
+/// The active driver owns the adapter exclusively until it either receives
+/// a complete list or abandons this check. Nothing is lent to the idle reader.
+pub(crate) struct TerminalCheck(Listing);
+
+impl TerminalCheck {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.until
+    }
+
+    pub(crate) fn request(&self) -> Value {
+        json!({"jsonrpc":"2.0","id":format!("settle:{}", id()),
+            "method":"thread/backgroundTerminals/list","params":self.0.params()})
+    }
+
+    pub(crate) fn accept(&mut self, page: &Value) -> Option<bool> {
+        // A malformed terminal is not evidence of an empty terminal list.
+        if page["data"]
+            .as_array()?
+            .iter()
+            .any(|row| row["processId"].as_str().is_none_or(|key| key.is_empty()))
+            || !(page["nextCursor"].is_null() || page["nextCursor"].is_string())
+        {
+            return None;
+        }
+        self.0.accept(page)
+    }
+
+    pub(crate) fn finish(self, adapter: &mut Adapter) -> Vec<Effect> {
+        let park = &mut adapter.codex.park;
+        let mut exited = park.exited(&self.0);
+        exited.sort_unstable();
+        exited
+            .into_iter()
+            .filter_map(|key| {
+                let command = park.commands.remove(&key)?;
+                Some(event(
+                    "tool",
+                    Some(&command.thread),
+                    Some(&command.turn),
+                    json!({"tool":"shell","item_id":key,"parent_id":null,"status":"interrupted",
+                       "reads_only":command.reads_only,"outside_actions":command.outside}),
+                ))
+            })
+            .collect()
+    }
+}
+
+impl Adapter {
+    pub(crate) fn command_check(&self, end: &Value) -> Option<TerminalCheck> {
+        let thread = end["thread_id"].as_str()?;
+        let turn = end["turn_id"].as_str()?;
+        if thread.is_empty()
+            || turn.is_empty()
+            || self.thread_id() != Some(thread)
+            || self.turn_id() != Some(turn)
+            || !self.codex.ended.contains(turn)
+            || !self
+                .codex
+                .park
+                .commands
+                .values()
+                .any(|c| c.turn == turn && c.thread == thread)
+        {
+            return None;
+        }
+        Some(TerminalCheck(Listing {
+            target: Target {
+                thread: thread.to_owned(),
+                turn: turn.to_owned(),
+            },
+            until: Instant::now() + LIST_WAIT,
+            cursor: None,
+            live: HashSet::new(),
+        }))
     }
 }
