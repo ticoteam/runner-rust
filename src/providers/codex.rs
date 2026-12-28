@@ -166,7 +166,7 @@ impl Adapter {
     pub(crate) fn codex_compatible(&self, settings: &Value) -> bool {
         self.runtime != Runtime::Codex
             || (self.settings["model"] == settings["model"]
-                && self.settings["reasoning_effort"] == settings["reasoning_effort"])
+                && self.effort() == Self::effective_effort(settings))
     }
 
     pub(crate) fn refresh_codex_skills(&mut self, settings: &Value) {

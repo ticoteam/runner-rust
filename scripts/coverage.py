@@ -2994,6 +2994,11 @@ relate("runner", "src/supervisor/heartbeat", "restart_timestamp_survives_heartbe
 supplement("runner", "tests/heartbeat_capacity", "an_old_hub_can_offer_another_turn_during_a_busy_restart",
            "old_servers_keep_the_restart_claim_window")
 
+relate("hosts/codex", "tests/runner", "a_kept_codex_reuses_the_process_only_for_the_same_effective_effort",
+       "a_kept_app_server_is_kept_only_for_the_same_effort")
+relate("hosts/codex", "tests/runner", "codex_reuses_threads_across_model_changes_but_never_resends_after_admission",
+       "a_turn_start_the_app_server_died_on_counts_as_sent")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

@@ -469,7 +469,14 @@ impl Plan {
         }
         let harness = settings["harness"].as_str().unwrap_or(&runtime).to_owned();
         let profile = text(&settings["profile"]).to_owned();
-        let effort = text(&settings["reasoning_effort"]).to_owned();
+        // The source descriptor and the process compatibility check must
+        // agree with the setting actually sent to the Codex app server.
+        let effort = if runtime == "codex" {
+            crate::providers::Adapter::effective_effort(settings)
+        } else {
+            text(&settings["reasoning_effort"])
+        }
+        .to_owned();
         let descriptor = side.then(|| {
             json!({
                 "runtime":runtime,"harness":harness,"model":model,"profile":profile,

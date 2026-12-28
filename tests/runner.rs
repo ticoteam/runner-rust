@@ -37,6 +37,7 @@ struct Data {
     finish_workspace: Option<std::path::PathBuf>,
     stopped_capture: Option<Value>,
     codex_methods: BTreeMap<String, Vec<String>>,
+    codex_efforts: BTreeMap<String, Vec<String>>,
     slow_input_posts: usize,
     input_timed_out: bool,
     delta_during_poll: bool,
@@ -386,6 +387,14 @@ async fn route(
                         return None;
                     }
                     let method = row["frame"]["method"].as_str()?;
+                    if method == "turn/start"
+                        && let Some(effort) = row["frame"]["params"]["effort"].as_str()
+                    {
+                        hub.codex_efforts
+                            .entry(id.to_string())
+                            .or_default()
+                            .push(effort.to_owned());
+                    }
                     matches!(method, "thread/start" | "thread/resume" | "turn/start")
                         .then(|| method.to_owned())
                 })
@@ -1088,6 +1097,49 @@ async fn codex_reads_the_terminal_frame_before_treating_eof_as_failure() -> Resu
 }
 
 #[tokio::test]
+async fn a_kept_codex_reuses_the_process_only_for_the_same_effective_effort() -> Result<()> {
+    for (first_key, next_key, after) in [
+        ("reasoning_effort", "reasoning_effort", "high"),
+        ("reasoning_effort", "reasoning_effort", "xhigh"),
+        ("effort", "effort", "xhigh"),
+        ("effort", "reasoning_effort", "high"),
+    ] {
+        let mut first = attempt("initial", "codex", "ok");
+        first["config"]["capture_stream"] = json!("on");
+        let mut next = first.clone();
+        first["config"][first_key] = json!("high");
+        next["id"] = json!("subsequent");
+        next["message"]["id"] = json!("second");
+        next["config"][next_key] = json!(after);
+        let f = Fixture::new(vec![first, next]).await?;
+        let mut cfg = Config::open(&f.root.path().join("runner.json"))?;
+        cfg.integrations = json!({"faults":{"synthetic":true}});
+        cfg.save()?;
+        f.run(true).await?;
+
+        let hub = f.hub.lock().unwrap();
+        assert_eq!(hub.completed, ["initial", "subsequent"]);
+        assert_eq!(hub.codex_efforts["initial"], ["high"]);
+        assert_eq!(hub.codex_efforts["subsequent"], [after]);
+        assert!(hub.start_bodies[0]["thread_id"].is_string());
+        assert_eq!(
+            hub.start_bodies[0]["thread_id"],
+            hub.start_bodies[1]["thread_id"]
+        );
+        let done = &hub.saved["complete:subsequent"];
+        assert_eq!(done["outcome"], "completed");
+        assert_eq!(done["timings"]["warm"], after == "high");
+        let methods = &hub.codex_methods["subsequent"];
+        if after == "high" {
+            assert_eq!(methods.as_slice(), ["turn/start"]);
+        } else {
+            assert_eq!(methods.as_slice(), ["thread/resume", "turn/start"]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_reuses_threads_across_model_changes_but_never_resends_after_admission() -> Result<()>
 {
     for (case, warm, methods) in [
@@ -1099,6 +1151,7 @@ async fn codex_reuses_threads_across_model_changes_but_never_resends_after_admis
             vec!["thread/resume", "turn/start"],
         ),
         ("exit-after-start", true, vec![]),
+        ("reaper-sequence", true, vec!["turn/start"]),
     ] {
         let mut initial = attempt("initial", "codex", case);
         initial["config"]["capture_stream"] = json!("on");
@@ -1107,6 +1160,10 @@ async fn codex_reuses_threads_across_model_changes_but_never_resends_after_admis
         next["message"] = json!({"id":"follow","from_actor":"human:test","body":"second question"});
         if case == "switched-model" {
             next["config"]["model"] = json!("second-model");
+        }
+        if case == "reaper-sequence" {
+            // The kept child exits only after reading this turn/start.
+            next["message"]["body"] = json!("Exit before replying");
         }
         let f = Fixture::new(vec![initial, next]).await?;
         let mut cfg = Config::open(&f.root.path().join("runner.json"))?;
@@ -1134,7 +1191,10 @@ async fn codex_reuses_threads_across_model_changes_but_never_resends_after_admis
         let done = &h.saved["complete:subsequent"];
         assert_eq!(done["timings"]["warm"], warm, "{case}");
         assert_eq!(done["session"]["kind"], "resumed", "{case}");
-        if case == "exit-after-start" {
+        if matches!(case, "exit-after-start" | "reaper-sequence") {
+            if case == "reaper-sequence" {
+                assert!(done["text"].as_str().unwrap().contains("exit code 7"));
+            }
             assert_eq!(done["outcome"], "failed");
             assert!(
                 done["text"]

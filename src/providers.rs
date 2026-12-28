@@ -332,8 +332,17 @@ impl Adapter {
             .unwrap_or(default)
     }
 
+    pub(crate) fn effective_effort(settings: &Value) -> &str {
+        ["reasoning_effort", "effort"]
+            .into_iter()
+            .filter_map(|key| settings[key].as_str())
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .unwrap_or_default()
+    }
+
     fn effort(&self) -> &str {
-        self.setting("reasoning_effort", self.setting("effort", ""))
+        Self::effective_effort(&self.settings)
     }
 
     fn emit(&mut self, kind: &str, fields: Value) {
