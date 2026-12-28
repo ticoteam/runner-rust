@@ -489,11 +489,17 @@ impl Supervisor {
             }
         }
         let updates = self.services.tick(&self.assignments).await?;
-        let screen = self.engine.integrations.managed_screen(
-            local.screen,
-            local.integrations["screen_fixture"] == true,
-            features,
+        let displays = crate::integrations::DisplayFixture::from_setting(
+            &local.integrations["screen_fixture"],
         );
+        let described = displays.is_some();
+        self.engine
+            .integrations
+            .screen_displays(displays.unwrap_or_default());
+        let screen = self
+            .engine
+            .integrations
+            .managed_screen(local.screen, described, features);
         let offers_screen = screen
             .as_ref()
             .is_some_and(|report| report["available"] == true);

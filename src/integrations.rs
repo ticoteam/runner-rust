@@ -14,6 +14,7 @@ mod session;
 
 pub use files::PublishSummary;
 pub use relay::Lease;
+pub use screen::{DisplayClaim, DisplayFixture, DisplayHolder, DisplaySocket, ServerStart};
 pub use session::{Voice, screen_enabled};
 
 use crate::delivery::notices::Notice;

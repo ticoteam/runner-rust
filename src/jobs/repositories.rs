@@ -154,6 +154,57 @@ pub(super) fn put_files(root: &Path, files: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Each rename either exchanges two existing entries or requires a vacant destination.
+/// A check followed by std::fs::rename could overwrite an empty directory.
+enum Move {
+    Publish,
+    Exchange,
+}
+
+impl Move {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn apply(self, base: &Path, candidate: &Path) -> Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let a = CString::new(base.as_os_str().as_bytes())?;
+        let b = CString::new(candidate.as_os_str().as_bytes())?;
+        // SAFETY: both NUL-terminated buffers remain alive for the syscall.
+        #[cfg(target_os = "linux")]
+        let status = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                match self {
+                    Self::Publish => libc::RENAME_NOREPLACE,
+                    Self::Exchange => libc::RENAME_EXCHANGE,
+                },
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let status = unsafe {
+            libc::renamex_np(
+                a.as_ptr(),
+                b.as_ptr(),
+                match self {
+                    Self::Publish => libc::RENAME_EXCL,
+                    Self::Exchange => libc::RENAME_SWAP,
+                },
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn apply(self, _: &Path, _: &Path) -> Result<()> {
+        anyhow::bail!("atomic checkout rename unavailable")
+    }
+}
+
 impl Repository {
     pub fn new(root: &Path, name: &str) -> Result<Self> {
         ensure!(
@@ -173,12 +224,16 @@ impl Repository {
     }
 
     pub(super) fn configuration(&self, repo: &Path) -> Result<(PathBuf, String)> {
-        let (git_dir, label) = if repo == self.mirror {
+        self.configuration_for(repo, repo)
+    }
+
+    fn configuration_for(&self, repo: &Path, target: &Path) -> Result<(PathBuf, String)> {
+        let (git_dir, label) = if target == self.mirror {
             (repo.to_owned(), "mirror")
         } else {
             (
                 repo.join(".git"),
-                if repo == self.source {
+                if target == self.source {
                     "source"
                 } else {
                     "base"
@@ -294,8 +349,12 @@ impl Repository {
             }
             Err(_) => return Ok(CatchUp::Retry),
         }
-        if self.fill(&self.base, &self.mirror, false).await.is_err() {
-            return Ok(CatchUp::Retry);
+        match self.fill_base().await {
+            Ok(_) => {}
+            Err(error) if error.is::<mirror::Attention>() => {
+                return Ok(CatchUp::Kept("its local mirror needs attention"));
+            }
+            Err(_) => return Ok(CatchUp::Retry),
         }
         self.fast_forward("refs/remotes/origin/main").await
     }
@@ -367,15 +426,8 @@ impl Repository {
             let mapping = "+refs/heads/*:refs/remotes/origin/*";
             git(target, &["fetch", "--no-tags", text(from)?, mapping]).await?;
         } else {
-            let stage = tempfile::tempdir_in(target.parent().unwrap())?;
-            let mut args = vec!["clone", "--no-local", "--template="];
-            if bare {
-                args.push("--bare");
-            }
-            args.extend([text(from)?, "."]);
-            git(stage.path(), &args).await?;
-            fs::rename(stage.path(), target)?;
-            self.check_config(target, true)?;
+            let stage = clone_stage(target, from, bare).await?;
+            self.install(stage, target)?;
             if bare {
                 self.stamp_mirror()?;
             }
@@ -383,10 +435,52 @@ impl Repository {
         Ok(())
     }
 
+    /// Publish a finished clone. A folder that appeared in the meantime is
+    /// never replaced, and a clone that cannot be sealed is withdrawn so the
+    /// next attempt does not find an unmanaged repository.
+    fn install(&self, stage: tempfile::TempDir, target: &Path) -> Result<()> {
+        let (seal, expected) = self.configuration_for(stage.path(), target)?;
+        let original = stage.path().symlink_metadata()?;
+        Move::Publish.apply(stage.path(), target)?;
+        // Nothing should retain cleanup rights to either name after publication.
+        let _ = stage.keep();
+        let current = target.symlink_metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                original.dev() == current.dev() && original.ino() == current.ino(),
+                "clone was replaced before sealing"
+            );
+        }
+        ensure!(
+            self.configuration(target)?.1 == expected,
+            "configuration changed before sealing"
+        );
+        let Err(error) = save(&seal, &expected) else {
+            return Ok(());
+        };
+        let links = if target == self.mirror {
+            target.join("worktrees")
+        } else {
+            target.join(".git/worktrees")
+        };
+        // Someone may already have started work from the visible clone.
+        if !links.try_exists()? {
+            let name = format!("unsealed-{}", uuid::Uuid::new_v4().simple());
+            Move::Publish
+                .apply(target, &self.metadata.join(&name))
+                .context("could not withdraw an unsealed clone")?;
+            return Err(error).with_context(|| format!("unsealed clone retained as {name}"));
+        }
+        Err(error)
+    }
+
     pub async fn sync(&self) -> Result<Value> {
         self.check_config(&self.source, false)?;
         let preserved = self.update_mirror().await?;
-        self.fill(&self.base, &self.mirror, false).await?;
+        let retried = self.fill_base().await?;
+        let preserved = preserved.or(retried);
         let status = git(&self.base, &["status", "--porcelain", "--ignored", "-z"]).await?;
         let (_, branch) = git_status(&self.base, &["symbolic-ref", "-q", "HEAD"]).await?;
         let revision = git(&self.base, &["rev-parse", "refs/remotes/origin/main"]).await?;
@@ -433,6 +527,18 @@ impl Repository {
         );
         Ok(status.success())
     }
+}
+
+/// Clone beside the target. A failed clone disappears with its directory.
+async fn clone_stage(target: &Path, from: &Path, bare: bool) -> Result<tempfile::TempDir> {
+    let stage = tempfile::tempdir_in(target.parent().context("missing clone parent")?)?;
+    let mut args = vec!["clone", "--no-local", "--template="];
+    if bare {
+        args.push("--bare");
+    }
+    args.extend([text(from)?, "."]);
+    git(stage.path(), &args).await?;
+    Ok(stage)
 }
 
 pub(super) enum CatchUp {

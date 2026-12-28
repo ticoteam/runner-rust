@@ -1,7 +1,7 @@
 //! Refresh the private mirror and explain why a damaged one stays in place.
 //! Callers hold the repository lock. Outside Git writers do not know about it,
 //! so an old lock file is reported and never removed.
-use super::{Repository, git, git_status, inside, read, revision, save, text};
+use super::{Repository, clone_stage, git, git_status, inside, read, revision, save, text};
 use crate::jobs::{
     Jobs,
     storage::{ResourceLock, lock},
@@ -15,6 +15,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
+
+#[cfg(all(test, unix))]
+mod tests;
 
 const SYNC_WAIT: Duration = Duration::from_secs(1);
 const OLD_LOCK: Duration = Duration::from_secs(30 * 60);
@@ -137,6 +140,24 @@ fn borrower(root: &Path, mirror: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// What the damaged mirror held when its refs were checked with the source.
+struct Evidence {
+    refs: BTreeMap<String, String>,
+    config: Vec<u8>,
+}
+
+fn unclear(_: anyhow::Error) -> anyhow::Error {
+    attention("cannot read the mirror's refs")
+}
+
+fn no_worktrees(mirror: &Path) -> Result<()> {
+    let links = inside(mirror, "worktrees")?;
+    if links.try_exists()? && fs::read_dir(links)?.next().is_some() {
+        return Err(attention("the mirror has registered worktrees"));
+    }
+    Ok(())
+}
+
 impl Repository {
     /// Wait briefly for another user of this repository. Other repositories
     /// have their own locks. The busy error keeps its `TryLockError` source.
@@ -174,11 +195,13 @@ impl Repository {
         Ok(format!("{:?}", path.strip_prefix(self.state_root()?)?))
     }
 
-    fn lock_problem(&self) -> Result<Option<anyhow::Error>> {
-        let Some((path, modified)) = oldest_lock(&self.mirror)? else {
+    /// Inspect the mirror at its usual path or just after it was moved. The
+    /// message always names the usual path, where a refusal leaves it.
+    fn lock_problem(&self, at: &Path) -> Result<Option<anyhow::Error>> {
+        let Some((path, modified)) = oldest_lock(at)? else {
             return Ok(None);
         };
-        let path = self.shown(&path)?;
+        let path = self.shown(&self.mirror.join(path.strip_prefix(at)?))?;
         let age = modified.elapsed().unwrap_or_default();
         Ok(Some(attention(if age >= OLD_LOCK {
             format!(
@@ -206,7 +229,7 @@ impl Repository {
 
     pub(super) async fn fetch_mirror(&self) -> Result<Option<String>> {
         // This also refuses links. A lock matters only if it stops the work.
-        let held = self.lock_problem()?;
+        let held = self.lock_problem(&self.mirror)?;
         if let Err(error) = self.check_config(&self.mirror, false) {
             return Err(
                 held.unwrap_or_else(|| attention(format!("{error}; the mirror was left in place")))
@@ -226,7 +249,7 @@ impl Repository {
         if failure.is::<tokio::time::error::Elapsed>() {
             return Err(failure);
         }
-        if let Some(problem) = self.lock_problem()? {
+        if let Some(problem) = self.lock_problem(&self.mirror)? {
             return Err(problem);
         }
         if self.unreadable().await? {
@@ -272,33 +295,120 @@ impl Repository {
             .collect()
     }
 
-    fn no_worktrees(&self) -> Result<()> {
-        let links = inside(&self.mirror, "worktrees")?;
-        if links.try_exists()? && fs::read_dir(links)?.next().is_some() {
-            return Err(attention("the mirror has registered worktrees"));
+    fn no_borrower(&self) -> Result<()> {
+        let user = borrower(self.state_root()?, &self.mirror)
+            .map_err(|_| attention("cannot check which repositories use this mirror"))?;
+        match user {
+            Some(user) => Err(attention(format!(
+                "{} uses this mirror's objects",
+                self.shown(&user)?
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Confirm that nobody used or repaired the damaged mirror. This never
+    /// awaits, so it can run directly on both sides of the move.
+    fn unchanged(&self, at: &Path, evidence: &Evidence) -> Result<()> {
+        if inside(at, "refs")?.try_exists()? {
+            return Err(self.in_use()?);
+        }
+        no_worktrees(at)?;
+        if let Some(problem) = self.lock_problem(at)? {
+            return Err(problem);
+        }
+        if packed_refs(at).map_err(unclear)? != evidence.refs
+            || fs::read(at.join("config"))? != evidence.config
+        {
+            return Err(attention("the mirror changed during inspection"));
         }
         Ok(())
+    }
+
+    /// Set the damaged mirror aside and install its replacement. A Git writer
+    /// that slipped in just before the move gets its repository back.
+    fn relocate(&self, stage: tempfile::TempDir, evidence: &Evidence) -> Result<String> {
+        let parent = self.mirror.parent().context("missing mirror parent")?;
+        let kept = format!(
+            "{}.broken-{}-{}",
+            text(self.mirror.strip_prefix(parent)?)?,
+            seconds()?,
+            uuid::Uuid::new_v4().simple()
+        );
+        let backup = inside(parent, &kept)?;
+        super::Move::Publish.apply(&self.mirror, &backup)?;
+        let moved = self
+            .unchanged(&backup, evidence)
+            .and_then(|()| super::Move::Publish.apply(stage.path(), &self.mirror));
+        if let Err(error) = moved {
+            super::Move::Publish
+                .apply(&backup, &self.mirror)
+                .with_context(|| format!("could not put the mirror back, preserved as {kept}"))?;
+            return Err(error);
+        }
+        let _ = stage.keep();
+        Ok(kept)
+    }
+
+    /// Fill the base from the mirror. If the mirror broke after its own
+    /// refresh, rebuild it and try once more. The base is never replaced.
+    pub(super) async fn fill_base(&self) -> Result<Option<String>> {
+        let fresh = !self.base.try_exists()?;
+        let first = if fresh {
+            match clone_stage(&self.base, &self.mirror, false).await {
+                // A failure to publish the clone says nothing about the mirror.
+                Ok(stage) => return self.install(stage, &self.base).map(|()| None),
+                Err(error) => error,
+            }
+        } else {
+            self.check_config(&self.base, false)?;
+            match self.fill(&self.base, &self.mirror, false).await {
+                Ok(()) => return Ok(None),
+                Err(error) => error,
+            }
+        };
+        if first.is::<tokio::time::error::Elapsed>() || first.is::<std::io::Error>() {
+            return Err(first);
+        }
+        if self.source.try_exists()? {
+            self.check_config(&self.source, false)?;
+        }
+        self.check_config(&self.mirror, false)
+            .map_err(|error| attention(format!("{error}; the mirror was left in place")))?;
+        if !self.unreadable().await? {
+            // A fetch can also fail because of the base's own refs or locks.
+            return Err(if fresh { self.uncloned()? } else { first });
+        }
+        let kept = self.rebuild_mirror().await?;
+        self.fill(&self.base, &self.mirror, false)
+            .await
+            .with_context(|| {
+                format!("{first}; the mirror was rebuilt, but filling the base failed again")
+            })?;
+        Ok(Some(kept))
+    }
+
+    fn uncloned(&self) -> Result<anyhow::Error> {
+        let path = self.shown(&self.mirror)?;
+        Ok(attention(format!(
+            "the mirror could not be cloned; it was left in place. Inspect it with git --git-dir={path} fsck --full"
+        )))
     }
 
     /// Move a proven disposable mirror aside and install a fresh clone. Every
     /// refusal leaves the original at its usual path.
     async fn rebuild_mirror(&self) -> Result<String> {
-        self.no_worktrees()?;
-        if let Some(user) = borrower(self.state_root()?, &self.mirror)
-            .map_err(|_| attention("cannot check which repositories use this mirror"))?
-        {
-            return Err(attention(format!(
-                "{} uses this mirror's objects",
-                self.shown(&user)?
-            )));
-        }
-        let unclear = |_| attention("cannot read the mirror's refs");
-        let before = packed_refs(&self.mirror).map_err(unclear)?;
+        no_worktrees(&self.mirror)?;
+        self.no_borrower()?;
+        let evidence = Evidence {
+            refs: packed_refs(&self.mirror).map_err(unclear)?,
+            config: fs::read(self.mirror.join("config"))?,
+        };
         let published = self
             .published()
             .await
             .map_err(|_| attention("cannot read source refs to prove the mirror is published"))?;
-        for (name, sha) in &before {
+        for (name, sha) in &evidence.refs {
             let safe = if name == "HEAD" {
                 published.values().any(|tip| tip == sha)
             } else {
@@ -322,41 +432,19 @@ impl Repository {
             }
         }
         // Finish the replacement first. A failed clone changes nothing.
-        let stage = tempfile::tempdir_in(parent)?;
-        git(
-            stage.path(),
-            &[
-                "clone",
-                "--no-local",
-                "--template=",
-                "--bare",
-                text(&self.source)?,
-                ".",
-            ],
-        )
-        .await?;
-        if fs::read(stage.path().join("config"))? != fs::read(self.mirror.join("config"))? {
+        let stage = clone_stage(&self.mirror, &self.source, true).await?;
+        if fs::read(stage.path().join("config"))? != evidence.config {
             return Err(attention("a rebuilt mirror would not match its seal"));
         }
-        // Outside Git writers may have acted during the awaits above.
-        self.check_config(&self.mirror, false)?;
-        self.no_worktrees()?;
-        if let Some(problem) = self.lock_problem()? {
-            return Err(problem);
-        }
+        // Outside Git writers may have acted during the awaits above. Ask Git
+        // first, because nothing after this point may await before the move.
         if !self.unreadable().await? {
             return Err(self.in_use()?);
         }
-        if packed_refs(&self.mirror).map_err(unclear)? != before {
-            return Err(attention("the mirror changed during inspection"));
-        }
-        let kept = format!("{prefix}{}-{}", seconds()?, uuid::Uuid::new_v4().simple());
-        let backup = inside(parent, &kept)?;
-        fs::rename(&self.mirror, &backup)?;
-        if let Err(error) = fs::rename(stage.path(), &self.mirror) {
-            fs::rename(&backup, &self.mirror).context("could not put the mirror back")?;
-            return Err(error.into());
-        }
+        self.no_borrower()?;
+        self.check_config(&self.mirror, false)?;
+        self.unchanged(&self.mirror, &evidence)?;
+        let kept = self.relocate(stage, &evidence)?;
         self.check_config(&self.mirror, false)?;
         self.stamp_mirror()?;
         Ok(kept)

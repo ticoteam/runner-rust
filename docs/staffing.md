@@ -27,8 +27,12 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 160 | [Pi requests](pi_requests.md) | 18:15:22 | 18:18:05 | 164 |
 | 161 | [Parked goals](codex_park.md) | 18:15:22 | 18:27:49 | 747 |
 | 162 | [Turn limits](turn_limits.md) | 18:15:22 | 18:21:50 | 389 |
+| 163 | [ACP boundaries](acp_boundaries.md) | 18:28:07 | 18:35:14 | 428 |
+| 164 | [Display selection](screen_displays.md) | 18:28:07 | 18:33:39 | 332 |
+| 165 | [Repair locks](repair_locks.md) | 18:28:07 | 18:32:37 | 271 |
+| 166 | [Mirror races](mirror_races.md) | 18:28:07 | 18:33:08 | 302 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these twenty-three yields 7,784 worker seconds (about 2.16 worker hours) across 3,633 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these twenty-seven yields 9,117 worker seconds (about 2.53 worker hours) across 4,079 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
 The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Handoff means code was written. Testing is centralized and reported separately.
 

@@ -38,14 +38,13 @@ All cases are in `tests/mirror_refresh.rs`. None has been compiled or run at han
 
 ## Differences and remaining gaps
 
-- `mirror_relocation_refuses_a_git_worktree_added_during_the_remote_query` has no matching test. The final checks are intended to cover it, but file-only transport gives no point to inject the race. An outside writer can still act between the last check and the rename.
+- See [mirror races](mirror_races.md) for the late worktree, lock and reference checks and the single retry after an unreadable mirror interrupts a base clone or fetch.
 - The two renames are not one atomic step. A crash between them leaves the mirror absent and the original under its `.broken-` name. The next sync then creates and seals a new mirror. Crash and power-loss injection were not tested.
 - The pin force-updates and prunes only the default branch. This fixture fetches all branches without force or pruning, as before. A rewritten source branch therefore needs attention. A branch deleted from the source later blocks a rebuild.
 - An ordinary fetch can leave an older value in `packed-refs`. If the loose refs are then lost, the rebuild is refused. The pin compares the same two sources.
-- The pin rebuilds a mirror once when cloning a base from it fails. That retry is not implemented. Such a mirror is usually still readable, so the pin's own checks would normally refuse the rebuild.
 - Mirror inspection walks the whole mirror before each fetch. Its cost on a large repository is unmeasured.
 - The pin's low-disk check, repository polling, retry delays, saved status rows, 30-day removal, GitHub tokens and HTTP configuration overrides are outside this change. The base configuration repair and instruction backup tests in the pinned file are also outside it.
-- `Jobs::worktree` still fails immediately on a held lock until its caller adopts the bounded wait.
+- Sync and refresh use bounded waiting. Other worktree operations still fail immediately on a held repository lock.
 
 ## Work record
 

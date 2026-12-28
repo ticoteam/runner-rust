@@ -2399,6 +2399,97 @@ supplement("hosts/codex", "tests/codex_park", "managed_attempt_reuses_the_proces
 supplement("hosts/codex", "tests/codex_park", "managed_compact_command_is_followed_by_a_fresh_process",
        "an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept")
 
+relate("hosts/antigravity", "tests/acp_boundaries", "a_tool_ends_the_message_before_it_and_only_later_text_is_the_answer",
+       "a_tool_boundary_excludes_earlier_chunks_from_the_final_message")
+relate("hosts/antigravity", "tests/acp_boundaries", "a_tool_ends_the_message_before_it_and_only_later_text_is_the_answer",
+       "the_reply_streams_as_agy_sends_it")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_thought_is_work_but_neither_cuts_nor_joins_the_answer",
+       "a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded")
+supplement("hosts/antigravity", "tests/acp_boundaries", "updates_without_text_prove_work_and_a_quota_notice_does_not",
+       "a_replacement_refused_before_any_work_keeps_the_saved_record")
+supplement("hosts/antigravity", "tests/acp_boundaries", "updates_without_text_prove_work_and_a_quota_notice_does_not",
+       "agys_quota_notice_as_reply_text_fails_the_turn_on_its_usage_limit")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_notice_inside_a_longer_answer_is_part_of_the_answer",
+       "agys_quota_notice_as_reply_text_fails_the_turn_on_its_usage_limit")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_turn_cut_short_keeps_its_partial_text_out_of_the_answer",
+       "a_turn_cut_short_fails_and_a_tool_seen_only_in_an_update_still_ran")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_tool_seen_only_in_updates_is_reported_once_before_a_refusal",
+       "a_turn_cut_short_fails_and_a_tool_seen_only_in_an_update_still_ran")
+relate("hosts/antigravity", "tests/acp_boundaries", "a_resumed_conversation_refused_before_work_is_kept_warm_and_cold",
+       "a_refusal_before_any_work_keeps_the_saved_conversation")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_replacement_refused_before_work_gives_way_to_the_saved_conversation",
+       "a_replacement_refused_before_any_work_keeps_the_saved_record")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_new_conversation_is_continued_only_after_work_or_success",
+       "a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_stopped_prompt_commits_its_conversation_only_with_a_result",
+       "a_stopped_turn_is_cancelled_in_agy_and_its_process_kept")
+supplement("hosts/antigravity", "tests/acp_boundaries", "managed_refusals_keep_the_saved_binding_with_and_without_partial_text",
+       "a_refusal_before_any_work_keeps_the_saved_conversation")
+supplement("hosts/antigravity", "tests/acp_boundaries", "a_managed_first_turn_refused_before_work_saves_no_conversation",
+       "a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded")
+relate("screen", "tests/screen_displays", "an_override_must_be_a_colon_and_up_to_five_digits",
+       "the_display_override_is_a_colon_and_a_number")
+relate("screen", "tests/screen_displays", "live_locks_and_served_sockets_are_passed_over",
+       "a_display_another_x_server_holds_is_passed_over")
+relate("screen", "tests/screen_displays", "stale_or_unreadable_claims_leave_a_display_free",
+       "a_stale_lock_and_socket_leave_the_display_free")
+relate("screen", "tests/screen_displays", "an_override_never_searches_and_names_the_holder",
+       "the_override_is_used_exactly_and_says_who_holds_it")
+relate("screen", "tests/screen_displays", "a_holder_is_described_only_as_far_as_it_is_known",
+       "the_reason_names_the_holder_only_when_it_can")
+relate("screen", "tests/screen_displays", "a_full_range_says_so_and_an_override_can_leave_it",
+       "every_display_in_use_says_so")
+relate("screen", "tests/screen_displays", "a_display_is_ours_only_when_its_lock_names_our_server",
+       "a_display_is_ours_only_when_its_lock_names_our_xvfb")
+supplement("screen", "tests/screen_displays", "turn_displays_are_on_unless_the_setting_says_off",
+       "turn_display_flag_and_session_display_parsing_behave_safely")
+supplement("screen", "tests/screen_displays", "managed_offer_follows_the_chosen_display",
+       "the_override_is_used_exactly_and_says_who_holds_it")
+supplement("screen", "tests/screen_displays", "managed_offer_follows_the_chosen_display",
+       "the_capability_is_offered_only_when_on_and_usable")
+relate("screen", "src/integrations/screen/displays", "a_silent_server_backs_off_then_names_its_display",
+       "an_xvfb_that_does_not_serve_its_own_display_is_never_taken_as_up")
+supplement("screen", "src/integrations/screen/displays", "a_display_taken_during_our_start_is_passed_over",
+       "an_xvfb_that_does_not_serve_its_own_display_is_never_taken_as_up")
+supplement("screen", "src/integrations/screen/displays", "turns_skip_held_numbers_and_share_the_main_display_as_a_last_resort",
+       "concurrent_turns_receive_distinct_displays_and_clean_up_on_drop")
+relate("screen", "src/integrations/screen/managed_tests", "a_lost_main_server_drops_its_grants_and_comes_back_elsewhere",
+       "live_the_screen_takes_the_next_free_display_or_the_override")
+supplement("screen", "src/integrations/screen/managed_tests", "turns_skip_held_displays_and_then_share_the_main_one",
+       "readiness_includes_active_turn_displays_only_when_hub_supports_them")
+supplement("screen", "src/integrations/screen/managed_tests", "turns_skip_held_displays_and_then_share_the_main_one",
+       "concurrent_turns_receive_distinct_displays_and_clean_up_on_drop")
+relate("repositories", "tests/repair_locks", "sealed_settings_return_without_touching_refs_index_stash_or_worktrees",
+       "unreadable_base_format_preserves_unpushed_branches_stash_index_files_and_worktrees")
+supplement("repositories", "tests/repair_locks", "unreadable_formats_extensions_and_includes_are_left_byte_for_byte",
+       "unreadable_base_format_preserves_unpushed_branches_stash_index_files_and_worktrees")
+relate("repositories", "tests/repair_locks", "unreadable_formats_extensions_and_includes_are_left_byte_for_byte",
+       "config_staging_keeps_all_extensions_and_refuses_unknown_formats")
+relate("repositories", "tests/repair_locks", "unreadable_formats_extensions_and_includes_are_left_byte_for_byte",
+       "reftable_base_format_is_preserved_or_repair_is_refused")
+supplement("repositories", "tests/repair_locks", "recent_and_old_locks_are_named_and_left_for_a_person",
+       "unreadable_base_format_preserves_unpushed_branches_stash_index_files_and_worktrees")
+relate("repositories", "src/jobs/repositories/repair/config/tests", "lock_excludes_git_until_one_install_keeps_the_old_text_and_mode",
+       "base_config_repair_holds_gits_lock_until_atomic_install")
+relate("repositories", "src/jobs/repositories/repair/config/tests", "late_lock_and_completed_edit_both_survive_a_refused_install",
+       "base_config_repair_preserves_late_git_locks_and_completed_edits")
+relate("repositories", "tests/repair_locks", "adopted_origin_must_match_before_other_settings_are_restored",
+       "malformed_adopted_base_config_keeps_the_original_instead_of_a_local_mirror_origin")
+relate("repositories", "tests/mirror_races", "relocation_refuses_a_worktree_added_during_the_source_query",
+       "mirror_relocation_refuses_a_git_worktree_added_during_the_remote_query")
+supplement("repositories", "tests/mirror_races", "relocation_refuses_a_late_worktree_even_if_the_mirror_is_damaged_again",
+       "mirror_relocation_refuses_a_git_worktree_added_during_the_remote_query")
+supplement("repositories", "src/jobs/repositories/mirror/tests", "a_worktree_registered_just_before_the_move_puts_the_mirror_back",
+       "mirror_relocation_refuses_a_git_worktree_added_during_the_remote_query")
+supplement("repositories", "tests/mirror_races", "relocation_refuses_an_object_user_added_during_the_source_query",
+       "mirror_rebuild_refuses_a_repository_using_its_objects")
+supplement("repositories", "tests/mirror_races", "relocation_refuses_refs_and_locks_changed_during_the_source_query",
+       "mirror_rebuild_refuses_unpublished_refs_and_different_remote_shas")
+supplement("repositories", "tests/mirror_races", "a_quiet_source_query_still_allows_the_rebuild",
+       "only_a_git_unreadable_default_format_mirror_is_preserved_before_rebuild")
+relate("hosts/mod", "tests/acp_boundaries", "blank_text_opens_no_paragraph_and_an_empty_chunk_keeps_the_next_break",
+       "a_new_message_starts_a_paragraph_and_pieces_of_one_message_join_with_nothing")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

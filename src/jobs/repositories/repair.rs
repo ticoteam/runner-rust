@@ -1,5 +1,6 @@
 //! Recover a missing bot instruction file under the fixture's repository lock.
 //! A second clone can become the base only if it passes the existing seal.
+//! Explicit repair first restores managed settings that drifted from it.
 use super::{CatchUp, Repository, git, inside, other_operation, revision, text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -7,6 +8,9 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+
+mod config;
+use config::{ConfigLock, check_locks};
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -97,55 +101,37 @@ fn check_links(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-// Both names already exist in the same directory. Either both survive under
-// their new names or neither moves, including interruption during the swap.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exchange(base: &Path, candidate: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let a = CString::new(base.as_os_str().as_bytes())?;
-    let b = CString::new(candidate.as_os_str().as_bytes())?;
-    // SAFETY: both NUL-terminated buffers remain alive for the syscall.
-    #[cfg(target_os = "linux")]
-    let status = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let status = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
-    if status != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange(_: &Path, _: &Path) -> Result<()> {
-    bail!("atomic checkout exchange unavailable")
-}
-
 impl Repository {
     pub(in crate::jobs) async fn repair(&self, root: &Path, replace: bool) -> Result<Value> {
         let exists = self.base.try_exists()?;
+        let mut restored = None;
         if exists {
-            self.verify_base()?;
-            if instructions(&self.base)? {
-                return Ok(json!({"state":"present"}));
+            if replace {
+                restored = self.restore_config().await?;
             }
+            self.verify_base()?;
+        }
+        // Name the copy of a replaced configuration in every later answer.
+        let answer = |mut row: Value, preserved: Option<String>| {
+            if let Some(name) = preserved {
+                row["preserved_mirror"] = json!(name);
+            }
+            if let Some(name) = &restored {
+                row["config_backup"] = json!(name);
+            }
+            row
+        };
+        if exists && instructions(&self.base)? {
+            return Ok(answer(json!({"state":"present"}), None));
         }
         self.verify_source()?;
-        self.fill(&self.mirror, &self.source, true).await?;
+        let preserved = self.update_mirror().await?;
         let tip = git(&self.mirror, &["rev-parse", "refs/heads/main"]).await?;
         check_tip(&self.mirror, revision(&tip)?).await?;
         if !exists {
-            self.fill(&self.base, &self.mirror, false).await?;
+            let preserved = preserved.or(self.fill_base().await?);
             ensure!(instructions(&self.base)?, "clone lacks instructions");
-            return Ok(json!({"state":"cloned"}));
+            return Ok(answer(json!({"state":"cloned"}), preserved));
         }
 
         let admin = self.base.join(".git");
@@ -154,7 +140,7 @@ impl Repository {
             "a Git operation is in progress"
         );
         let head = git(&self.base, &["rev-parse", "HEAD"]).await?;
-        self.fill(&self.base, &self.mirror, false).await?;
+        let preserved = preserved.or(self.fill_base().await?);
         let reason = if !self.on_main().await? {
             "no managed upstream"
         } else if !self.ancestor(&head, &tip).await? {
@@ -162,7 +148,7 @@ impl Repository {
         } else {
             match self.fast_forward(&tip).await? {
                 CatchUp::Current if instructions(&self.base)? => {
-                    return Ok(json!({"state":"fast_forwarded"}));
+                    return Ok(answer(json!({"state":"fast_forwarded"}), preserved));
                 }
                 CatchUp::Current => "instructions are still missing",
                 CatchUp::Kept(reason) => reason,
@@ -170,6 +156,7 @@ impl Repository {
             }
         };
         ensure!(replace, "{reason}");
+        check_locks(&admin)?;
         check_links(self)?;
         let parked = git(
             &self.base,
@@ -202,6 +189,9 @@ impl Repository {
             instructions(stage.path())? && git(stage.path(), &["rev-parse", "HEAD"]).await? == tip,
             "replacement checkout did not match the source"
         );
+        // Git writers now fail until the exchange. An edit that finished
+        // earlier no longer matches the seal and stops the replacement.
+        let mut held = ConfigLock::acquire(&admin)?;
         self.verify()?;
         ensure!(
             git(&self.base, &["rev-parse", "HEAD"]).await? == head
@@ -218,9 +208,16 @@ impl Repository {
             "pending file publication"
         );
         check_links(self)?;
-        exchange(&self.base, stage.path())?;
-        // The temporary name now belongs to the original checkout.
+        super::Move::Exchange.apply(&self.base, stage.path())?;
+        // The temporary name now belongs to the original checkout, and our
+        // configuration lock moved with it.
         let kept = stage.keep();
-        Ok(json!({"state":"replaced", "reason":reason, "kept":text(kept.strip_prefix(parent)?)?}))
+        held.moved(&kept.join(".git"));
+        drop(held);
+        let kept = text(kept.strip_prefix(parent)?)?;
+        Ok(answer(
+            json!({"state":"replaced", "reason":reason, "kept":kept}),
+            preserved,
+        ))
     }
 }

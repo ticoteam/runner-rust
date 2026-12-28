@@ -1,5 +1,11 @@
 //! The only display source here is a fixed in-memory RFB test vector.
 //! Session rows select an existing fixture, never a network address.
+mod displays;
+#[cfg(all(test, target_os = "linux"))]
+mod managed_tests;
+
+pub use displays::{DisplayClaim, DisplayFixture, DisplayHolder, DisplaySocket, ServerStart};
+
 use super::{Integrations, Shared};
 use crate::hub::{Hub, segment};
 use anyhow::{Context, Result, ensure};
@@ -7,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fmt,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -20,8 +27,6 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-const MAIN: u16 = 99;
-const FIRST_TURN: u16 = 121;
 const LIMIT: usize = 16;
 const SESSIONS: &str = "runners/me/screen/sessions";
 
@@ -33,41 +38,62 @@ impl Drop for Task {
     }
 }
 
+/// A managed screen is off or its main server is down. The turn can still run
+/// without a display, so the relay can tell this apart from other errors.
+#[derive(Debug)]
+pub(super) struct NoDisplay;
+
+impl fmt::Display for NoDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("screen unavailable")
+    }
+}
+
+impl std::error::Error for NoDisplay {}
+
 #[derive(Default)]
 pub(super) struct Screen {
     enabled: bool,
     managed: bool,
     sessions: BTreeMap<String, Session>,
-    displays: BTreeMap<u16, Option<String>>,
+    displays: displays::Displays,
     epoch: u64,
     worker: Option<Worker>,
 }
 
 struct Session {
-    display: u16,
+    display: u32,
     control: bool,
 }
 
 struct Worker {
     wake: Arc<Notify>,
     _poll: Task,
-    viewers: BTreeMap<String, (u16, Task)>,
+    viewers: BTreeMap<String, (u32, Task)>,
 }
 
 impl Screen {
     pub(super) fn reserve_display(&mut self, bot: Option<String>) -> Result<u16> {
-        ensure!(self.enabled, "screen disabled");
-        let start = if self.managed { FIRST_TURN } else { MAIN };
-        let n = (start..=199)
-            .find(|n| !self.displays.contains_key(n))
-            .context("display capacity")?;
-        self.displays.insert(n, bot);
+        let n = if self.managed {
+            ensure!(self.enabled, NoDisplay);
+            self.displays.lend(bot).ok_or(NoDisplay)?
+        } else {
+            ensure!(self.enabled, "screen disabled");
+            self.displays.lend_plain(bot).context("display capacity")?
+        };
         self.epoch += 1;
-        Ok(n)
+        // Only a shared main display can be this high. The relay holds a u16.
+        u16::try_from(n).map_err(|_| {
+            self.displays.release(n);
+            NoDisplay.into()
+        })
     }
 
     pub(super) fn release_display(&mut self, n: u16) {
-        self.displays.remove(&n);
+        let n = u32::from(n);
+        if !self.displays.release(n) {
+            return;
+        }
         self.epoch += 1;
         self.sessions.retain(|_, s| s.display != n);
         if let Some(worker) = &mut self.worker {
@@ -96,10 +122,17 @@ impl Integrations {
         state.enabled.then(|| {
             json!({
                 "available":true, "synthetic":true,
-                "displays":state.displays.keys().map(|n| format!(":{n}")).collect::<Vec<_>>(),
+                "displays":state.displays.turns().keys().map(|n| format!(":{n}")).collect::<Vec<_>>(),
                 "sessions":state.sessions.len()
             })
         })
+    }
+
+    /// Describe the synthetic computer. Call this before `managed_screen` on
+    /// each supervisor pass. A repeated fixture changes nothing.
+    pub fn screen_displays(&self, fixture: DisplayFixture) {
+        let state = &mut self.0.state.lock().unwrap().screen;
+        state.displays.describe(fixture);
     }
 
     pub(crate) fn managed_screen(
@@ -114,12 +147,19 @@ impl Integrations {
         state.enabled = requested && cfg!(target_os = "linux");
         if !state.enabled {
             state.stop_screen();
+            state.displays.stop();
             return requested.then(|| json!({"available":false,"reason":"Linux only for now"}));
+        }
+        if let Err(reason) = state.displays.supervise() {
+            state.enabled = false;
+            state.stop_screen();
+            return Some(json!({"available":false,"reason":reason}));
         }
         let mut report = json!({"available":true,"width":1440,"height":900});
         if features["screen_displays_v1"] == true {
             let displays: Vec<_> = state
                 .displays
+                .turns()
                 .iter()
                 .filter_map(|(n, bot)| Some(json!({"display":format!(":{n}"),"bot":bot.as_ref()?})))
                 .collect();
@@ -167,7 +207,7 @@ impl Integrations {
                 && state
                     .sessions
                     .get(id)
-                    .is_some_and(|s| s.display == display && (!input || s.control)),
+                    .is_some_and(|s| s.display == u32::from(display) && (!input || s.control)),
             "screen unavailable"
         );
         Ok(())
@@ -200,12 +240,16 @@ fn parse(answer: &Value, state: &Screen) -> BTreeMap<String, Session> {
             continue;
         }
         let display = match &row["display"] {
-            Value::Null => MAIN,
+            Value::Null if state.managed => match state.displays.main() {
+                Some(n) => n,
+                None => continue,
+            },
+            Value::Null => displays::FIRST,
             Value::String(s) => {
-                let Some(n) = s.strip_prefix(':').and_then(|v| v.parse::<u16>().ok()) else {
+                let Some(n) = s.strip_prefix(':').and_then(|v| v.parse::<u32>().ok()) else {
                     continue;
                 };
-                if *s != format!(":{n}") || !state.displays.contains_key(&n) {
+                if *s != format!(":{n}") || !state.displays.turns().contains_key(&n) {
                     continue;
                 }
                 n
@@ -364,7 +408,7 @@ mod tests {
         }
         manager.screen_session("a", 121, false)?;
         assert!(manager.screen_session("a", 121, true).is_err());
-        assert!(manager.screen_session("a", MAIN, false).is_err());
+        assert!(manager.screen_session("a", 99, false).is_err());
         drop(lease);
         assert!(report(&detailed).get("displays").is_none());
         let second = manager.start_turn("two", &opts).await?;

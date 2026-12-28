@@ -38,6 +38,7 @@ pub(super) struct Stream {
     saved: Option<String>,
     message: Option<String>,
     paragraph: bool,
+    // Text someone can read has streamed. Blank chunks alone do not count.
     streamed: bool,
     questions: Vec<String>,
     notice: Option<String>,
@@ -248,6 +249,12 @@ impl Adapter {
     }
 
     pub(super) fn acp_begin(&mut self) {
+        // The last turn opened this session, but the prompt was refused
+        // before any work. Nothing proves it can be continued.
+        if !self.confirmed && self.thread.is_some() {
+            self.thread = None;
+            self.connected = false;
+        }
         self.emit("status", json!({"state":"active"}));
         if self.thread.is_none() && self.settings["require_existing_session"] == true {
             self.reject_selection(failure(
@@ -447,11 +454,16 @@ impl Adapter {
             return;
         };
         let r = &frame["result"];
+        let error = frame.get("error").filter(|e| !e.is_null());
         if self.turn.interrupt.is_some() {
+            // A prompt that ended with a result ran in this session, even
+            // when it was cancelled before any output.
+            if method == "session/prompt" && error.is_none() && r.is_object() {
+                self.confirmed = true;
+            }
             self.finish(json!({"status":"interrupted"}));
             return;
         }
-        let error = frame.get("error").filter(|e| !e.is_null());
         if method == "session/prompt" {
             self.acp_result(key, r, error);
             return;
@@ -637,7 +649,9 @@ impl Adapter {
                 }
                 return;
             }
-            "agent_message_chunk" if !text.is_empty() => {
+            // A chunk without text still shows that the model worked.
+            "agent_message_chunk" | "agent_thought_chunk" if text.is_empty() => {}
+            "agent_message_chunk" => {
                 if quota_notice(text) {
                     self.turn.acp.notice = Some(text.to_owned());
                     return;
@@ -661,18 +675,21 @@ impl Adapter {
                 let notice = s.notice.take();
                 for chunk in notice.as_deref().into_iter().chain([text]) {
                     let s = &mut self.turn.acp;
-                    let piece = if s.streamed && s.paragraph {
+                    let paragraph = std::mem::take(&mut s.paragraph) && s.streamed;
+                    let piece = if paragraph {
+                        // Earlier text can remain after a question. Its
+                        // trailing space must not widen the break.
+                        self.turn.reply.truncate(self.turn.reply.trim_end().len());
                         format!("\n\n{}", chunk.trim_start())
                     } else {
                         chunk.to_owned()
                     };
-                    s.paragraph = false;
-                    s.streamed = true;
+                    s.streamed |= !chunk.trim().is_empty();
                     self.turn.reply.push_str(&piece);
                     self.emit("delta", json!({"delta_kind":"text","text":piece}));
                 }
             }
-            "agent_thought_chunk" if !text.is_empty() => {
+            "agent_thought_chunk" => {
                 self.emit("delta", json!({"delta_kind":"thought","text":text}))
             }
             "tool_call" | "tool_call_update" => {

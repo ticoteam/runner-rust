@@ -190,7 +190,11 @@ impl Integrations {
                 );
             }
             let display = if options.screen {
-                Some(state.screen.reserve_display(options.bot.clone())?)
+                match state.screen.reserve_display(options.bot.clone()) {
+                    Ok(n) => Some(n),
+                    Err(e) if e.is::<super::screen::NoDisplay>() => None,
+                    Err(e) => return Err(e),
+                }
             } else {
                 None
             };
@@ -331,7 +335,9 @@ impl Turn {
                     Some("input") => true,
                     _ => bail!("unknown screen command"),
                 };
-                let display = self.display.unwrap();
+                let Some(display) = self.display else {
+                    bail!("screen unavailable")
+                };
                 self.integrations.screen_session(id, display, input)?;
                 if input {
                     ensure!(
