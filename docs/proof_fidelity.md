@@ -10,8 +10,8 @@ Each process runs the development executable's synthetic Codex mode with an empt
 | --- | --- |
 | `handoff` | The keeper returns the live first process. Its adapter completes a second turn. |
 | `lost-before-release` | A lost lease prevents parking. The caller stops and reaps the refused child before a fresh process resumes. |
-| `lost-kept` | A late resolution of the first ticket leaves the second attempt's parked process and owner intact. |
-| `lost-after-park` | Resolution returns the first attempt's child for termination. The second attempt resumes in a fresh process. |
+| [`lost-after-park`](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex/tests/fv_trace.rs#L291) | The second attempt takes and parks the process before the first ticket resolves. The late release leaves that process and its new owner intact. |
+| [`lost-kept`](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex/tests/fv_trace.rs#L332) | The first ticket resolves before the next attempt and returns the original child for termination. The second attempt resumes in a fresh process. |
 | `turn-running` | A started turn with no completion is refused. |
 | `interrupt-ends` | After acknowledgment, the interrupted turn completes before parking. EveryState allows one hidden `TurnEnds1` action here. |
 | `interrupt-timeout` | Acknowledgment arrives but no next frame arrives within two seconds. The keeper refuses the still-interrupted turn. |

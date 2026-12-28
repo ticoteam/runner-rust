@@ -49,7 +49,7 @@ The [managed fixture](../tests/runner.rs) exercises `a_codex_command_without_a_t
 - At c10612f the terminal check happens after the attempt. The follow-up in [commands.rs](../src/turn/commands.rs) checks the main turn before applying its final event. All pages share a ten-second deadline and a change in lease control stops the check. An interleaved frame is left for the normal reader and cancels this check. In that case the parked reader can release the process later without a tool end reaching the old attempt. The same limitation applies to an interrupted shutdown, a subagent or an unreadable list.
 - At c10612f and 5afa9ad the shared driver allowed two seconds after interruption. The follow-up below extends this for acknowledged Codex stops only when the process can be kept.
 - A goal start that the operating system has not yet delivered at takeover can still be read by the next attempt. The pipe is drained first, which narrows that race without removing it.
-- At c10612f and 5afa9ad, the compact gate looked only at the last prompt. The process-lifetime change and maintenance waits below still need verification.
+- At c10612f and 5afa9ad, the compact gate looked only at the last prompt. The later process-lifetime checks passed at dd63718. Managed maintenance failed in the fixture described below.
 - A goal paused while parked stays paused until a new goal revision or control sets it active, as in the pin.
 - The fixtures imitate the app server protocol. No real Codex process, account, installation or release was used.
 
@@ -57,11 +57,11 @@ The [managed fixture](../tests/runner.rs) exercises `a_codex_command_without_a_t
 
 The pin distinguishes [preparation on an existing thread](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L2590) from [an explicit command](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L2674). The [adapter](../src/providers/codex/compaction.rs) waits for acceptance and a matching terminal notification for maintenance. It remembers an early terminal notification while the request is outstanding. The runner limits opening to 30 seconds, the Codex request to 120 seconds and the post-acceptance wait to 540 seconds. Cancellation can end the wait sooner. The caller retires the writer on failure and waits for exit before launching a replacement. A required continuation cannot silently switch threads. An explicit user command returns on acceptance but prevents later parking.
 
-New cases pending CI include the following.
+The [dd63718 run](https://github.com/ticoteam/runner-rust/actions/runs/52404659867) ran the following cases.
 
 - [Adapter frames](../src/providers/codex/frames.rs) cover three kinds of terminal notification in both orders, conflicting responses, exit, interruption, wrong thread and a late duplicate from a known maintenance turn.
 - [Process reuse](../tests/codex_park.rs) distinguishes manual compaction from a temporary stall. A follow-up on the same process cannot erase the manual command.
-- [Managed restart](../tests/source_binding.rs) checks outgoing methods, session identity, the failure diagnostic, replacement and subsequent resume. This exercises Codex directly. The historical inventory linked the similar Pi case only.
+- [Managed restart](../tests/source_binding.rs) checks outgoing methods, session identity, the failure diagnostic, replacement and subsequent resume. This case failed at line 306. Switching fixture cases selected a fresh session before compaction. The correction keeps the fixture key constant across each history. The historical inventory linked the similar Pi case only.
 
 Remaining limitations include notifications without a turn ID, concurrent activity on the same thread and the timing of cancellation while changing processes. A thread-only notice cannot identify a particular compaction. The fixture sends no live prompts. The failure detail uses a fixed description to keep private server text out of reports.
 
@@ -71,4 +71,17 @@ The [pinned host](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156
 
 The ordinary two-second shutdown grace remains in force for unconfirmed requests, non-reusable workers and update drains. The additional wait ends by the attempt deadline. The driver holds the attempt open during this interval. The [model trace](proof_fidelity.md) uses the shorter test clock and exercises a separate release schedule.
 
-Pending checks include the [paused clock](../src/providers/codex/frames.rs) cases for failed, mismatched and repeated receipts. The [managed test](../tests/runner.rs) exercises an immediate end, a three-second delayed end and a missing end. The first two require a warm successor and the third requires a fresh process.
+The dd63718 run passed the [paused clock](../src/providers/codex/frames.rs) cases for failed, mismatched and repeated receipts. The [managed test](../tests/runner.rs) passed with an immediate end, a three-second delayed end and a missing end. The first two require a warm successor and the third requires a fresh process.
+
+## Continuation checks after dd63718
+
+The [pinned execution cases](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs) distinguish the saved conversation from the process serving it. The follow-up reports process reuse in `timings.warm`. An ordinary resumed conversation has null reason and detail. Successful maintenance gives the reason `compacted` for that turn alone. The maintenance diagnostic goes into the attempt journal and a token event with a request list contributes to its model call count. An adapter without a request list cannot supply that count.
+
+| Synthetic check | Observation required |
+| --- | --- |
+| [Codex required continuation](../tests/source_binding.rs) | A different thread gets no resume, compact or prompt request. The correct thread gets a resume and a failed compact, without a replacement. A later ordinary turn can still resume the original. |
+| [Pi saved session](../tests/runner.rs) | One maintenance diagnostic and one reported model request. The same process handles the prompt after compaction. A refusal takes the replacement path. |
+| [Pi legacy rotation limits](../tests/runner.rs) | Three prompts remain on one thread and one process even with both obsolete limits set to one. The first prompt includes the stage policy. Both later prompts use the short reminder. |
+| [Claude at the next message](../tests/claude_transcript.rs) | The child counts four messages for three turns. Only message two contains the standalone maintenance command. The public response contains the answer to message three. |
+
+The Claude comparison is partial. The pinned cold fixture starts a separate process for the maintenance command. The rewrite test exercises warm reuse with a transcript and verifies order inside the process. Earlier inventories attributed that Claude case to the Pi test. Keep their original counts as historical results. These new checks need a separate run.

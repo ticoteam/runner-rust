@@ -405,7 +405,7 @@ async fn conversation(words: &[&str]) -> Result<Trace> {
                 json!({"id":word,"bot":"demo","lane":"main","conversation":{"id":"room"},
                     "message":{"id":format!("message-{word}"),"from_actor":"human:test","body":word},
                     "config":{"runtime":"claude","model":"synthetic",
-                        "synthetic_case":"claude-echo"},
+                        "synthetic_case":"claude-echo", "compact_first":*word == "shorten"},
                     "lease_seconds":60})
             })
             .collect();
@@ -454,6 +454,24 @@ impl Trace {
         assert!(self.threads[0].is_string());
         assert!(self.threads.iter().all(|id| *id == self.threads[0]));
     }
+}
+
+#[tokio::test]
+async fn a_kept_claude_compacts_once_before_the_requested_message() -> Result<()> {
+    let ran = conversation(&["first", "shorten", "third"]).await?;
+    ran.completed("first", false, 1);
+    // Prompt two is /compact. Its result stays out of the user response.
+    ran.completed("shorten", true, 3);
+    ran.completed("third", true, 4);
+    assert_eq!(
+        ran.complete["shorten"]["session"],
+        json!({"kind":"resumed", "why":"compacted", "detail":null})
+    );
+    assert_eq!(
+        ran.complete["third"]["session"],
+        json!({"kind":"resumed", "why":null, "detail":null})
+    );
+    Ok(())
 }
 
 #[tokio::test]

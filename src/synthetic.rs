@@ -828,11 +828,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("claude" | "claude-code", "user") => {
                 if case == "claude-echo" {
-                    let word = frame["message"]["content"][0]["text"]
+                    let prompt = frame["message"]["content"][0]["text"]
                         .as_str()
-                        .and_then(|body| body.split_whitespace().last())
+                        .unwrap_or_default();
+                    let word = prompt
+                        .split_whitespace()
+                        .last()
                         .unwrap_or_default()
                         .to_owned();
+                    if word == "shorten" {
+                        anyhow::ensure!(compacted && !prompt.contains("/compact"));
+                    }
+                    compacted = prompt == "/compact";
                     anyhow::ensure!(!claude_eaten, "Synthetic child stopped");
                     claude_round += 1;
                     let session = |other: bool| if other { "another" } else { thread.as_str() };
@@ -1390,9 +1397,11 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
                 compacted = true;
                 send(json!({"type":"response","command":"compact","id":id,"success":true}))?;
-                send(
-                    json!({"type":"compaction_end","reason":"manual","result":{"summary":"Synthetic summary"}}),
-                )?;
+                let mut result = json!({"summary":"Synthetic summary"});
+                if case == "compact-check" {
+                    result["usage"] = json!({"input":32,"output":8,"totalTokens":40});
+                }
+                send(json!({"type":"compaction_end","reason":"manual","result":result}))?;
             }
             ("pi", "steer") if case.starts_with("pi-ack-") => {
                 anyhow::ensure!(pi_round == 1 && followup.is_none(), "repeated Pi steer");
@@ -1510,6 +1519,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         std::mem::take(&mut compacted) == input.contains("must compact first"),
                         "unexpected compaction order"
                     );
+                    if input.contains("must compact first") {
+                        anyhow::ensure!(
+                            !input.contains("New session")
+                                && !input.contains("could not be compacted"),
+                            "resumed prompt described a replacement"
+                        );
+                    }
                 }
                 if case == "pi-fragments" && method == "prompt" {
                     // One small pipe write, so all four frames are queued before
@@ -1544,7 +1560,19 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "unexpected side session notes"
                     );
                 }
-                if case == "restore-notes" && method != "abort" {
+                if case == "pi-retained" && method == "prompt" {
+                    pi_round += 1;
+                    let input = frame["message"].as_str().unwrap_or_default();
+                    anyhow::ensure!(
+                        input.contains("Standing instructions and data are unchanged")
+                            == (pi_round > 1)
+                    );
+                    anyhow::ensure!(input.contains("synthetic stage policy") == (pi_round == 1));
+                    anyhow::ensure!(!input.contains("New session") && !compacted);
+                    send(json!({"type":"message_end","message":{"role":"assistant",
+                        "content":[{"type":"text","text":format!("Prompt {pi_round}")}],
+                        "stopReason":"stop","usage":{"totalTokens":360,"input":348,"output":12}}}))?;
+                } else if case == "restore-notes" && method != "abort" {
                     let has_note = frame["message"]
                         .as_str()
                         .is_some_and(|s| s.contains("synthetic stage policy"));

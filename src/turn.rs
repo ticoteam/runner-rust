@@ -361,12 +361,7 @@ impl Worker {
 
     // Compact a known session without exposing the maintenance response as
     // the user's reply. Account for any observed usage on the same hop.
-    async fn compact(
-        &mut self,
-        store: &Store,
-        id: &str,
-        meter: &mut crate::meter::Meter,
-    ) -> Result<()> {
+    async fn compact(&mut self, store: &Store, id: &str, report: &mut Report) -> Result<()> {
         let opening = Instant::now() + Duration::from_secs(30);
         let batch = self.adapter.begin_compaction();
         let mut effects =
@@ -379,7 +374,7 @@ impl Worker {
                         tokio::time::timeout_at(deadline, self.send(&frame)).await??
                     }
                     Effect::Event(e) => match e["kind"].as_str() {
-                        Some("tokens") => meter.record(&e),
+                        Some("tokens") => report.observe(store, id, "tokens", &e),
                         Some("turn_completed") if e["status"] != "interrupted" => return Ok(()),
                         Some("turn_completed" | "turn_failed") => {
                             if e["error"].as_str().is_some_and(|text| {
@@ -1704,10 +1699,15 @@ impl Engine {
             report.meter.begin(&settings);
             let mut compacted = false;
             if maintenance {
+                let note = json!({"text":"Compacting the saved session before this turn."});
+                if let Err(error) = stream.append("diagnostic", note).await {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
+                    return Err(error);
+                }
                 let result = tokio::select! {
                     biased;
                     _=control.wait_for(|v|*v!=Control::Run)=>None,
-                    result=worker.compact(&self.store,id,&mut report.meter)=>Some(result),
+                    result=worker.compact(&self.store,id,&mut report)=>Some(result),
                 };
                 match result {
                     None => {
@@ -2069,11 +2069,9 @@ impl Engine {
             } else {
                 fallback = Some(settings["harness"].clone());
             }
-            session = held::describe(&plan, reused);
+            session = held::describe(&plan, compacted);
             if worker.adapter.voice_resumed() {
                 session = json!({"kind":"resumed","why":null,"detail":null});
-            } else if compacted && session["kind"] == "resumed" {
-                session["why"] = json!("compacted");
             }
             // A desired response can change while the provider is running.
             // Check support at the point we decide whether to continue.

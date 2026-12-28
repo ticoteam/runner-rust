@@ -296,11 +296,14 @@ async fn jobless_busy_source_is_announced_but_cannot_request_resumption() -> Res
 #[tokio::test]
 async fn codex_waits_for_saved_compaction_and_replaces_only_a_failed_session() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let job = |id, case| claim(id, "codex", case);
-    let first = run(&root, job("initial", "ok"), false, false, None).await?;
+    // The fixture case participates in the account key. Give successful
+    // and failed maintenance independent histories with stable keys.
+    let job = |id| claim(id, "codex", "compact-saved");
+    let first = run(&root, job("initial"), false, false, None).await?;
     assert_eq!(first.methods, ["thread/start", "turn/start"]);
+    assert_eq!(first.result["outcome"], "completed");
 
-    let mut shorten = job("shorten", "compact-saved");
+    let mut shorten = job("shorten");
     shorten["config"]["compact_first"] = json!(true);
     let saved = run(&root, shorten, false, false, None).await?;
     assert_eq!(
@@ -314,7 +317,12 @@ async fn codex_waits_for_saved_compaction_and_replaces_only_a_failed_session() -
 
     // The server accepts the request and sends a success for another
     // thread before reporting that maintenance failed on this one.
-    let mut fail = job("failed", "compact-ended-failed");
+    let root = tempfile::tempdir()?;
+    let job = |id| claim(id, "codex", "compact-ended-failed");
+    let first = run(&root, job("original"), false, false, None).await?;
+    assert_eq!(first.methods, ["thread/start", "turn/start"]);
+    assert_eq!(first.result["outcome"], "completed");
+    let mut fail = job("failed");
     fail["config"]["compact_first"] = json!(true);
     let fresh = run(&root, fail, false, false, None).await?;
     assert_eq!(
@@ -338,18 +346,54 @@ async fn codex_waits_for_saved_compaction_and_replaces_only_a_failed_session() -
             .any(|text| text.contains("could not be compacted"))
     );
 
-    let next = run(
-        &root,
-        job("ordinary", "compact-ended-failed"),
-        false,
-        false,
-        None,
-    )
-    .await?;
+    let next = run(&root, job("ordinary"), false, false, None).await?;
     assert_eq!(next.methods, ["thread/resume", "turn/start"]);
     assert_eq!(next.started, fresh.started);
     assert_eq!(next.result["outcome"], "completed");
     assert_eq!(next.result["session"]["kind"], "resumed");
     assert!(next.result["session"]["why"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn required_compaction_does_not_touch_or_replace_the_wrong_thread() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let job = |id| claim(id, "codex", "compact-ended-failed");
+    let first = run(&root, job("first"), true, false, None).await?;
+    assert_eq!(first.result["outcome"], "completed");
+    let request = |id, thread: &Value| {
+        let mut row = job(id);
+        row["continue_thread"] = thread.clone();
+        row["config"]["compact_first"] = json!(true);
+        row
+    };
+
+    let different = json!("different");
+    let wrong = run(&root, request("wrong", &different), true, false, None).await?;
+    assert_eq!(wrong.started, different);
+    assert_eq!(wrong.result["outcome"], "interrupted");
+    assert!(wrong.methods.is_empty());
+    assert!(wrong.receipts.is_empty());
+
+    // Now the same request names the actual thread. Its failed compaction
+    // must not silently turn a required continuation into a new session.
+    let failed = run(
+        &root,
+        request("required", &first.started),
+        true,
+        false,
+        None,
+    )
+    .await?;
+    assert_eq!(failed.started, first.started);
+    assert_eq!(failed.result["outcome"], "interrupted");
+    assert_eq!(failed.methods, ["thread/resume", "thread/compact/start"]);
+    assert!(failed.receipts.is_empty());
+
+    let next = run(&root, job("next"), true, false, None).await?;
+    assert_eq!(next.started, first.started);
+    assert_eq!(next.methods, ["thread/resume", "turn/start"]);
+    assert_eq!(next.result["outcome"], "completed");
+    assert!(next.receipts.is_empty());
     Ok(())
 }

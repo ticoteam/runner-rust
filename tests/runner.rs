@@ -1886,6 +1886,42 @@ async fn automatic_pi_compaction_restores_notes_and_invalidates_the_next_short_p
 }
 
 #[tokio::test]
+async fn pi_retains_a_small_context_despite_obsolete_rotation_limits() -> Result<()> {
+    let rows = ["one", "two", "three"]
+        .into_iter()
+        .map(|id| {
+            let mut row = attempt(id, "pi", "pi-retained");
+            row["lane"] = json!("main");
+            row["config"]["rotate_at"] = json!(1);
+            row["config"]["rotate_after_turns"] = json!(1);
+            row["pipeline_notes"] = json!({"stage":"synthetic stage policy"});
+            row
+        })
+        .collect();
+    let f = Fixture::new(rows).await?;
+    f.run(true).await?;
+    let hub = f.hub.lock().unwrap();
+    assert_eq!(hub.start_bodies.len(), 3);
+    let thread = &hub.start_bodies[0]["thread_id"];
+    assert!(thread.is_string());
+    for (index, id) in ["one", "two", "three"].into_iter().enumerate() {
+        assert_eq!(&hub.start_bodies[index]["thread_id"], thread);
+        let done = &hub.saved[&format!("complete:{id}")];
+        assert_eq!(done["outcome"], "completed");
+        assert_eq!(done["text"], format!("Prompt {}", index + 1));
+        assert_eq!(done["timings"]["warm"], index > 0);
+        assert!(done.get("rotated").is_none());
+        let session = if index == 0 {
+            json!({"kind":"new","why":"none_saved","detail":null})
+        } else {
+            json!({"kind":"resumed","why":null,"detail":null})
+        };
+        assert_eq!(done["session"], session);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_prompt_recovery_compacts_once_or_replaces_the_provider() -> Result<()> {
     for (case, kind, why) in [
         ("compact-check", "resumed", "compacted"),
@@ -1909,6 +1945,28 @@ async fn oversized_prompt_recovery_compacts_once_or_replaces_the_provider() -> R
         assert_eq!(result["session"]["why"], why);
         assert_eq!(result["text"], "Synthetic reply");
         assert_eq!(result["timings"]["warm"], case == "compact-check");
+        assert_eq!(
+            h.events["retry-prompt"]
+                .iter()
+                .filter(|event| event["kind"] == "diagnostic"
+                    && event["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Compacting the saved session")))
+                .count(),
+            1
+        );
+        if case == "compact-check" {
+            // Only the maintenance reply carries a model request in this fixture.
+            assert_eq!(result["timings"]["model_calls"], 1);
+            assert_eq!(result["session"].get("detail"), Some(&Value::Null));
+            let original = &h.start_bodies[0]["thread_id"];
+            assert!(original.is_string());
+            assert!(
+                h.start_bodies
+                    .iter()
+                    .all(|body| &body["thread_id"] == original)
+            );
+        }
         assert_eq!(h.saved["complete:normal"]["session"]["kind"], "resumed");
         assert_eq!(h.saved["complete:normal"]["outcome"], "completed");
         assert_eq!(h.starts.len(), 3);

@@ -936,8 +936,20 @@ relate("execute/tests", "tests/runner", f"{pi_notes} idle_old_server_claim_repla
        "the_result_carries_the_session_only_for_a_server_that_takes_it")
 # The shared observation is the session kind and reason in the completion.
 # Each provider uses its own command sequence.
-relate("execute/tests", "tests/runner", "oversized_prompt_recovery_compacts_once_or_replaces_the_provider",
+relate("execute/tests", "tests/claude_transcript",
+       "a_kept_claude_compacts_once_before_the_requested_message",
        "compact_first_compacts_the_resumed_session_and_then_runs_the_turn")
+relate("execute/tests", "tests/claude_transcript",
+       "a_managed_claude_resumed_elsewhere_is_replaced",
+       "a_kept_claude_takes_the_conversations_next_turn_as_its_next_message")
+relate("execute/tests", "tests/runner", "pi_retains_a_small_context_despite_obsolete_rotation_limits",
+       "a_session_resumes_however_large_its_turns_were",
+       "a_pi_turn_that_says_when_it_compacts_gets_short_lines_while_its_session_has_room")
+relate("execute/tests", "tests/runner", "oversized_prompt_recovery_compacts_once_or_replaces_the_provider",
+       "compact_first_compacts_the_resumed_pi_session_and_then_runs_the_turn_on_it")
+relate("execute/tests", "tests/source_binding",
+       "required_compaction_does_not_touch_or_replace_the_wrong_thread",
+       "a_codex_capacity_continuation_never_compacts_a_thread_it_does_not_continue")
 relate("execute/tests", "tests/source_binding",
        "codex_waits_for_saved_compaction_and_replaces_only_a_failed_session",
        "compact_first_compacts_a_codex_thread_before_its_turn_and_a_failed_compaction_starts_a_new_session")

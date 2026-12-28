@@ -738,9 +738,13 @@ impl Plan {
         self.slot.is_some() && !self.side
     }
 
-    pub fn session(&self, reused: bool) -> Value {
-        let kind = if self.why.is_some() { "new" } else { "resumed" };
-        json!({"kind":kind, "why":self.why, "detail":self.resume_detail.or(reused.then_some("kept"))})
+    /// Report continuity of the conversation. Process reuse belongs in timings.
+    pub fn session(&self, compacted: bool) -> Value {
+        if let Some(reason) = self.why {
+            json!({"kind":"new", "why":reason, "detail":self.resume_detail})
+        } else {
+            json!({"kind":"resumed", "why":compacted.then_some("compacted"), "detail":null})
+        }
     }
 
     pub fn source(&self, confirmed: Option<&str>) -> Option<Value> {

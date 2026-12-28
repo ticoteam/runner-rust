@@ -68,8 +68,8 @@ pub(in crate::turn) fn save(
 
 /// A side session that starts again is still a side session. Why the last one
 /// was lost says nothing about the primary conversation.
-pub(in crate::turn) fn describe(plan: &continuity::Plan, reused: bool) -> Value {
-    let mut session = plan.session(reused);
+pub(in crate::turn) fn describe(plan: &continuity::Plan, compacted: bool) -> Value {
+    let mut session = plan.session(compacted);
     if plan.is_side() && matches!(session["why"].as_str(), Some("not_found" | "resume_failed")) {
         session["why"] = "fallback_side".into();
         session["detail"] = Value::Null;
