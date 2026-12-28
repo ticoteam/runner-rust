@@ -83,3 +83,75 @@ async fn clean_eligible_checkout_and_registration_are_removed() -> Result<()> {
     assert_eq!(marker.checkout_state, "removed");
     Ok(())
 }
+
+#[tokio::test]
+async fn malformed_replay_keeps_the_open_merge_and_index_bytes() -> Result<()> {
+    let (_temp, tree) = fixture(&json!({"task_closed":true})).await?;
+    for (dir, text) in [(&tree.dir, "task\n"), (&tree.repo.base, "base\n")] {
+        fs::write(dir.join(NOTE), text)?;
+        git(dir, &["commit", "-qam", "competing change"]).await?;
+    }
+    let other = git(&tree.repo.base, &["rev-parse", "HEAD"]).await?;
+    let (status, _) = git_status(&tree.dir, &["merge", &other]).await?;
+    assert_eq!(status.code(), Some(1));
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "-z",
+        "--no-messages",
+        "HEAD",
+        &other,
+    ];
+    let (status, output) = git_status(&tree.dir, &args).await?;
+    assert_eq!(status.code(), Some(1));
+    let merge_tree::Replay::Conflicts { tree: id, records } =
+        merge_tree::parse(status.code(), &output)?
+    else {
+        panic!()
+    };
+    let final_row = records.rsplit('\0').next().unwrap();
+    let admin = tree.registration()?;
+    let snapshot = || -> Result<_> {
+        Ok((
+            fs::read(admin.join("HEAD"))?,
+            fs::read(admin.join("MERGE_HEAD"))?,
+            fs::read(admin.join("index"))?,
+            fs::read(tree.dir.join(NOTE))?,
+            fs::read(tree.dir.join("-first"))?,
+            fs::read(tree.dir.join(".git"))?,
+            fs::read(&tree.file)?,
+        ))
+    };
+    let original = snapshot()?;
+    let branch = git(&tree.dir, &["show-ref", "--heads"]).await?;
+    let source = git(&tree.repo.source, &["show-ref", "--heads"]).await?;
+    let auto = git(&tree.dir, &["rev-parse", "--verify", "AUTO_MERGE^{tree}"]).await?;
+    // Start with Git's own replay. A duplicate or unterminated last row
+    // could otherwise compare equal to the set of actual index stages.
+    for (code, malformed) in [
+        (Some(129), "usage: git merge-tree\n".to_owned()),
+        (Some(129), output.clone()),
+        (Some(0), format!("{id}\0")),
+        (Some(1), format!("invalid\0{records}\0")),
+        (Some(1), format!("{id}\0{records}")),
+        (Some(1), format!("{id}\0{records}\0{final_row}\0")),
+        (Some(1), format!("{id}\0{records}\0\0extra\0")),
+    ] {
+        assert!(tree.abort_replay(true, code, &malformed).await.is_err());
+        assert!(snapshot()? == original, "merge or registration changed");
+        assert_eq!(git(&tree.dir, &["show-ref", "--heads"]).await?, branch);
+        assert_eq!(
+            git(&tree.repo.source, &["show-ref", "--heads"]).await?,
+            source
+        );
+        assert_eq!(
+            git(&tree.dir, &["rev-parse", "--verify", "AUTO_MERGE^{tree}"]).await?,
+            auto
+        );
+    }
+    // The unmodified output must permit abort of precisely this fixture.
+    tree.abort_replay(true, status.code(), &output).await?;
+    assert!(!admin.join("MERGE_HEAD").exists());
+    assert_eq!(fs::read(tree.dir.join(NOTE))?, b"task\n");
+    Ok(())
+}

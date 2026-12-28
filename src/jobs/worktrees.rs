@@ -21,6 +21,7 @@ mod kept;
 mod late;
 mod lifecycle;
 mod memory;
+mod merge_tree;
 mod pushes;
 mod report;
 mod restore;
@@ -377,20 +378,48 @@ impl Tree {
         let incoming = revision(incoming.trim())?;
         let (status, output) = git_status(
             &self.dir,
-            &["merge-tree", "--write-tree", "-z", "HEAD", incoming],
+            &[
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                "--no-messages",
+                "HEAD",
+                incoming,
+            ],
         )
         .await?;
-        ensure!(status.code() == Some(1), "cannot reproduce conflicts");
-        let mut records = output.split('\0');
-        let result = revision(records.next().context("missing merge tree")?)?;
-        let stages: BTreeSet<_> = records.take_while(|line| !line.is_empty()).collect();
-        let index = self.paths(&["ls-files", "--unmerged", "-z"]).await?;
+        self.abort_replay(can_snapshot, status.code(), &output)
+            .await
+    }
+
+    async fn abort_replay(
+        &self,
+        can_snapshot: bool,
+        code: Option<i32>,
+        output: &str,
+    ) -> Result<()> {
+        let merge_tree::Replay::Conflicts {
+            tree: result,
+            records,
+        } = merge_tree::parse(code, output)?
+        else {
+            bail!("cannot reproduce conflicts");
+        };
+        let stages = merge_tree::stages(records)?;
+        let index = git(&self.dir, &["ls-files", "--unmerged", "-z"]).await?;
         ensure!(
-            !stages.is_empty() && stages == index.iter().map(String::as_str).collect(),
+            stages
+                == merge_tree::stages(index.strip_suffix('\0').context("missing unmerged index")?)?,
             "merge has staged resolutions"
         );
         let conflicts = self.conflicts().await?;
-        ensure!(!conflicts.is_empty(), "merge has no unresolved paths");
+        ensure!(
+            stages
+                .keys()
+                .copied()
+                .eq(conflicts.iter().map(String::as_str)),
+            "inconsistent merge paths"
+        );
         let original = git(&self.dir, &["rev-parse", "--verify", "AUTO_MERGE^{tree}"]).await?;
         let original = revision(&original)?;
         let diff = |a, b| ["diff", "--no-renames", "--name-only", "-z", a, b];
@@ -403,6 +432,27 @@ impl Tree {
         // Abort restores paths changed by the merge, including deletions.
         // A file recreated at a deleted path looks untracked to Git.
         let changed = self.paths(&diff("HEAD", result)).await?;
+        // A recreated directory can hide the original path from ls-files,
+        // as can a dangling symlink. Check the deletion itself before abort.
+        for path in self
+            .paths(&[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--diff-filter=D",
+                "HEAD",
+                result,
+            ])
+            .await?
+        {
+            let file = inside(&self.dir, &path)?;
+            match file.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => bail!("deleted merge path was recreated"),
+            }
+        }
         let mut edits = self
             .paths(&["diff", "--no-renames", "--name-only", "-z"])
             .await?;
@@ -433,25 +483,15 @@ impl Tree {
                     && contents.lines().any(|line| line.starts_with(">>>>>>> ")),
                 "not a textual conflict"
             );
-            let mut sides = [false; 2];
-            for record in &stages {
-                let (meta, name) = record.split_once('\t').context("invalid stage")?;
-                if name != path {
-                    continue;
-                }
-                let mut fields = meta.split_whitespace();
-                ensure!(fields.next() == Some("100644"), "unsupported conflict mode");
-                let oid = revision(fields.next().context("missing blob")?)?;
+            let blobs = stages[path.as_str()];
+            ensure!(
+                blobs[1].is_some() && blobs[2].is_some(),
+                "missing conflict side"
+            );
+            for oid in blobs.into_iter().flatten() {
                 let blob = git(&self.dir, &["cat-file", "blob", oid]).await?;
                 ensure!(!blob.contains(['\0', '\u{fffd}']), "ambiguous conflict");
-                match fields.next() {
-                    Some("2") => sides[0] = true,
-                    Some("3") => sides[1] = true,
-                    Some("1") => {}
-                    _ => bail!("invalid conflict stage"),
-                }
             }
-            ensure!(sides == [true, true], "missing conflict side");
             // The replay labels the incoming side by object ID. The original
             // tree below additionally pins the exact labels and line endings.
             let replay = git(

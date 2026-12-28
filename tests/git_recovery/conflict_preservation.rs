@@ -1,7 +1,11 @@
 use super::{Fixture, git, git_bytes};
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, ffi::OsString, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy)]
 enum Merge {
@@ -58,16 +62,26 @@ async fn merging(case: Merge) -> Result<Fixture> {
     Ok(f)
 }
 
-// All fixtures are flat. Preserve names, raw contents and disk permissions,
-// including untracked files and the pointer to the linked Git directory.
-type Files = BTreeMap<OsString, (Vec<u8>, fs::Permissions)>;
+// Record empty directories too. None distinguishes them from empty files.
+type Files = BTreeMap<PathBuf, (Option<Vec<u8>>, fs::Permissions)>;
 
 fn files(dir: &Path) -> Result<Files> {
     let mut entries = BTreeMap::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file = (fs::read(entry.path())?, entry.metadata()?.permissions());
-        entries.insert(entry.file_name(), file);
+    let mut pending = vec![PathBuf::new()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(dir.join(&folder))? {
+            let entry = entry?;
+            let path = folder.join(entry.file_name());
+            let meta = entry.metadata()?;
+            let contents = if meta.is_dir() {
+                pending.push(path.clone());
+                None
+            } else {
+                assert!(meta.is_file());
+                Some(fs::read(entry.path())?)
+            };
+            entries.insert(path, (contents, meta.permissions()));
+        }
     }
     Ok(entries)
 }
@@ -82,6 +96,7 @@ async fn kept(f: &Fixture) -> Result<()> {
             files(&f.tree)?,
             fs::read(&f.record)?,
             git(&f.source, &["show-ref", "--heads"])?,
+            git(&f.tree, &["rev-parse", "--verify", "AUTO_MERGE^{tree}"])?,
         ))
     };
     let before = state()?;
@@ -133,7 +148,12 @@ async fn missing_side_and_recreated_deletion_keep_the_merge() -> Result<()> {
 
     let f = merging(Merge::Text).await?;
     assert!(!f.tree.join("gone").exists());
-    fs::write(f.tree.join("gone"), "recreated\n")?;
+    fs::write(f.tree.join("gone"), b"recreated\0\xff\n")?;
+    kept(&f).await?;
+    fs::remove_file(f.tree.join("gone"))?;
+    fs::create_dir(f.tree.join("gone"))?;
+    kept(&f).await?;
+    fs::write(f.tree.join("gone/note"), b"unpublished\xff")?;
     kept(&f).await
 }
 

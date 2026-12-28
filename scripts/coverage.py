@@ -1706,7 +1706,13 @@ supplement("hosts/antigravity", "src/providers/acp/steps",
 supplement("hosts/antigravity", agy_sessions, "a_partial_replacement_retains_history_until_a_successful_turn",
            "a_thread_whose_conversation_has_a_broken_thinking_signature_goes_on_in_a_new_one_told_everything")
 
+relate("worktrees", "src/jobs/worktrees/merge_tree", "accept_only_complete_trees_written_by_git",
+       "the_merge_result_tree_is_read_only_when_git_wrote_one")
+supplement("worktrees", "src/jobs/worktrees/late", "malformed_replay_keeps_the_open_merge_and_index_bytes",
+           "the_merge_result_tree_is_read_only_when_git_wrote_one")
 conflicts = "tests/git_recovery/conflict_preservation"
+supplement("worktrees", conflicts, "only_safe_unrelated_edits_are_saved_with_the_task_side",
+           "a_mid_merge_tree_with_untouched_conflicts_is_saved_and_removed")
 relate("worktrees", conflicts, "missing_side_and_recreated_deletion_keep_the_merge",
        "a_modify_delete_conflict_without_markers_is_kept")
 relate("worktrees", conflicts, "release_and_overlapping_operations_never_abort",
@@ -1733,6 +1739,14 @@ relate("execute/tests", "tests/runner",
        "a_held_logins_fallback_that_fails_before_it_starts_ends_the_turn_unstarted_on_the_hold")
 relate("execute/tests", "tests/runner", "repeated_start_wait_does_not_requeue_a_held_login_for_quota",
        "a_held_logins_fallback_whose_start_is_refused_stays_interrupted_so_the_server_skips_it")
+relate("execute/tests", "tests/checkout_drain",
+       "a_drained_checkout_releases_the_lane_for_a_successor_in_the_same_runner",
+       "drain_execute_returns_a_prestart_checkout_wait_and_releases_its_lane",
+       "drain_keeps_returning_a_task_claim_canceled_at_its_worktree_git_lock")
+relate("execute/tests", "tests/checkout_drain",
+       "checkout_wait_renews_the_lease_and_reacquires_a_start_after_the_original_grant_expires",
+       "task_worktree_git_wait_releases_start_reservation_past_start_seconds",
+       "refresh_checkout_git_wait_releases_start_reservation_past_start_seconds")
 preparation_cases = "tests/preparation_races"
 relate("execute/tests", preparation_cases,
        "immediate_and_short_preparation_keep_the_claim_grant "

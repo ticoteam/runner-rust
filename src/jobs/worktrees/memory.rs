@@ -172,27 +172,25 @@ async fn prepare_update(
                 "merge-tree",
                 "--write-tree",
                 "--name-only",
+                "--no-messages",
                 "-z",
                 head,
                 &incoming,
             ],
         )
         .await?;
-        let mut fields = output.split('\0');
-        let tree = fields.next().context("missing merge tree")?;
-        if status.code() == Some(1) {
-            let paths = fields.take_while(|v| !v.is_empty()).collect::<Vec<_>>();
-            anyhow::bail!(
+        let tree = match super::merge_tree::parse(status.code(), &output)? {
+            super::merge_tree::Replay::Clean(tree) => tree,
+            super::merge_tree::Replay::Conflicts { records, .. } => anyhow::bail!(
                 "source changes conflict with unpushed commits in {}",
-                paths.join(", ")
-            );
-        }
-        ensure!(status.success(), "memory merge failed");
+                records.replace('\0', ", ")
+            ),
+        };
         git(
             dir,
             &[
                 "commit-tree",
-                revision(tree)?,
+                tree,
                 "-p",
                 head,
                 "-p",
