@@ -173,9 +173,14 @@ async fn a_run_reports_profiles_added_and_removed_without_a_restart() -> Result<
 fn reload_takes_profile_edits_and_keeps_the_last_good_read() -> Result<()> {
     let root = tempfile::tempdir()?;
     let started = registered(&root, &registration(LOOPBACK))?;
-    Config::open(&started.path)?.add("new", false)?;
+    let mut changed = Config::open(&started.path)?;
+    changed.add("new", false)?;
+    changed.screen = true;
+    changed.save()?;
+    assert!(!started.screen);
     let now = profiles::reload(&started);
     assert!(now.fresh);
+    assert!(now.config.screen);
     assert_eq!(names(&now.config), ["guest", "new", "own", "work"]);
     assert_eq!(names(&started), ["guest", "own", "work"]);
 
@@ -184,6 +189,7 @@ fn reload_takes_profile_edits_and_keeps_the_last_good_read() -> Result<()> {
         fs::write(&started.path, broken)?;
         let kept = profiles::reload(&now.config);
         assert!(!kept.fresh);
+        assert!(!kept.config.screen);
         assert_eq!(kept.config.profiles, now.config.profiles);
         assert_eq!(kept.config.default_profile.as_deref(), Some("own"));
         assert_eq!(kept.config.integrations, now.config.integrations);
@@ -200,6 +206,7 @@ fn reload_takes_profile_edits_and_keeps_the_last_good_read() -> Result<()> {
     state::write(&started.path, &edited)?;
     let moved = profiles::reload(&now.config);
     assert!(!moved.fresh);
+    assert!(!moved.config.screen);
     assert_eq!(names(&moved.config), ["other"]);
     assert_eq!(profiles::folder(&moved.config, "other"), "elsewhere/other");
     assert_eq!(moved.config.default_profile, None);
@@ -223,6 +230,7 @@ fn reload_takes_profile_edits_and_keeps_the_last_good_read() -> Result<()> {
     state::write(&started.path, &written)?;
     let back = profiles::reload(&empty);
     assert!(back.fresh);
+    assert!(back.config.screen);
     assert_eq!(back.config.profiles, now.config.profiles);
     Ok(())
 }

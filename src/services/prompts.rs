@@ -360,6 +360,11 @@ pub struct PromptState {
 }
 
 impl PromptState {
+    pub(crate) fn forget_lists(&mut self) {
+        self.digests.remove("pipeline");
+        self.digests.remove("stage");
+    }
+
     pub(crate) fn is_assistant(attempt: &Value) -> bool {
         facts::assistant(attempt)
     }
@@ -475,8 +480,7 @@ impl PromptState {
             .filter(|n| *n > 0)
             .unwrap_or(250_000);
         let side = a["_side"] == true;
-        let eligible = used > 0
-            && a["_resumed"] == true
+        let eligible = a["_resumed"] == true
             && a["_after_interrupt"] != true
             && (side || a["_side_ran"] != true)
             && matches!(
@@ -487,7 +491,11 @@ impl PromptState {
         full.digests.retain(|k, _| k == "goal");
         let prompt = full.render_inner(a, replay, tail);
         let estimate = used.saturating_add((prompt.len() / 4) as u64);
-        if !eligible || estimate.saturating_mul(10) >= threshold.saturating_mul(6) {
+        // Side sessions repeat standing guidance and hold only note lists.
+        // A completed, uncompacted hop is enough to know which lists it saw.
+        if !eligible
+            || (!side && (used == 0 || estimate.saturating_mul(10) >= threshold.saturating_mul(6)))
+        {
             *self = full;
             return prompt;
         }

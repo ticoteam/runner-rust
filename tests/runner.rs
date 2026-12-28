@@ -390,7 +390,11 @@ async fn route(
             assert!(hub.codex_methods.insert(id.to_string(), methods).is_none());
             json!({})
         }
-        ["attempts", "stop-held", "capture"] => {
+        [
+            "attempts",
+            "stop-held" | "stop" | "capacity-count",
+            "capture",
+        ] => {
             assert!(hub.stopped_capture.replace(body).is_none());
             json!({})
         }
@@ -2337,10 +2341,12 @@ async fn overload_can_clear_fall_back_or_end_without_server_support() -> Result<
 async fn stop_cancels_an_overload_wait_before_a_new_start() -> Result<()> {
     let mut pending = attempt("stop", "codex", "busy-after");
     pending["lease_seconds"] = json!(1.5);
+    pending["config"]["capture_stream"] = json!("on");
     let f = Fixture::new(vec![pending]).await?;
     f.run(true).await?;
     let hub = f.hub.lock().unwrap();
     let result = &hub.saved["complete:stop"];
+    assert_eq!(turn_inputs(&hub)?, [1]);
     assert_eq!(result["outcome"], "interrupted");
     assert_eq!(result["text"], "operator requested");
     assert!(result.get("continues").is_none());
@@ -2490,15 +2496,22 @@ async fn computer_login_needs_server_and_every_live_assignment() -> Result<()> {
 async fn launch_failure_only_uses_an_explicit_fallback_even_on_the_same_login() -> Result<()> {
     for named in [false, true] {
         let mut row = attempt("failed-launch", "claude", "missing-child");
+        row["pipeline_notes"] = json!({"pipeline":"Fixture pipeline policy"});
         row["config"]["fallback_models"] = json!([{"runtime":"codex","model":"office"}]);
         if named {
             row["config"]["fallback"] = json!({"harness":"claude","model":"alternative"});
         }
         let fixture = Fixture::new(vec![row]).await?;
+        fixture.hub.lock().unwrap().desired["features"]["run_notes"] = json!(true);
         fixture.run(true).await?;
         let hub = fixture.hub.lock().unwrap();
         assert_eq!(hub.starts, ["failed-launch"]);
         let result = &hub.saved["complete:failed-launch"];
+        if named {
+            assert_eq!(result["notes"], json!({"pipeline":"given"}));
+        } else {
+            assert!(result.get("notes").is_none());
+        }
         assert!(result.get("primary_limited").is_none());
         assert!(result.get("limited").is_none());
         if named {
@@ -2533,6 +2546,117 @@ async fn spawn_failure_after_admission_preserves_the_grant_for_pi() -> Result<()
         assert_eq!(result["fallback"], "pi");
         assert_eq!(result["text"], "Synthetic reply");
         assert!(result.get("primary_limited").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_and_limit_side_sessions_hold_only_the_lists_the_child_received() -> Result<()> {
+    for limited in [false, true] {
+        let mut queue = Vec::new();
+        for id in ["First", "Second", "Third"] {
+            let mut row = if limited {
+                let mut turn = attempt(id, "codex", "limit");
+                turn["config"]["fallback"] =
+                    json!({"runtime":"pi","model":"synthetic","synthetic_case":"side-notes"});
+                turn
+            } else {
+                let mut turn = attempt(id, "pi", "side-notes");
+                turn["config"]["task_model_fallback"] = json!(true);
+                turn
+            };
+            row["message"]["body"] = json!(format!("{id} fixture turn"));
+            row["lane"] = json!("task:notes");
+            row["task"] = json!({"id":"notes","title":"Synthetic"});
+            row["conversation"]["kind"] = json!("task");
+            row["run_header"] = json!("Fixture run header");
+            row["pipeline_notes"] = json!({"pipeline":"Pipeline rule A","stage": if id=="Third" {"Stage rule C"} else {"Stage rule B"}});
+            queue.push(row);
+        }
+        let fixture = Fixture::new(queue).await?;
+        fixture.hub.lock().unwrap().desired["features"]["run_notes"] = json!(true);
+        fixture.run(true).await?;
+        let hub = fixture.hub.lock().unwrap();
+        for (id, pipeline, stage) in [
+            ("First", "given", "given"),
+            ("Second", "held", "held"),
+            ("Third", "held", "given"),
+        ] {
+            let result = &hub.saved[&format!("complete:{id}")];
+            assert_eq!(result["outcome"], "completed", "{limited} {id}");
+            assert_eq!(
+                result["session"]["kind"],
+                if id == "First" { "new" } else { "resumed" }
+            );
+            if limited {
+                assert_eq!(result["fallback"], "pi");
+            }
+            assert_eq!(result["notes"], json!({"pipeline":pipeline,"stage":stage}));
+        }
+    }
+    Ok(())
+}
+
+fn turn_inputs(hub: &Data) -> Result<Vec<usize>> {
+    let trace = hub
+        .stopped_capture
+        .as_ref()
+        .expect("missing synthetic trace");
+    assert_eq!(trace["truncated"], false);
+    let mut sizes = Vec::new();
+    for line in trace["frames"].as_str().unwrap().lines() {
+        let row: Value = serde_json::from_str(line)?;
+        if row["dir"] == "out" && row["frame"]["method"] == "turn/start" {
+            sizes.push(row["frame"]["params"]["input"].as_array().unwrap().len());
+        }
+    }
+    Ok(sizes)
+}
+
+#[tokio::test]
+async fn capacity_retries_have_empty_input_and_quota_never_retries() -> Result<()> {
+    for (case, retries, outcome) in [
+        ("busy-twice", 2, "completed"),
+        ("busy-before", 5, "failed"),
+        ("limit", 0, "failed"),
+    ] {
+        let mut row = attempt("capacity-count", "codex", case);
+        row["config"]["capture_stream"] = json!("on");
+        let fixture = Fixture::new(vec![row]).await?;
+        fixture.hub.lock().unwrap().desired["features"]["run_failure"] = json!(true);
+        let mut config = Config::open(&fixture.root.path().join("runner.json"))?;
+        config.integrations = json!({"fast_capacity_fixture":true});
+        config.save()?;
+        fixture.run(true).await?;
+        let hub = fixture.hub.lock().unwrap();
+        let mut expected = vec![0; retries + 1];
+        expected[0] = 1;
+        assert_eq!(turn_inputs(&hub)?, expected, "{case}");
+        let notices: Vec<_> = hub.events["capacity-count"]
+            .iter()
+            .filter(|event| event["kind"] == "error")
+            .filter_map(|event| event["payload"]["error"].as_str())
+            .filter(|text| text.starts_with("Model overloaded, retrying"))
+            .collect();
+        assert_eq!(
+            notices,
+            (1..=retries)
+                .map(|n| format!("Model overloaded, retrying ({n}/5)"))
+                .collect::<Vec<_>>()
+        );
+        let result = &hub.saved["complete:capacity-count"];
+        assert_eq!(result["outcome"], outcome, "{case}");
+        assert_eq!(result["limited"] == true, outcome == "failed");
+        if outcome == "failed" {
+            assert_eq!(
+                result["failure"]["capacity"],
+                case == "busy-before",
+                "{case}"
+            );
+        } else {
+            assert!(result.get("failure").is_none());
+            assert_eq!(result["text"], "Synthetic reply");
+        }
     }
     Ok(())
 }

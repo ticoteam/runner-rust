@@ -8,6 +8,7 @@ mod handoff;
 mod held;
 mod inputs;
 mod leases;
+pub mod limits;
 mod observations;
 mod process;
 mod settlement;
@@ -51,6 +52,61 @@ pub enum Control {
     Lost,
 }
 
+struct Relaunch<'a> {
+    paths: &'a crate::isolation::Launch,
+    settings: &'a Value,
+    relay: &'a crate::integrations::Lease,
+    capture: &'a Option<capture::Capture>,
+    attempt: &'a Value,
+    placed: &'a Value,
+    key: &'a str,
+    plan: &'a mut continuity::Plan,
+}
+
+impl Engine {
+    async fn restore_claude(
+        &self,
+        worker: &mut Worker,
+        control: &mut watch::Receiver<Control>,
+        retry: &mut Relaunch<'_>,
+    ) -> Option<Vec<Effect>> {
+        let adapter = worker.adapter.claude_replacement()?;
+        let mut next = Worker::launch(
+            retry.paths,
+            retry.settings,
+            retry.relay,
+            self.python_pi,
+            adapter,
+            None,
+            retry.attempt["id"]
+                .as_str()
+                .and_then(|id| self.limits.launch(id)),
+        )
+        .ok()?;
+        next.attach_capture(retry.capture, retry.settings);
+        next.skills = worker.skills.take();
+        *worker = next;
+        let prompt = retry
+            .plan
+            .restart_prompt(retry.placed, crate::providers::ResumeFailure::Missing);
+        let batch = worker.adapter.claude_restart(&prompt);
+        // The new session has no native goal, whatever the old one held.
+        let mut batch = tokio::select! {
+            biased;
+            _ = control.wait_for(|v| *v != Control::Run) => return Some(Vec::new()),
+            batch = worker.adapter.sync_goal(&self.hub, retry.attempt, None, batch) => batch,
+        };
+        worker
+            .adapter
+            .track_goal(&self.goals, retry.key, &retry.attempt["message"]);
+        worker
+            .adapter
+            .refresh_after_compaction(retry.plan.restore());
+        batch.extend(worker.adapter.claude_requeue());
+        Some(batch)
+    }
+}
+
 struct Admission {
     gate: Gate,
     signal: watch::Sender<Control>,
@@ -68,6 +124,7 @@ impl std::fmt::Display for NotSpawned {
 }
 
 struct Worker {
+    scope: Option<limits::Scope>,
     relay_keys: Vec<String>,
     last_attempt: String,
     capture: Option<capture::Capture>,
@@ -110,6 +167,7 @@ impl Worker {
         python_pi: bool,
         mut adapter: Adapter,
         plan_home: Option<antigravity::Home>,
+        scope: Option<limits::Scope>,
     ) -> Result<Self> {
         let root = paths.home.as_path();
         let folder = paths.folder.as_path();
@@ -161,6 +219,7 @@ impl Worker {
         let mut child = process::Fixture::spawn(&mut cmd).context(NotSpawned)?;
         let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
+            scope,
             relay_keys: ["SYNTHETIC_RELAY_TOKEN", "TICOAI_GATEWAY_KEY"]
                 .into_iter()
                 .filter_map(|name| relay.environment().get(name).cloned())
@@ -322,6 +381,13 @@ impl Worker {
                         // A subagent's interrupt still goes to the server.
                         // Its failure cannot settle or suspend the parent.
                         continue;
+                    }
+                    if let Some(note) = self
+                        .scope
+                        .as_ref()
+                        .and_then(|scope| scope.explain(id, &mut event))
+                    {
+                        stream.append("diagnostic", note).await?;
                     }
                     if event["kind"] == "turn_failed"
                         && event["capacity"] == true
@@ -519,6 +585,7 @@ impl Report {
 
 #[derive(Clone)]
 pub struct Engine {
+    limits: limits::Limits,
     pub diagnostics: crate::perf::Diagnostics,
     pub(crate) usage_features: Arc<Mutex<crate::meter::Features>>,
     run_diagnostics: Arc<std::sync::atomic::AtomicBool>,
@@ -554,7 +621,12 @@ impl Engine {
         integrations.set_screen(config.screen);
         let slots = crate::admission::Slots::default();
         slots.set(config.capacity);
+        let limits = limits::Limits::open(config)?;
+        for line in limits.notices() {
+            eprintln!("tico-runner: {line}");
+        }
         Ok(Self {
+            limits,
             diagnostics: Default::default(),
             usage_features: Default::default(),
             run_diagnostics: Default::default(),
@@ -584,6 +656,7 @@ impl Engine {
         })
     }
     pub(crate) fn thread_features(&self, flags: &Value) {
+        self.limits.negotiate(flags["turn_memory_limit"] == true);
         self.run_diagnostics.store(
             flags["run_diagnostics"] == true,
             std::sync::atomic::Ordering::Relaxed,
@@ -1322,7 +1395,15 @@ impl Engine {
                     }
                     break;
                 }
-                match Worker::launch(&paths, &settings, &relay, self.python_pi, adapter, home) {
+                match Worker::launch(
+                    &paths,
+                    &settings,
+                    &relay,
+                    self.python_pi,
+                    adapter,
+                    home,
+                    self.limits.launch(id),
+                ) {
                     Ok(worker) => worker,
                     Err(error) if error.is::<NotSpawned>() && acknowledged && first => {
                         // No prompt reached this provider. Keep the accepted
@@ -1398,6 +1479,7 @@ impl Engine {
                             self.python_pi,
                             adapter,
                             None,
+                            self.limits.launch(id),
                         )?;
                         worker.attach_capture(&capture, &settings);
                         reused = false;
@@ -1451,7 +1533,7 @@ impl Engine {
                 worker
                     .adapter
                     .codex_replacement_prompt(&mut effects, |reason| {
-                        plan.codex_restart(&placed, reason)
+                        plan.restart_prompt(&placed, reason)
                     });
                 worker
                     .adapter
@@ -1561,7 +1643,21 @@ impl Engine {
                     &stream,
                     &mut control,
                     &wake,
-                    (id, effects, authority),
+                    (
+                        id,
+                        effects,
+                        authority,
+                        Relaunch {
+                            paths: &paths,
+                            settings: &settings,
+                            relay: &relay,
+                            capture: &capture,
+                            attempt,
+                            placed: &placed,
+                            key: &key,
+                            plan: &mut plan,
+                        },
+                    ),
                     &mut report,
                 )
                 .await?;
@@ -1846,10 +1942,10 @@ impl Engine {
         stream: &Stream,
         control: &mut watch::Receiver<Control>,
         wake: &Notify,
-        request: (&str, Vec<Effect>, &authority::Authority),
+        request: (&str, Vec<Effect>, &authority::Authority, Relaunch<'_>),
         report: &mut Report,
     ) -> Result<()> {
-        let (id, mut effects, authority) = request;
+        let (id, mut effects, authority, mut relaunch) = request;
         let mut inbox = inputs::Inbox::default();
         let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
         let mut carrying = false;
@@ -1879,6 +1975,18 @@ impl Engine {
                         inputs.next(),
                     )
                     .await;
+            }
+            let running = grace.is_none() && *control.borrow() == Control::Run;
+            if running
+                && worker.claude
+                && started
+                && !worker.adapter.active()
+                && let Some(batch) = self.restore_claude(worker, control, &mut relaunch).await
+            {
+                // Discard the failed batch before it reaches the report or the account.
+                effects = batch;
+                monitor = worker.adapter.goal_monitor(&self.hub, id);
+                checking_goal = false;
             }
             worker
                 .apply(effects, stream, report, &self.store, id)

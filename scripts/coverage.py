@@ -2313,6 +2313,71 @@ supplement("sessions", "tests/checkout_priority", "a_task_whose_checkout_expires
 supplement("execute/tests", "tests/checkout_priority", "a_task_whose_checkout_expires_ends_unstarted_without_its_fallback",
        "cold_checkout_serializes_to_one_and_hands_back_on_timeout_unstarted")
 
+relate("execute/tests", "tests/continuity", "replacement_tells_the_task_about_its_new_session_before_the_final_header",
+       "a_new_sessions_notes_go_before_the_run_header_which_ends_the_prompt")
+relate("execute/tests", "tests/runner", "launch_failure_only_uses_an_explicit_fallback_even_on_the_same_login",
+       "a_turn_whose_harness_never_took_its_prompt_reports_no_notes_given")
+relate("execute/tests", "tests/runner", "task_and_limit_side_sessions_hold_only_the_lists_the_child_received",
+       "a_resumed_fallback_side_session_is_not_given_unchanged_notes_again")
+
+relate("drive", "tests/runner", "capacity_retries_have_empty_input_and_quota_never_retries",
+       "a_codex_turn_on_a_busy_model_goes_on_in_its_thread_without_its_prompt_again")
+relate("drive", "tests/runner", "stop_cancels_an_overload_wait_before_a_new_start",
+       "a_stop_while_a_busy_codex_turn_waits_for_its_retry_starts_no_turn")
+
+relate("hosts/pi", "tests/pi_requests", "each_assistant_message_is_one_request_and_the_requests_add_up_to_the_totals",
+       "each_assistant_message_is_one_priced_request_and_they_add_up_to_the_totals")
+supplement("hosts/pi", "tests/pi_requests", "usage_names_and_number_forms_all_count_toward_the_same_request",
+       "models_efforts_usage_and_keys_follow_the_python_host")
+supplement("hosts/pi", "tests/pi_requests", "a_managed_turn_completes_with_every_request_only_when_the_hub_reads_them",
+       "each_assistant_message_is_one_priced_request_and_they_add_up_to_the_totals")
+relate("hosts/pi", "src/providers/pi", "a_steer_answered_late_is_delivered_once_and_never_clears_the_next_turn",
+       "a_steer_acknowledged_after_a_newer_turn_starts_is_delivered_once_and_clears_nothing")
+relate("hosts/pi", "src/providers/pi", "a_steer_that_may_not_be_sent_leaves_no_request_behind",
+       "an_ask_whose_check_fails_under_the_lock_is_never_sent")
+supplement("hosts/pi", "src/providers/pi", "a_steer_left_unanswered_by_a_stop_cannot_touch_the_next_turn",
+       "a_steer_acknowledged_after_a_newer_turn_starts_is_delivered_once_and_clears_nothing")
+
+supplement("hosts/claude", "tests/claude_restore", "a_missing_session_waits_for_exit_then_restarts_once_under_the_same_thread",
+       "a_zero_turn_error_before_the_prompt_is_still_the_turns_outcome")
+supplement("hosts/claude", "tests/claude_restore", "a_second_missing_answer_and_an_unrelated_early_error_fail_the_turn",
+       "a_zero_turn_error_before_the_prompt_is_still_the_turns_outcome")
+relate("hosts/claude", "tests/claude_restore", "a_child_stopped_after_its_output_closed_can_still_be_replaced",
+       "a_missing_session_answer_from_a_claude_stopped_after_its_output_closed_still_restarts")
+relate("hosts/claude", "tests/claude_restore", "a_required_session_fails_at_once_with_the_original_error",
+       "a_capacity_continuation_with_a_missing_claude_session_never_restarts")
+supplement("hosts/claude", "tests/claude_restore", "a_managed_required_session_is_never_sent_to_a_replacement",
+       "a_capacity_continuation_with_a_missing_claude_session_never_restarts")
+relate("hosts/claude", "tests/claude_restore", "follow_ups_move_behind_the_full_prompt_and_ahead_of_newer_steers",
+       "a_missing_session_restores_with_its_follow_ups_in_order")
+supplement("hosts/claude", "tests/claude_restore", "a_managed_turn_restores_history_and_an_acknowledged_follow_up",
+       "a_missing_session_restores_with_its_follow_ups_in_order")
+relate("execute/tests", "tests/claude_restore", "a_managed_turn_restores_history_and_an_acknowledged_follow_up",
+       "a_new_session_in_place_of_a_missing_one_reports_the_notes_its_replacement_prompt_gave")
+
+relate("turn_limits", "tests/turn_limits", "default_limits_leave_room_for_the_runner",
+       "a_turn_gets_most_of_the_machine_but_never_all_of_it")
+relate("turn_limits", "tests/turn_limits", "overrides_change_one_limit_and_bad_values_disable_all",
+       "ops_override_the_limits_and_a_bad_value_says_so")
+relate("turn_limits", "tests/turn_limits", "scope_names_contain_only_the_attempt_and_process",
+       "the_scope_is_named_for_the_attempt_and_the_harness_pid")
+relate("turn_limits", "tests/turn_limits", "a_reused_process_is_owned_by_its_launch_scope",
+       "a_reused_process_is_looked_up_by_the_scope_it_was_started_in")
+relate("turn_limits", "tests/turn_limits", "the_scope_request_carries_limits_and_the_runner_binding",
+       "the_scope_asks_systemd_for_the_limits_bound_to_the_runner")
+relate("turn_limits", "tests/turn_limits", "wrapped_arguments_round_trip_and_malformed_ones_are_refused",
+       "the_wrapper_runs_the_harness_after_its_own_arguments")
+supplement("turn_limits", "tests/turn_limits", "a_required_job_starts_only_inside_a_bounded_work_slice",
+       "v2_job_verifies_parent_slice_and_fails_closed")
+relate("turn_limits", "tests/turn_limits", "a_memory_kill_is_read_from_live_and_finished_scopes",
+       "a_kill_at_the_limit_is_read_from_the_cgroup")
+relate("turn_limits", "tests/turn_limits", "only_a_capable_cloud_machine_is_limited",
+       "nowhere_but_a_linux_cloud_machine_is_limited")
+supplement("turn_limits", "tests/turn_limits", "managed_failure_reports_its_recorded_memory_kill",
+       "a_kill_at_the_limit_is_read_from_the_cgroup")
+supplement("turn_limits", "tests/turn_limits", "managed_memory_kill_is_not_a_quota_fallback",
+       "a_kill_at_the_limit_is_read_from_the_cgroup")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

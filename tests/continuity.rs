@@ -321,3 +321,24 @@ fn a_crash_before_saving_completion_does_not_advance_the_cursor() -> Result<()> 
     assert!(!prompt.contains("first prompt"));
     Ok(())
 }
+
+#[test]
+fn replacement_tells_the_task_about_its_new_session_before_the_final_header() -> Result<()> {
+    let (_root, store) = fixture()?;
+    let mut row = turn("old");
+    row["task"] = json!({"id":"card","checkpoint":"Prior work"});
+    complete(&store, &row, "prior")?;
+    row["id"] = json!("replacement");
+    row["session_fence"] = json!(1);
+    row["run_header"] = json!("Current fixture header");
+    row["pipeline_notes"] = json!({"stage":"Check the draft"});
+    let (plan, _) = open(&store, &row)?;
+    let prompt = plan.prompt(&row);
+    let before = prompt
+        .strip_suffix("\n\nCurrent fixture header")
+        .expect("header must be last");
+    assert!(before.contains("New session. The prior transcript is unavailable here."));
+    assert!(before.contains("Check the draft"));
+    assert_eq!(plan.notes(), Some(json!({"stage":"given"})));
+    Ok(())
+}

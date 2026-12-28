@@ -69,6 +69,7 @@ fn hop(config: &Value, row: &Value, name: &str, model: &str, effort: Option<&str
         (runtime(name), case),
         (Some(Runtime::Codex), "busy-after" | "limit")
             | (Some(Runtime::Claude), "drain-wait" | "limit")
+            | (Some(Runtime::Pi), "side-notes")
             | (Some(Runtime::Antigravity), "acp-held-limit")
     ) {
         next["synthetic_case"] = json!(case);

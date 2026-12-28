@@ -4,6 +4,7 @@ use tokio::time::Instant;
 
 mod errors;
 mod failures;
+mod restore;
 mod windows;
 
 pub(crate) use errors::ClaudeStderr;
@@ -27,6 +28,7 @@ pub(super) struct Stream {
     limited: Option<Limit>,
     auth_failed: bool,
     usage: Usage,
+    restore: restore::Restore,
 }
 
 /// A structured refusal proves the quota is spent. Claude's own notice also
@@ -107,7 +109,7 @@ fn skill_label(name: &str) -> bool {
         })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Usage {
     requests: Vec<[u64; 5]>,
     positions: HashMap<String, usize>,
@@ -454,8 +456,12 @@ impl Adapter {
     }
 
     pub(super) fn claude_input(&mut self, prompt: &str, steer: bool) {
-        if self.turn.claude.limit_by.is_some() {
+        let state = &mut self.turn.claude;
+        if state.limit_by.is_some() || state.restore.deadline().is_some() {
             return;
+        }
+        if steer {
+            state.restore.sent(prompt);
         }
         let mut frame = Self::claude_message(prompt);
         if steer {
@@ -515,6 +521,10 @@ impl Adapter {
             state.answered = None;
         }
         if main && frame["type"] == "user" && state.replay(frame) {
+            return;
+        }
+        if !(main && frame["type"] == "result") && self.turn.claude.restore.output() {
+            self.claude_settle(None);
             return;
         }
         if self.goal_event(frame) {
@@ -941,8 +951,12 @@ impl Adapter {
         if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
             let rejected = state.limited == Some(Limit::Rejected);
             self.turn.error = Some(errors::result_failure(result, rejected));
+            if self.claude_missing(result) {
+                return;
+            }
         } else if self.turn.interrupt.is_none() {
             self.turn.error = None;
+            state.restore.output();
             if !state.unread.is_empty() {
                 state.read_by = Some(Instant::now() + READ_WAIT);
                 return;
@@ -993,6 +1007,7 @@ impl Adapter {
             state.read_by,
             state.limit_by,
             state.summary_by,
+            state.restore.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1028,6 +1043,7 @@ impl Adapter {
     }
 
     pub(super) fn claude_exit(&mut self, code: i32, evidence: ClaudeStderr) {
+        self.claude_missing_exit(code);
         if self.turn.error.is_none() && self.turn.claude.limited.is_some() {
             self.turn.error = Some(failure("Claude usage limit reached"));
         } else if self.turn.error.is_none()

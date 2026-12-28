@@ -12,10 +12,13 @@ pub struct Reload {
 }
 
 /// Pass the configuration from the previous reload. An unusable file returns
-/// it unchanged. The hub and settings fixed at start always stay as they were.
+/// its last good profile list. Screen consent requires a fresh same-hub read.
 pub fn reload(running: &Config) -> Reload {
     read(running).unwrap_or_else(|_| Reload {
-        config: running.clone(),
+        config: Config {
+            screen: false,
+            ..running.clone()
+        },
         fresh: false,
     })
 }
@@ -29,6 +32,7 @@ fn read(running: &Config) -> Result<Reload> {
         .filter(|name| name.is_empty() || disk.profiles.contains_key(name));
     let fresh = same && default == disk.default_profile;
     let mut next = running.clone();
+    next.screen = fresh && disk.screen;
     next.profiles.clone_from(&disk.profiles);
     // A default edited out by hand falls back to the computer's own login.
     next.default_profile = default;

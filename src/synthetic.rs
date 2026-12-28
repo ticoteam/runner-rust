@@ -17,7 +17,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut drain_observer = None;
     let mut thread = Uuid::new_v4().to_string();
     let mut claude_resume = false;
-    if matches!(runtime, "claude" | "claude-code") && matches!(case, "plan-resume" | "drain-wait") {
+    if matches!(runtime, "claude" | "claude-code")
+        && matches!(
+            case,
+            "plan-resume" | "drain-wait" | "claude-missing-session"
+        )
+    {
         // The adapter puts its own session last, after any parent fork ID.
         let args: Vec<_> = std::env::args().skip(4).collect();
         let target = args
@@ -206,7 +211,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "busy retry duplicated input"
                     );
                     busy_round += 1;
-                    if !resumed && (case != "busy-once" || busy_round == 1) {
+                    let overloaded = match case {
+                        "busy-once" => busy_round == 1,
+                        "busy-twice" => busy_round <= 2,
+                        _ => true,
+                    };
+                    if !resumed && overloaded {
                         if busy_round == 1 && case != "busy-before" {
                             send(
                                 json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,
@@ -582,6 +592,47 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 )?;
             }
             ("claude" | "claude-code", "user") => {
+                if case == "claude-missing-session" {
+                    let body = frame["message"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let has_notes = body.contains("Synthetic station policy");
+                    let extra = body.ends_with("Also the QA result.");
+                    if claude_resume {
+                        if !extra {
+                            anyhow::ensure!(!body.contains("New session.") && !has_notes);
+                            anyhow::ensure!(
+                                body.contains("Current question")
+                                    || body.contains("Continue the work")
+                            );
+                            continue;
+                        }
+                        anyhow::ensure!(frame["priority"] == "next");
+                        send(json!({"type":"result","subtype":"error_during_execution",
+                            "is_error":true,"num_turns":0,
+                            "errors":[format!("No conversation found with session ID: {thread}")],
+                            "usage":{"input_tokens":0,"output_tokens":0}}))?;
+                        anyhow::bail!("Synthetic missing session");
+                    }
+                    anyhow::ensure!(frame["priority"].is_null());
+                    send(frame.clone())?;
+                    if body.contains("Current question") {
+                        anyhow::ensure!(
+                            body.contains("New session. The prior transcript is unavailable here.")
+                                && has_notes
+                        );
+                        continue;
+                    }
+                    anyhow::ensure!(extra || body.contains("Seed prior session") && has_notes);
+                    send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                    send(
+                        json!({"type":"assistant","message":{"id":"fixture","usage":{"input_tokens":105,"output_tokens":3},"content":[{"type":"text","text":text}]}}),
+                    )?;
+                    send(
+                        json!({"type":"result","subtype":"success","result":text,"stop_reason":"end_turn"}),
+                    )?;
+                    continue;
+                }
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
                 if case == "claude-failed-tool" {
@@ -948,6 +999,20 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("pi", "clear_queue") if !id.is_null() => {
                 send(json!({"type":"response","command":"clear_queue","id":id,"success":true}))?;
             }
+            ("pi", "prompt") if case == "pi-requests" => {
+                send(json!({"type":"response","command":method,"id":id,"success":true}))?;
+                for usage in [
+                    json!({"input":5_000,"cacheRead":115_000,"output":2_000}),
+                    json!({"input":"1000","cacheRead":50_000.0,"cacheWrite":400,"output":800}),
+                ] {
+                    send(json!({"type":"message_update","usage":usage}))?;
+                    send(
+                        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop","usage":usage}}),
+                    )?;
+                }
+                send(json!({"type":"agent_end"}))?;
+                send(json!({"type":"agent_settled"}))?;
+            }
             ("pi", "prompt" | "steer" | "abort") => {
                 send(json!({"type":"response","command":method,"id":id,"success":true}))?;
                 if case.starts_with("pi-ack-") && method == "prompt" {
@@ -987,6 +1052,26 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     anyhow::ensure!(
                         std::mem::take(&mut compacted) == input.contains("must compact first"),
                         "unexpected compaction order"
+                    );
+                }
+                if case == "side-notes" && method == "prompt" {
+                    let prompt = frame["message"].as_str().unwrap_or_default();
+                    let expected = if prompt.contains("First fixture turn") {
+                        (true, true, false)
+                    } else if prompt.contains("Second fixture turn") {
+                        (false, false, false)
+                    } else {
+                        anyhow::ensure!(prompt.contains("Third fixture turn"));
+                        (false, false, true)
+                    };
+                    anyhow::ensure!(prompt.ends_with("\n\nFixture run header"));
+                    anyhow::ensure!(
+                        (
+                            prompt.contains("Pipeline rule A"),
+                            prompt.contains("Stage rule B"),
+                            prompt.contains("Stage rule C")
+                        ) == expected,
+                        "unexpected side session notes"
                     );
                 }
                 if case == "restore-notes" && method != "abort" {

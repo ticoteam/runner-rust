@@ -310,6 +310,7 @@ impl Supervisor {
                 .clone_from(&local.default_profile);
         }
         self.config.integrations.clone_from(&local.integrations);
+        self.config.screen = local.screen;
         self.engine
             .pressure
             .sample(crate::perf::MemoryReading::for_admission(

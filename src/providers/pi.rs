@@ -85,12 +85,13 @@ fn model(name: &str) -> String {
     format!("{vendor}/{name}")
 }
 
+// Pi forwards whatever number its provider sent. A whole float or a padded
+// string is still a count, and dropping it would leave a request unpriced.
 fn usage_fields(usage: &Value, increment: bool) -> Value {
     let n = |names: &[&str]| {
         names
             .iter()
-            .map(|key| count(&usage[*key]))
-            .find(|n| *n > 0)
+            .find_map(|key| u64::try_from(compact_window(&usage[*key])?).ok())
             .unwrap_or_default()
     };
     let input = n(&[
@@ -679,6 +680,103 @@ mod tests {
             assert_eq!(pi.input_recorded("second"), delivered);
             assert!(!pi.active());
         }
+    }
+
+    fn writes(effects: Vec<Effect>) -> Vec<Value> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Write(frame) => Some(frame),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn success(id: &Value, data: Value) -> Value {
+        json!({"type":"response","id":id,"success":true,"data":data})
+    }
+
+    #[test]
+    fn a_steer_answered_late_is_delivered_once_and_never_clears_the_next_turn() {
+        let mut pi = Adapter::new("pi", json!({})).unwrap();
+        pi.begin("first");
+        let turn = pi.turn_id().unwrap().to_owned();
+        let steer = writes(pi.steer_message("person", "late")).remove(0);
+        assert!(pi.receive(json!({"type":"agent_settled"})).is_empty());
+        // A new turn has to wait for the answer, so it cannot own the clear.
+        assert!(writes(pi.begin("second")).is_empty());
+        assert_eq!(pi.turn_id(), Some(turn.as_str()));
+
+        let steered = success(&steer["id"], Value::Null);
+        let clear = writes(pi.receive(steered.clone()));
+        assert_eq!(clear.len(), 1);
+        assert_eq!(clear[0]["type"], "clear_queue");
+        assert!(!pi.input_recorded("person"));
+        let cleared = success(&clear[0]["id"], json!({"steering":[],"followUp":[]}));
+        assert!(writes(pi.receive(cleared.clone())).is_empty());
+        assert!(pi.input_recorded("person"));
+        assert!(!pi.active());
+
+        let next = writes(pi.begin("second"));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["type"], "prompt");
+        for reply in [steered, cleared] {
+            assert!(pi.receive(reply).is_empty());
+        }
+        assert!(pi.active());
+        assert!(!pi.input_recorded("person"));
+        assert!(writes(pi.receive(success(&next[0]["id"], Value::Null))).is_empty());
+        assert!(writes(pi.receive(json!({"type":"agent_settled"}))).is_empty());
+        assert!(!pi.active());
+    }
+
+    #[test]
+    fn a_steer_left_unanswered_by_a_stop_cannot_touch_the_next_turn() {
+        let mut pi = Adapter::new("pi", json!({})).unwrap();
+        pi.begin("first");
+        let steer = writes(pi.steer_message("person", "late")).remove(0);
+        let clear = writes(pi.interrupt()).remove(0);
+        pi.receive(json!({"type":"agent_settled","aborted":true}));
+        assert!(!pi.active());
+        // Nobody confirmed the input, so the driver still has to return it.
+        assert!(!pi.input_recorded("person"));
+
+        pi.begin("second");
+        for id in [&steer["id"], &clear["id"]] {
+            assert!(pi.receive(success(id, json!({"steering":[]}))).is_empty());
+        }
+        assert!(pi.active());
+        assert!(!pi.input_recorded("person"));
+    }
+
+    #[test]
+    fn a_steer_that_may_not_be_sent_leaves_no_request_behind() {
+        for state in ["idle", "settled", "compacting", "stopping"] {
+            let mut pi = Adapter::new("pi", json!({})).unwrap();
+            match state {
+                "idle" => (),
+                "compacting" => drop(pi.begin("/compact")),
+                _ => drop(pi.begin("first")),
+            }
+            if state == "settled" {
+                pi.receive(json!({"type":"agent_settled"}));
+            } else if state == "stopping" {
+                pi.interrupt();
+            }
+            assert!(pi.steer_message("person", "refused").is_empty(), "{state}");
+            assert!(pi.turn.pi.steering.is_none(), "{state}");
+            assert!(!pi.input_recorded("person"), "{state}");
+        }
+
+        // A second ask must not replace the one Pi still has to answer.
+        let mut pi = Adapter::new("pi", json!({})).unwrap();
+        pi.begin("first");
+        let steer = writes(pi.steer_message("one", "sent")).remove(0);
+        assert!(pi.steer_message("two", "refused").is_empty());
+        assert!(pi.receive(success(&steer["id"], Value::Null)).is_empty());
+        assert!(pi.input_recorded("one"));
+        assert!(!pi.input_recorded("two"));
+        assert!(!pi.steer_pending());
     }
 
     #[test]

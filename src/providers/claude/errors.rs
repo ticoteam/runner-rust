@@ -149,6 +149,10 @@ fn message(result: &Value) -> String {
         .to_owned()
 }
 
+pub(super) fn missing_session(result: &Value) -> bool {
+    message(result).starts_with("No conversation found with session ID")
+}
+
 fn reset_seconds(text: &str) -> Option<i64> {
     static DELAY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\(reset after (?:([0-9]+)h ?)?(?:([0-9]+)m ?)?(?:([0-9]+)s)?\)").unwrap()

@@ -743,7 +743,7 @@ impl Plan {
         self.render_prompt(attempt, self.why)
     }
 
-    pub(crate) fn codex_restart(
+    pub(crate) fn restart_prompt(
         &mut self,
         attempt: &Value,
         reason: providers::ResumeFailure,
@@ -873,7 +873,11 @@ impl Plan {
     /// Only a provider with verified context and compaction signals can
     /// opt into a shorter next turn. Unknown context keeps the full prompt.
     pub fn context(&mut self, tokens: u64, compacted: bool) {
-        self.draft.get_mut().unwrap().context = (!compacted && tokens > 0).then_some(tokens);
+        let prompt = self.draft.get_mut().unwrap();
+        prompt.context = (!compacted && tokens > 0).then_some(tokens);
+        if compacted {
+            prompt.forget_lists();
+        }
     }
 
     /// Stage a confirmed ID under this reservation. A later Clear can delete
