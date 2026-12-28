@@ -974,6 +974,13 @@ impl Engine {
                 )
                 .await?;
             } else {
+                // No prompt or goal request may leave the runner after cancellation
+                // during a slow hub lookup.
+                let effects = tokio::select! {
+                    biased;
+                    _ = control.wait_for(|v| *v != Control::Run) => Vec::new(),
+                    effects = worker.adapter.sync_goal(&self.hub, attempt, plan.native_goal(), effects) => effects,
+                };
                 worker.adapter.refresh_after_compaction(plan.restore());
                 self.drive(
                     &mut worker,
@@ -1008,6 +1015,7 @@ impl Engine {
             if worker.adapter.restored() {
                 plan.refreshed();
             }
+            plan.set_native_goal(worker.adapter.goal_revision());
             plan.stage(thread, report.outcome, &report.error)?;
             notes = plan.notes();
             if index == 0 {
@@ -1202,7 +1210,7 @@ impl Engine {
                     report.outcome = "";
                     report.text.clear();
                     report.partial.clear();
-                    effects = worker.adapter.begin(&followup);
+                    effects = worker.adapter.begin_followup(&followup);
                     continue;
                 }
                 break;

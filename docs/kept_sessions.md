@@ -20,7 +20,7 @@ The synthetic implementation does not answer requests while idle, rotate live cr
 
 ## Evidence
 
-Run `cargo test --locked --test kept_sessions` in the trusted GitHub-hosted workflow. All rows in this table await hosted verification at authoring time.
+Run `cargo test --locked --test kept_sessions` in the trusted GitHub-hosted workflow. All six checks and the binary heartbeat cancellation test [passed at dbd7c10](https://github.com/ticoteam/runner-rust/actions/runs/52302281335).
 
 | Test | Behavior exercised |
 | --- | --- |

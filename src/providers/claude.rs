@@ -208,6 +208,9 @@ impl Adapter {
             }
             self.turn.claude.awaiting_echo = None;
         }
+        if self.goal_event(frame) {
+            return;
+        }
         self.turn.claude.usage.record(frame);
         let main = frame["parent_tool_use_id"].is_null();
         let msg = &frame["message"];

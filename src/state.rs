@@ -77,7 +77,7 @@ impl Config {
             path.parent()
                 .context("expected a configuration in a temporary directory")?,
         )?;
-        let mut config: Self = read(path)?;
+        let mut config = crate::profiles::decode(read(path)?)?;
         ensure!(
             config.synthetic && config.capacity > 0,
             "expected a synthetic runner configuration"

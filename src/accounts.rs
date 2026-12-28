@@ -25,6 +25,7 @@ const RUNTIMES: [&str; 4] = ["codex", "claude", "antigravity", "pi"];
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    login_revisions: BTreeMap<String, BTreeMap<String, u64>>,
     bot_profiles: BTreeMap<String, String>,
     sources: BTreeMap<String, Sources>,
     subscriptions: Vec<Subscription>,
@@ -354,6 +355,14 @@ impl Accounts {
                     }
                 }
             }
+        }
+        for (login, entry) in &mut entries {
+            entry.state.revision = options
+                .login_revisions
+                .get(&login.binding)
+                .and_then(|revisions| revisions.get(&login.runtime))
+                .copied()
+                .unwrap_or_default();
         }
         for (bot, tools) in options.bot_keys {
             ensure!(label(&bot), "invalid synthetic bot");

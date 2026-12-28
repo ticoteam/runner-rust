@@ -54,6 +54,23 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(answer(json!({"thread":{"id":thread}})))?;
                 send(json!({"method":"thread/started","params":{"thread":{"id":thread}}}))?;
             }
+            ("codex", "thread/goal/set") => {
+                if case == "goal-refused" {
+                    send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
+                    )?;
+                    continue;
+                }
+                let goal = json!({"objective":p["objective"],"status":p["status"]});
+                send(
+                    json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":goal}}),
+                )?;
+                send(answer(json!({"goal":goal})))?;
+            }
+            ("codex", "thread/goal/clear") => {
+                send(json!({"method":"thread/goal/cleared","params":{"threadId":thread}}))?;
+                send(answer(json!({})))?;
+            }
             ("codex", "turn/start" | "review/start") => {
                 turn = Uuid::new_v4().to_string();
                 send(answer(json!({"turn":{"id":turn}})))?;
@@ -188,6 +205,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("claude" | "claude-code", "user") => {
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                if case == "goal-task" && frame["priority"] != "next" {
+                    let objective = frame["message"]["content"][0]["text"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("/goal "))
+                        .ok_or_else(|| anyhow::anyhow!("missing task objective"))?;
+                    send(
+                        json!({"type":"attachment","uuid":"goal-sentinel","attachment":{"type":"goal_status","sentinel":true,"condition":objective}}),
+                    )?;
+                    continue;
+                }
                 if case == "voice"
                     && frame["message"]["content"][0]["text"]
                         .as_str()
@@ -275,6 +302,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"type":"response","command":method,"id":id,"success":true}))?;
                 if case == "hang" && method == "prompt" {
                     continue;
+                }
+                if case == "measure-prompt" {
+                    if method == "prompt" {
+                        send(
+                            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Synthetic "}}),
+                        )?;
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        method == "steer" && frame["message"] == "continue",
+                        "missing barrier release"
+                    );
                 }
                 if case == "compact-check" && method == "prompt" {
                     let input = frame["message"].as_str().unwrap_or_default();

@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import resource
+import sys
 import subprocess
 import tempfile
 import threading
@@ -18,6 +20,17 @@ def rss(pid):
     raise RuntimeError("process exited before admission")
 
 
+def rollup(pid):
+    values = {}
+    for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+        if line.startswith(("Rss:", "Pss:")):
+            field, value, unit = line.split()
+            assert unit == "kB"
+            values[field[:-1].lower()] = int(value)
+    assert 0 < values["pss"] <= values["rss"]
+    return values
+
+
 class Turns(Hub):
     request_queue_size = 128
 
@@ -31,6 +44,9 @@ class Turns(Hub):
         self.completions = set()
         self.events = {}
         self.owner = None
+        self.prompted = set()
+        self.acked = set()
+        self.children = set()
         super().__init__(("127.0.0.1", 0), Handler)
 
     def snapshot(self):
@@ -42,10 +58,22 @@ class Turns(Hub):
                 children.update((thread / "children").read_text().split())
             except FileNotFoundError:
                 pass
+        self.children = children
         sizes = [rss(pid) for pid in children]
         self.record.update(children=len(children), child_rss_sum_kib=sum(sizes),
                            runner_rss_kib=rss(self.owner))
         self.record["admitted_ms"] = self.ms()
+
+    def after_prompt(self):
+        # Every Pi process has produced a delta and is waiting for a steer.
+        assert len(self.children) == self.count and not self.completions
+        self.record["prompted_ms"] = self.ms()
+        for role, pids in (("runner", [self.owner]), ("hub", [os.getpid()]),
+                           ("providers", self.children)):
+            readings = list(map(rollup, pids))
+            for field in ("rss", "pss"):
+                self.record[f"prompt_{role}_{field}_kib"] = sum(r[field] for r in readings)
+        self.record["snapshot_ms"] = self.ms() - self.record["prompted_ms"]
 
     def ms(self):
         return (time.monotonic() - self.begin) * 1000
@@ -61,13 +89,21 @@ class Turns(Hub):
                 key = f"job{i}"
                 self.events[key] = []
                 runtime = ("codex", "claude", "antigravity", "pi")[i % 4]
+                if self.record["mix"] != "mixed":
+                    runtime = "pi"
                 return {"attempt": {
                     "id": key, "bot": f"demo{i}", "lane": "main",
                     "conversation": {"id": key}, "lease_seconds": 60,
-                    "config": {"runtime": runtime, "model": "fixture"},
+                    "config": {"runtime": runtime, "model": "fixture",
+                               "synthetic_case": "measure-prompt" if self.record["mix"] == "pi-held" else "ok"},
                     "message": {"id": key, "from_actor": "human:test", "body": "reply"},
                     "start_reservation_seconds": 30,
                 }}
+            if path.endswith("/inputs/release/ack"):
+                key = path.split("/")[4]
+                assert key in self.prompted and key not in self.acked
+                self.acked.add(key)
+                return {}
             _, prefix, version, group, key, op = path.split("/")
             assert (prefix, version, group) == ("api", "v2", "attempts")
             rows = self.events[key]
@@ -78,6 +114,8 @@ class Turns(Hub):
                 assert body["thread_id"] and key not in self.starts
                 self.starts.add(key)
             elif op == "inputs":
+                if len(self.prompted) == self.count and key not in self.acked:
+                    return {"messages": [{"id": "release", "body": "continue"}]}
                 return {"messages": []}
             elif op == "renew":
                 return {"lease_seconds": 60}
@@ -86,6 +124,11 @@ class Turns(Hub):
                 for event in body["events"]:
                     assert event["seq"] == len(rows) + 1
                     rows.append(event)
+                    if self.record["mix"] == "pi-held" and event["kind"] == "delta":
+                        assert key not in self.prompted
+                        self.prompted.add(key)
+                        if len(self.prompted) == self.count:
+                            self.after_prompt()
                 return {"ack_seq": len(rows)}
             elif op == "complete":
                 assert body["outcome"] == "completed" and body["text"] == "Synthetic reply"
@@ -116,8 +159,12 @@ class Handler(Idle):
         self.reply(json.dumps(self.server.exchange(self.path, body)).encode())
 
 
-def measure(count):
-    row = dict(turns=count, round=int(os.environ["ROUND"]), revision=os.environ["GITHUB_SHA"],
+def measure(count, mix):
+    # The coordinator invokes a fresh Python process per sample. RUSAGE_SELF
+    # excludes waited children and includes the HTTP server threads.
+    before = resource.getrusage(resource.RUSAGE_SELF)
+    start = time.monotonic()
+    row = dict(turns=count, mix=mix, round=int(os.environ["ROUND"]), revision=os.environ["GITHUB_SHA"],
                run=os.environ["GITHUB_RUN_ID"], errors=0, assignments=0, desired=0,
                streams=0, verified=False, exit_code=None, timed_out=False)
     binary = Path("target/release/tico-runner").resolve()
@@ -150,11 +197,22 @@ def measure(count):
                     hub.shutdown()
                     server.join()
             row.update(starts=len(hub.starts), completions=len(hub.completions),
-                       events=sum(map(len, hub.events.values())))
+                       events=sum(map(len, hub.events.values())), releases=len(hub.acked))
         row["verified"] = (not row["timed_out"] and row["exit_code"] == row["errors"] == 0
+                           and (mix != "pi-held" or (row["releases"] == count and "snapshot_ms" in row))
                            and row["completions"] == row["starts"] == row.get("children") == count)
     except Exception as error:
         row["error"] = type(error).__name__
+    harness = resource.getrusage(resource.RUSAGE_SELF)
+    wall = time.monotonic() - start
+    user = harness.ru_utime - before.ru_utime
+    system = harness.ru_stime - before.ru_stime
+    row.update(harness_wall_s=wall, harness_user_s=user, harness_system_s=system,
+               harness_cpu_cores=(user + system) / wall, harness_maxrss_kib=harness.ru_maxrss,
+               harness_in_blocks=harness.ru_inblock - before.ru_inblock,
+               harness_out_blocks=harness.ru_oublock - before.ru_oublock,
+               harness_voluntary=harness.ru_nvcsw - before.ru_nvcsw,
+               harness_involuntary=harness.ru_nivcsw - before.ru_nivcsw)
     print("TURNS_JSON", json.dumps(row), flush=True)
     return row["verified"]
 
@@ -163,4 +221,17 @@ if __name__ == "__main__":
     if (os.getenv("GITHUB_ACTIONS") != "true" or platform.machine() != "x86_64"
             or platform.system() != "Linux" or not __debug__):
         raise SystemExit("Run with assertions on the standard x64 hosted workflow")
-    raise SystemExit(0 if all([measure(size) for size in (1, 10, 30)]) else 1)
+    if len(sys.argv) == 3:
+        mix, size = sys.argv[1:]
+        assert mix in ("mixed", "pi", "pi-held") and size in ("1", "10", "30")
+        raise SystemExit(0 if measure(int(size), mix) else 1)
+    # Matched comparison. Alternate first provider by load and round.
+    failed = False
+    for index, count in enumerate((1, 10, 30)):
+        order = ("mixed", "pi")
+        if (int(os.environ["ROUND"]) + index) % 2:
+            order = order[::-1]
+        for mix in (*order, "pi-held"):
+            result = subprocess.run([sys.executable, __file__, mix, str(count)])
+            failed |= result.returncode != 0
+    raise SystemExit(1 if failed else 0)

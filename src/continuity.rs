@@ -242,6 +242,13 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn native_goal(&self) -> Option<&str> {
+        self.previous.prompt.native_goal.as_deref()
+    }
+    pub fn set_native_goal(&mut self, revision: Option<String>) {
+        self.draft.get_mut().unwrap().native_goal = revision;
+    }
+
     pub fn open(
         store: &Store,
         attempt: &Value,

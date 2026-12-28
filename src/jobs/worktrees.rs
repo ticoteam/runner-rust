@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod lifecycle;
 mod turn;
 pub(crate) use turn::Checkouts;
 
@@ -389,25 +390,7 @@ impl Tree {
         ensure!(self.known, "unregistered checkout");
         let head = self.verify().await?;
         let status = self.status().await?;
-        let counts = git(
-            &self.dir,
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                "refs/remotes/origin/main...HEAD",
-            ],
-        )
-        .await?;
-        let mut parts = counts.split_whitespace();
-        let behind = parts
-            .next()
-            .context("missing behind count")?
-            .parse::<u64>()?;
-        let ahead = parts
-            .next()
-            .context("missing ahead count")?
-            .parse::<u64>()?;
+        let (ahead, behind) = self.distance().await?;
         out["state"] = json!(if phase == "ready" {
             "present"
         } else {
@@ -418,6 +401,12 @@ impl Tree {
         out["ahead"] = json!(ahead);
         out["behind"] = json!(behind);
         out["dirty"] = json!(!status.is_empty());
+        out["dirty_files"] = json!(
+            git(&self.dir, &["status", "--porcelain"])
+                .await?
+                .lines()
+                .count()
+        );
         out["merge_in_progress"] =
             json!(inside(&self.registration()?, "MERGE_HEAD")?.try_exists()?);
         out["unmerged_paths"] = json!(self.conflicts().await?.len());
@@ -496,8 +485,13 @@ impl Tree {
             self.transition("ready")?;
             return Ok(());
         }
-        if op == "restore" && self.marker.checkout_state == "removing" && !self.dir.try_exists()? {
-            self.transition("removed")?;
+        if op == "restore" && matches!(self.marker.checkout_state.as_str(), "ready" | "removing") {
+            if !self.dir.try_exists()? {
+                self.finish_missing().await?;
+            } else if self.marker.checkout_state == "removing" {
+                self.verify().await?;
+                self.transition("ready")?;
+            }
         }
         if self.marker.checkout_state == "ready" {
             self.verify().await?;
@@ -767,17 +761,20 @@ impl Tree {
 
     async fn remove(&mut self, row: &Value) -> Result<()> {
         ensure!(self.known, "unknown checkout");
+        let release = row["release"] == true;
         ensure!(
-            row["closed"] != false
-                && row["task_closed"] != false
-                && row["busy"] != true
-                && row["release"] != true,
+            row["busy"] != true
+                && row["closed"] != false
+                && (release || row["task_closed"] != false),
             "cleanup deferred"
         );
+        if matches!(self.marker.checkout_state.as_str(), "ready" | "removing")
+            && !self.dir.try_exists()?
+        {
+            ensure!(row["still_closed"] != false, "task reopened");
+            return self.finish_missing().await;
+        }
         if self.marker.checkout_state == "removing" {
-            if !self.dir.try_exists()? {
-                return self.transition("removed");
-            }
             self.verify().await?;
             self.transition("ready")?;
         }
@@ -788,7 +785,11 @@ impl Tree {
             self.marker.checkout_state == "ready",
             "kept unfinished checkout"
         );
-        self.verify().await?;
+        let head = self.verify().await?;
+        ensure!(
+            !inside(&self.registration()?, "locked")?.try_exists()?,
+            "worktree is locked"
+        );
         plain_folder(&self.dir)?;
         let ignored = self.ignored().await?;
         ensure!(
@@ -797,25 +798,36 @@ impl Tree {
                 || row["detail"]["left_behind"] == true,
             "kept ignored files"
         );
-        self.clear_merge().await?;
-        if !git(&self.dir, &["status", "--porcelain", "-z"])
-            .await?
-            .is_empty()
-        {
-            ensure!(row["task_closed"] == true, "kept dirty checkout");
-            self.snapshot().await?;
-        }
-        let inspection = self.inspect().await?;
-        if inspection["ahead"].as_u64().unwrap_or(0) > 0 {
-            self.backup(true).await?;
-        }
+        let saved = if release {
+            ensure!(ignored.is_empty(), "kept ignored files");
+            self.check_release(&head).await?;
+            head
+        } else {
+            self.clear_merge().await?;
+            if !git(&self.dir, &["status", "--porcelain", "-z"])
+                .await?
+                .is_empty()
+            {
+                ensure!(row["task_closed"] == true, "kept dirty checkout");
+                self.snapshot().await?;
+            }
+            let saved = self.verify().await?;
+            if !self
+                .repo
+                .ancestor(&saved, "refs/remotes/origin/main")
+                .await?
+            {
+                self.backup(true).await?;
+            }
+            saved
+        };
         ensure!(row["still_closed"] != false, "task reopened");
         if !ignored.is_empty() {
             self.keep_ignored(&ignored)?;
         }
         let current = self.verify().await?;
         ensure!(
-            inspection["last_commit"] == current
+            saved == current
                 && git(&self.dir, &["status", "--porcelain", "-z"])
                     .await?
                     .is_empty()

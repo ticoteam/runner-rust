@@ -59,16 +59,9 @@ fn active_goal(attempt: &Value) -> Option<(String, String)> {
         return None;
     }
     let revision = hash(json!([goal["id"], goal["updated_at"]]).to_string());
-    let extended = format!(
-        "{objective} If only external input remains, end with a line beginning \"Waiting on: \" and resume on the next event."
-    );
     Some((
         revision,
-        if extended.chars().count() <= 4000 {
-            extended
-        } else {
-            objective.to_owned()
-        },
+        crate::providers::native_goals::native_objective(objective),
     ))
 }
 
@@ -443,10 +436,12 @@ fn current(attempt: &Value, lines: &mut Vec<String>) {
     }
 }
 
-// Only digests and the last known context size may be persisted. In particular,
+// Only digests, a native goal revision and the last known context size may be persisted. In particular,
 // material for an in-flight restore and the receipt are private to this turn.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PromptState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_goal: Option<String>,
     session: String,
     digests: BTreeMap<String, String>,
     pub(crate) context: Option<u64>,

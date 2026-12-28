@@ -130,7 +130,7 @@ impl Adapter {
         }
     }
 
-    fn codex_send(&mut self) {
+    pub(super) fn codex_send(&mut self) {
         let prompt = self
             .turn
             .prompt
@@ -181,6 +181,7 @@ impl Adapter {
                 }
                 "turn/steer" => self.emit("steer_refused", fields),
                 "turn/interrupt" => self.emit("error", fields),
+                "thread/goal/set" if self.goal_fallback(&fields) => self.codex_send(),
                 "thread/goal/set" if self.turn.prompt == "/goal pause" => {
                     self.request("thread/goal/clear", json!({"threadId":self.thread}))
                 }
@@ -293,6 +294,9 @@ impl Adapter {
         if self.active() && self.turn.id.is_some() && turn.is_some() && turn != self.turn_id() {
             return;
         }
+        if self.goal_event(msg) {
+            return;
+        }
         match method {
             "turn/started" => {
                 if !self.active() {
@@ -321,15 +325,6 @@ impl Adapter {
             }
             "thread/tokenUsage/updated" => self.codex_tokens(&p["tokenUsage"]),
             "account/rateLimits/updated" => self.codex_limits(&p["rateLimits"]),
-            "thread/goal/updated" => {
-                let goal = &p["goal"];
-                let status = match string(&goal["status"]) {
-                    "completed" => "met",
-                    "active" | "paused" => string(&goal["status"]),
-                    _ => "stopped",
-                };
-                self.out.push(event("goal",tid,None,json!({"status":status,"objective":goal["objective"],"note":string(&goal["note"])})));
-            }
             "error" if p["willRetry"] == true || turn.is_none() => {
                 self.out
                     .push(event("error", tid, turn, error_fields(&p["error"], false)));
@@ -426,6 +421,9 @@ impl Adapter {
         }
         if kind == "agentMessage" {
             if done && parent.is_none() {
+                if item["phase"] != "commentary" {
+                    self.turn.reply = string(&item["text"]).to_owned();
+                }
                 let mut message = json!({"item_id":item_id,"text":item["text"],"final":item["phase"]=="final_answer"});
                 if item["phase"] == "commentary" {
                     message["progress"] = json!(true);

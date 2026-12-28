@@ -36,7 +36,7 @@ With a private profile or configured subscription, the status worker can request
 
 ## Evidence
 
-All rows below refer to `tests/subscription_lifecycle.rs`. The first six passed on [x64 at 22178f9](https://github.com/ticoteam/runner-rust/actions/runs/52298830677). The four additional cases and the rerun of the original six await hosted verification. Reproduce on a trusted GitHub-hosted workflow with `cargo test --locked --test subscription_lifecycle`.
+All rows below refer to `tests/subscription_lifecycle.rs`. The first six passed on [x64 at 22178f9](https://github.com/ticoteam/runner-rust/actions/runs/52298830677). [All ten passed at dbd7c10](https://github.com/ticoteam/runner-rust/actions/runs/52302281335). Reproduce on a trusted GitHub-hosted workflow with `cargo test --locked --test subscription_lifecycle`.
 
 | Public reference behavior | Synthetic test | Coverage boundary |
 | --- | --- | --- |

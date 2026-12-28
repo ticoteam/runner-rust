@@ -6,6 +6,8 @@ mod claude;
 mod codex;
 mod failure;
 mod models;
+#[path = "native_goals.rs"]
+pub mod native_goals;
 mod pi;
 mod routing;
 mod tools;
@@ -83,6 +85,7 @@ fn event(kind: &str, thread: Option<&str>, turn: Option<&str>, mut fields: Value
 
 #[derive(Default)]
 struct Turn {
+    goal: native_goals::SyncState,
     context: Option<u64>,
     compacted: bool,
     restore: String,

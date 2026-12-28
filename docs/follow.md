@@ -74,8 +74,7 @@ settings go under `integrations.follow`. For example,
 One delegated contributor. First recorded planning checkpoint on
 2026-12-28 at 13:03:57 UTC. Initial policy and test handoff by 13:08:51
 UTC. Exact start, token counts, billed cost and CPU time unknown.
-No local builds or checks. The following [tests](../tests/follow.rs) await
-the trusted verification job. The [run history](development.md) records
+No local builds or checks. The following [tests](../tests/follow.rs) passed on [x64](https://github.com/ticoteam/runner-rust/actions/runs/52302281335) and [both ARM platforms](https://github.com/ticoteam/runner-rust/actions/runs/52302281435). The [run history](development.md) records
 revision-specific outcomes.
 
 | Test | Expected observation |

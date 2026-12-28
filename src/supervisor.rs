@@ -76,6 +76,7 @@ struct Supervisor {
     assigned: BTreeSet<String>,
     background: JoinSet<(String, Result<()>)>,
     update: Policy,
+    logins: crate::profiles::Logins,
     report_compute: bool,
     disk: Option<crate::disk_cleanup::DiskCleanup>,
     disk_details: bool,
@@ -172,24 +173,6 @@ async fn compute(
 
 impl Supervisor {
     async fn maintain(&mut self) -> Result<()> {
-        let local = Config::open(&self.config.path)?;
-        ensure!(local.url == self.config.url, "hub changed during run");
-        if local.profiles != self.config.profiles
-            || local.default_profile != self.config.default_profile
-            || local.integrations["accounts"] != self.config.integrations["accounts"]
-        {
-            self.engine.accounts = crate::accounts::Accounts::open(&local)?;
-            self.config.profiles.clone_from(&local.profiles);
-            self.config
-                .default_profile
-                .clone_from(&local.default_profile);
-            self.config.integrations.clone_from(&local.integrations);
-        }
-        let pressure = &local.integrations["memory"];
-        self.engine.pressure.sample(crate::perf::MemoryReading {
-            mem_pct: pressure["mem_pct"].as_f64(),
-            psi_some10: pressure["psi_some10"].as_f64(),
-        });
         let hub = &self.engine.hub;
         if let Some(answer) = self.update.poll(hub).await? {
             let features = &answer["features"];
@@ -215,6 +198,29 @@ impl Supervisor {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
+        let mut local = Config::open(&self.config.path)?;
+        ensure!(local.url == self.config.url, "hub changed during run");
+        let logins_enabled = local.integrations["profile_logins"] == true;
+        if logins_enabled && !self.update.draining() && self.logins.poll(&local, hub).await? {
+            local = Config::open(&self.config.path)?;
+            ensure!(local.url == self.config.url, "hub changed during login");
+        }
+        if local.profiles != self.config.profiles
+            || local.default_profile != self.config.default_profile
+            || local.integrations["accounts"] != self.config.integrations["accounts"]
+        {
+            self.engine.accounts = crate::accounts::Accounts::open(&local)?;
+            self.config.profiles.clone_from(&local.profiles);
+            self.config
+                .default_profile
+                .clone_from(&local.default_profile);
+            self.config.integrations.clone_from(&local.integrations);
+        }
+        let pressure = &local.integrations["memory"];
+        self.engine.pressure.sample(crate::perf::MemoryReading {
+            mem_pct: pressure["mem_pct"].as_f64(),
+            psi_some10: pressure["psi_some10"].as_f64(),
+        });
         let refreshed = if let Ok(rows) = hub.get("runners/assignments").await {
             self.assignments = rows;
             true
@@ -287,6 +293,13 @@ impl Supervisor {
             "profiles":profiles,
             "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
                 "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","harness_allocation_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
+        if logins_enabled {
+            body["capabilities"].as_array_mut().unwrap().extend([
+                json!("model_sign_out_v1"),
+                json!("model_remove_v1"),
+                json!("model_connect_v1"),
+            ]);
+        }
         if self.report_compute {
             body["compute_running"] = work["compute_running"].clone();
         }
@@ -689,6 +702,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         turns: JoinSet::new(),
         background: JoinSet::new(),
         update,
+        logins: crate::profiles::Logins::default(),
         report_compute: false,
         disk: None,
         disk_details: false,
