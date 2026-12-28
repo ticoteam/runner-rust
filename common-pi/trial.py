@@ -14,6 +14,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,8 @@ assert sys.platform == "linux" and platform.machine() == "x86_64"
 here = Path(__file__).resolve().parent
 peer = here / "pi.py"
 lang, size, turn, binary, source, scenario = sys.argv[1:]
-assert scenario in ("text", "tools", "lost")
+assert scenario in ("text", "tools", "lost", "gated")
+lose_reply = scenario in ("lost", "gated")
 with_tools = scenario != "text"
 size = int(size)
 assert size in (1, 10, 30)
@@ -91,9 +93,9 @@ def traffic(h, path, data, seen, raw, key):
                 h.length[aid] += len(text)
             elif row["kind"] == "tool":
                 p = row["payload"]
-                h.tools[aid].append((h.length[aid], p.get("name"), p.get("tool"), p.get("phase"), seen))
+                h.tools[aid].append((h.length[aid], p.get("name"), p.get("tool"), p.get("phase"), h.uploads, seen))
         # Store the first batch containing a tool, then close without replying.
-        if scenario == "lost" and aid not in h.dropped and h.tools[aid]:
+        if lose_reply and aid not in h.dropped and h.tools[aid]:
             h.dropped.add(aid)
             h.pending[aid] = (seen, key, raw, batch)
             return None
@@ -163,7 +165,17 @@ class HTTP(BaseHTTPRequestHandler):
                         h.ready_at = seen
                         h.ready.set()
                 assert h.release.wait(75)
-                self.reply(dict(start=h.start, tools=with_tools))
+                self.reply(dict(start=h.start, tools=with_tools, gate=scenario=="gated"))
+                return
+            if self.path == "/fixture/after-drop":
+                aid = data["aid"]
+                assert scenario == "gated" and aid in ids
+                with h.guard:
+                    assert aid in h.pids and aid not in h.gated
+                    h.gated.add(aid)
+                # Do not hold the hub lock while waiting for the first tool request.
+                assert h.closed[aid].wait(10), "first tool start blocked behind its end"
+                self.reply(dict(dropped=True))
                 return
             if self.path == "/fixture/emitted":
                 with h.guard:
@@ -179,6 +191,12 @@ class HTTP(BaseHTTPRequestHandler):
                 reply = traffic(h, path, data, seen, raw, self.headers.get("Idempotency-Key"))
             if reply is None:
                 self.close_connection = True
+                if scenario == "gated":
+                    aid = path.split("/")[1]
+                    assert aid in h.dropped
+                    self.connection.shutdown(socket.SHUT_WR)
+                    h.closed_at[aid] = ns()
+                    h.closed[aid].set()
                 return
             self.reply(reply)
             if path.endswith("/complete") and len(h.completed) == size:
@@ -204,6 +222,7 @@ def hub():
         h.parts = {aid: [] for aid in ids}
         h.length, h.tools = Counter(), {aid: [] for aid in ids}
         h.dropped, h.pending, h.identical, h.retry_ms = set(), {}, 0, []
+        h.closed, h.closed_at, h.gated = {aid: Event() for aid in ids}, {}, set()
         thread = Thread(target=h.serve_forever, args=(.02,))
         thread.start()
         try:
@@ -268,7 +287,10 @@ def command(root, url):
 
 def check(h):
     assert h.sent == len(h.started) == len(h.completed) == len(h.emitted) == size
-    assert not h.pending and len(h.dropped) == len(h.retry_ms) == (size if scenario=="lost" else 0)
+    assert not h.pending and len(h.dropped) == len(h.retry_ms) == (size if lose_reply else 0)
+    assert h.gated == set(h.closed_at) == (set(ids) if scenario=="gated" else set())
+    paired = first_paired = 0
+    start_ms, end_ms, later_ms, gap_ms = [], [], [], []
     control_ms = []
     emitted, scheduled, lateness, first, first_due, last, tails = [], [], [], [], [], [], []
     for aid in ids:
@@ -282,9 +304,20 @@ def check(h):
                           for i in (400,800,1200,1600) for phase in ("start","end")] if with_tools else []
         assert len(controls) == len(h.tools[aid]) == len(expected_tools), "tool count"
         for sent, observed, want in zip(controls, h.tools[aid], expected_tools, strict=True):
-            assert observed[:-1] == want, ("tool boundary", aid, observed[:-1], want)
+            assert observed[:-2] == want, ("tool boundary", aid, observed[:-2], want)
             assert observed[-1] >= sent
             control_ms.append((observed[-1]-sent)/1e6)
+        if with_tools:
+            batches = [t[-2] for t in h.tools[aid]]
+            paired += sum(a == b for a,b in zip(batches[::2],batches[1::2],strict=True))
+            first_paired += batches[0] == batches[1]
+            start_ms.append(control_ms[-8])
+            end_ms.append(control_ms[-7])
+            later_ms.extend(control_ms[-6:])
+            gap_ms.append((controls[1]-controls[0])/1e6)
+            if scenario=="gated":
+                assert batches[0] < batches[1]
+                assert h.tools[aid][0][-1] <= h.closed_at[aid] <= controls[1]
         times = []
         offset = 0
         for text, at in received:
@@ -303,6 +336,12 @@ def check(h):
         tails.append((h.completed[aid]-sends[-1])/1e6)
     return dict(verified=True, scenario=scenario, fragments=len(emitted), event_types=dict(h.kinds),
                 tool_frames=len(control_ms), tool_p95_ms=percentile(control_ms) if control_ms else None,
+                shared_pairs=paired, shared_first_pairs=first_paired,
+                start_p95_ms=percentile(start_ms) if with_tools else None,
+                end_p95_ms=percentile(end_ms) if with_tools else None,
+                end_max_ms=round(max(end_ms),3) if with_tools else None,
+                later_tools_p95_ms=percentile(later_ms) if with_tools else None,
+                first_pair_emission_gap_p95_ms=percentile(gap_ms) if with_tools else None,
                 lost_acks=len(h.dropped), identical_replays=h.identical,
                 extended_replays=len(h.dropped)-h.identical,
                 retry_p95_ms=percentile(h.retry_ms) if h.retry_ms else None,

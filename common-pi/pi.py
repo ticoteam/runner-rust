@@ -44,6 +44,9 @@ def main():
                 time.sleep(wait / 1e9)
             if config["tools"] and i in (400, 800, 1200, 1600):
                 for phase in ("start", "end"):
+                    if config["gate"] and i == 400 and phase == "end":
+                        # Waiting before the timestamp keeps the gate out of end delivery time.
+                        assert report(port, "after-drop", dict(aid=aid))["dropped"]
                     controls.append(time.monotonic_ns())
                     send(type="tool_execution_" + phase, toolName=f"read_{i}",
                          toolCallId=f"{aid}-{i}")

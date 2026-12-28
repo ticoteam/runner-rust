@@ -17,13 +17,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           path: rust
-          ref: 89ceefc84c17dd908f444feb46dcc50cbea43b1c
+          ref: 49dc9b140c92899d8d9e3d5d6b7ec0cc1822e458
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: ticoteam/runner-blood
           path: blood
-          ref: 05318ae520a95f45fcc2d8c72499b44e6f3fa1bc
+          ref: 1de93d1d51e129da2cdb754e220086bfc0f010fd
           persist-credentials: false
       - name: Prepare Blood runner
         run: bash common-pi/build.sh blood
