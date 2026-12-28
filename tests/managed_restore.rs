@@ -770,3 +770,68 @@ async fn a_moved_checkout_refuses_stale_actions_before_saving() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn finished_moves_keep_commits_in_wip_and_never_advance_topic() -> Result<()> {
+    for reason in ["task status", "task flag", "finished PRs", "archived"] {
+        let mut row = link("present", json!({"left_behind":"r2"}));
+        let mut remove = action("remove");
+        match reason {
+            "task status" => row["task_status"] = json!("closed"),
+            "task flag" => remove["task_closed"] = json!(true),
+            "finished PRs" => remove["prs_finished"] = json!(true),
+            "archived" => set_detail(&mut row, "left_behind", json!("archived")),
+            _ => unreachable!(),
+        }
+        let f = Fixture::new(row).await?;
+        let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+        let main = git(&f.source, &["rev-parse", "main"])?;
+        git(&f.source, &["update-ref", "refs/heads/topic", &main])?;
+        f.run(remove).await?;
+        assert!(!f.tree.exists(), "{reason}");
+        assert_eq!(f.accepted()[0]["state"], "removed", "{reason}");
+        assert_eq!(
+            git(&f.source, &["rev-parse", "refs/heads/topic"])?,
+            main,
+            "{reason}"
+        );
+        assert_eq!(
+            git(&f.source, &["rev-parse", "refs/heads/wip/link"])?,
+            head,
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finishing_the_task_during_a_move_withdraws_the_topic_push() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+    let topic = "refs/heads/topic";
+    let main = git(&f.source, &["rev-parse", "main"])?;
+    git(&f.source, &["update-ref", topic, &main])?;
+    fs::write(f.tree.join("draft"), b"last edits")?;
+    f.hub.lock().unwrap().change = Some((3, |rows| {
+        rows[0]["task_status"] = json!("closed");
+    }));
+    f.run(action("remove")).await?;
+    assert!(f.accepted().is_empty());
+    assert_eq!(fs::read(f.tree.join("draft"))?, b"last edits");
+    assert_eq!(git(&f.source, &["rev-parse", topic])?, main);
+    let wip = git(&f.source, &["rev-parse", "refs/heads/wip/link"])?;
+    assert_eq!(git(&f.source, &["rev-parse", &format!("{wip}^")])?, head);
+    assert_eq!(
+        git(&f.source, &["show", &format!("{wip}:draft")])?,
+        "last edits"
+    );
+
+    let mut closed = action("remove");
+    closed["task_closed"] = json!(true);
+    f.run(closed).await?;
+    assert_eq!(f.accepted()[0]["state"], "removed");
+    assert!(!f.tree.exists());
+    assert_eq!(git(&f.source, &["rev-parse", topic])?, main);
+    assert_eq!(git(&f.source, &["rev-parse", "refs/heads/wip/link"])?, wip);
+    Ok(())
+}

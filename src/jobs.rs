@@ -13,7 +13,7 @@ pub use side::{SideJobs, backoff};
 pub use side_compat::{PendingClose, SideState};
 pub(crate) use worktrees::generated as generated_path;
 pub use worktrees::safe_path;
-pub(crate) use worktrees::{Checkout, Checkouts, SessionSweep};
+pub(crate) use worktrees::{Checkout, Checkouts, Relocation, SessionSweep};
 
 use anyhow::{Result, bail, ensure};
 use process::{Group, Tail, drain, log};

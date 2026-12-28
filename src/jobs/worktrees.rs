@@ -78,6 +78,14 @@ struct Marker {
     parking: Option<session::Parking>,
 }
 
+/// A supervisor-verified move. A finished task can still need a WIP
+/// copy after its bot moves, but its topic must stay untouched.
+#[derive(Clone, Copy)]
+pub(crate) struct Relocation<'a> {
+    pub destination: &'a str,
+    pub publish_topic: bool,
+}
+
 struct Tree {
     repo: Repository,
     dir: PathBuf,
@@ -875,16 +883,17 @@ impl Tree {
     }
 
     async fn remove(&mut self, row: &Value) -> Result<()> {
-        self.remove_with(row, false, async |_| Ok(())).await
+        self.remove_with(row, None, async |_| Ok(())).await
     }
 
     async fn remove_with(
         &mut self,
         row: &Value,
-        moved: bool,
+        relocation: Option<Relocation<'_>>,
         before_byte_check: impl AsyncFn(&Path) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.known, "unknown checkout");
+        let moved = relocation.is_some();
         let release = row["release"] == true;
         ensure!(
             row["busy"] != true
@@ -964,11 +973,12 @@ impl Tree {
             saved
         };
         ensure!(row["still_closed"] != false, "task reopened");
-        if moved {
+        if let Some(relocation) = relocation {
             before_byte_check(&self.dir).await?;
             // WIP is required. A refused fast-forward still leaves the
             // previous branch intact and the exact recovery commit in WIP.
-            self.publish_moved_tip(&saved).await?;
+            self.confirm_moved_save(&saved, relocation.publish_topic)
+                .await?;
         }
         before_byte_check(&self.dir).await?;
         if !ignored.is_empty() {

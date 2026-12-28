@@ -70,10 +70,14 @@ The [reference tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d
 
 The supervisor now holds the same task locks and checks the current link before saving, after the WIP copy and again before removal. A different destination or generation stops the operation. The old checkout registration records the pre-snapshot commit before any index or working copy commit. A later retry can offer only that committed prefix to the task branch. A legacy history containing a known snapshot title skips that offer. A refused fast-forward leaves the old branch alone. Removal requires a confirmed WIP copy even when the topic push succeeds. The moved path skips scratch cleanup.
 
-These six [loopback cases](../tests/managed_restore.rs) await verification.
+A move requires an explicitly open link to advance a topic. A closed task, an archived bot, a delete request, or finished pull requests suppress that publication. A change in eligibility while saving defers removal for a fresh action. The [reference checks](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/worktrees.rs#L3076-L3083) also restrict publication to unpushed work. The synthetic source uses main as its default branch, so commits already on main need no topic push.
+
+These eight [loopback cases](../tests/managed_restore.rs) await verification.
 
 | Check | Expected evidence |
 | --- | --- |
+| `finished_moves_keep_commits_in_wip_and_never_advance_topic` | Current task status, action flags and archival each prevent a fast-forward even when it would succeed |
+| `finishing_the_task_during_a_move_withdraws_the_topic_push` | Closing during the WIP save keeps the checkout until a new removal request, with the topic unchanged throughout |
 | `a_moved_bot_publishes_its_commits_and_keeps_drafts_only_in_wip` | Exact topic tip, untouched main, one WIP child containing the loose file |
 | `a_changed_destination_keeps_the_checkout_and_never_promotes_a_snapshot` | An interrupted removal keeps the staged and working versions in separate commits. Retrying publishes only the original tip |
 | `a_moved_bot_preserves_a_refused_amendment_without_overwriting_topic` | A conflicting amendment survives at its exact hash in WIP |

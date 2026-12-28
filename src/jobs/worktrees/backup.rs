@@ -216,13 +216,31 @@ impl Tree {
 
     /// The WIP ref already contains the entire checkout. Offer only the
     /// committed prefix to the task branch, without rewriting its history.
-    pub(super) async fn publish_moved_tip(&self, saved: &str) -> Result<()> {
+    pub(super) async fn confirm_moved_save(&self, saved: &str, publish_topic: bool) -> Result<()> {
         check_destination(&self.repo).await?;
         ensure!(
             self.marker.backup_head.as_deref() == Some(saved),
             "checkout changed during save"
         );
+        if publish_topic {
+            self.publish_moved_tip(saved).await?;
+        }
+        ensure!(
+            self.source_head(&self.wip_ref()).await?.as_deref() == Some(saved),
+            "saved checkout changed during publication"
+        );
+        Ok(())
+    }
+
+    async fn publish_moved_tip(&self, saved: &str) -> Result<()> {
         let tip = revision(self.marker.before_snapshot.as_deref().unwrap_or(saved))?;
+        let main = self
+            .source_head("refs/heads/main")
+            .await?
+            .context("missing default branch")?;
+        if self.repo.ancestor(tip, &main).await? {
+            return Ok(());
+        }
         ensure!(
             self.repo.ancestor(tip, saved).await?,
             "saved checkout diverged from its original tip"
@@ -254,10 +272,6 @@ impl Tree {
             )
             .await?;
         }
-        ensure!(
-            self.source_head(&self.wip_ref()).await?.as_deref() == Some(saved),
-            "saved checkout changed during publication"
-        );
         Ok(())
     }
 

@@ -53,6 +53,21 @@ fn closed(row: &Value) -> bool {
         || detail(row).is_ok_and(|d| d["delete_requested"] == true)
 }
 
+fn permits_topic(row: &Value) -> bool {
+    ["task_closed", "prs_finished"]
+        .into_iter()
+        .all(|field| matches!(&row[field], Value::Null | Value::Bool(false)))
+}
+
+fn open_topic(row: &Value, fields: &Value) -> bool {
+    row["task_status"] == "open"
+        && row["bot_state"] != "archived"
+        && fields["left_behind"] != "archived"
+        && fields["delete_requested"] != true
+        && permits_topic(row)
+        && permits_topic(fields)
+}
+
 /// The link's newest record, if it still describes the same checkout.
 async fn reread(hub: &Hub, row: &Value, link: &str) -> Option<Value> {
     let answer = hub.get(LIST).await.ok()?;
@@ -72,6 +87,8 @@ fn same_request(current: &Value, row: &Value) -> bool {
         detail(row).is_ok_and(|prior| {
             destination(&now).is_ok()
                 && now["left_behind"] == prior["left_behind"]
+                && (!now["left_behind"].is_string()
+                    || open_topic(current, &now) == open_topic(row, &prior))
                 && now["cleanup_retry_generation"] == prior["cleanup_retry_generation"]
         })
     })
@@ -184,8 +201,12 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
             .await?;
         }
         Some("remove") if moved.is_some() || closed(row) => {
+            let relocation = moved.map(|destination| crate::jobs::Relocation {
+                destination,
+                publish_topic: permits_topic(action) && open_topic(row, &fields),
+            });
             let result = jobs
-                .close_checked(row, moved, async || unchanged(hub, row, link).await)
+                .close_checked(row, relocation, async || unchanged(hub, row, link).await)
                 .await?;
             ensure!(result["state"] == "removed", "checkout still present");
             hub.patch(path, &removed()).await?;

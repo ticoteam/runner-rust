@@ -44,16 +44,15 @@ impl Jobs {
     pub(crate) async fn close_checked(
         &self,
         input: &Value,
-        destination: Option<&str>,
+        relocation: Option<crate::jobs::Relocation<'_>>,
         still_closed: impl AsyncFn() -> bool,
     ) -> Result<Value> {
         let mut row = checkout_row(input)?;
         // Removal also reads the original detail, which was merged above.
         row["detail"] = Value::Null;
         let release = row["release"] == true;
-        let moved = destination.is_some();
-        let authorized = match destination {
-            Some(name) => !release && row["left_behind"] == name,
+        let authorized = match relocation {
+            Some(target) => !release && row["left_behind"] == target.destination,
             None => {
                 release == (row["task_closed"] == false)
                     && matches!(&row["left_behind"], Value::Null | Value::Bool(false))
@@ -91,7 +90,7 @@ impl Jobs {
                 tree.finish_creation().await?;
             }
         }
-        tree.remove_with(&row, moved, async |dir| {
+        tree.remove_with(&row, relocation, async |dir| {
             ensure!(still_closed().await, "task reopened");
             ensure!(
                 survey(dir, Place::Checkout)?.is_some(),
@@ -102,7 +101,7 @@ impl Jobs {
         .await?;
         // The checkout is already gone. Scratch that cannot be inspected
         // stays and must not turn the finished removal into a failure.
-        let swept = if !release && !moved && still_closed().await {
+        let swept = if !release && relocation.is_none() && still_closed().await {
             tree.clear_scratch(&self.root, &still_closed)
                 .await
                 .unwrap_or_default()
