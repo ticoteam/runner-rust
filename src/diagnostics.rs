@@ -1,10 +1,13 @@
-//! One-shot diagnostics over the temporary fixture. Nothing here starts
-//! a provider, prepares a checkout or creates a state directory.
+//! One-shot diagnostics over the temporary fixture. Only explicit worktree
+//! commands prepare checkouts.
+mod worktree;
+pub(super) use worktree::worktree;
+
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use runner_rust::{
     accounts::Accounts,
-    hub::{Hub, segment},
+    hub::{Hub, Refusal, segment},
     jobs, services,
     state::{
         Config,
@@ -19,7 +22,58 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
+    time::Duration,
 };
+
+/// A bounded retry budget per CLI request. POST attempts share an operation
+/// key and PATCH retries write the same proof to the same link.
+pub(super) struct CommandHub {
+    hub: Hub,
+    retries: u32,
+}
+
+impl CommandHub {
+    pub(super) fn new(origin: &str, retries: u32) -> Result<Self> {
+        Ok(Self {
+            hub: Hub::new(origin)?,
+            retries,
+        })
+    }
+
+    pub(super) async fn get(&self, path: &str) -> Result<Value> {
+        self.request(path, None, false).await
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request(path, Some(body), false).await
+    }
+
+    async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request(path, Some(body), true).await
+    }
+
+    async fn request(&self, path: &str, body: Option<&Value>, patch: bool) -> Result<Value> {
+        let key = uuid::Uuid::new_v4().to_string();
+        let mut attempt = 0;
+        loop {
+            let result = match body {
+                None => self.hub.get(path).await,
+                Some(value) if patch => self.hub.patch(path, value).await,
+                Some(value) => self.hub.post(path, value, &key).await,
+            };
+            let Err(error) = &result else {
+                return result;
+            };
+            if attempt == self.retries
+                || !error.downcast_ref::<Refusal>().is_some_and(Refusal::retry)
+            {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            attempt += 1;
+        }
+    }
+}
 
 pub fn runner_id(config: &Config) -> Result<&str> {
     segment(
@@ -31,7 +85,7 @@ pub fn runner_id(config: &Config) -> Result<&str> {
 
 pub async fn adopt(
     config: &Config,
-    hub: &Hub,
+    hub: &CommandHub,
     team: Option<&str>,
     bots: &[String],
 ) -> Result<Vec<String>> {
@@ -61,7 +115,7 @@ pub async fn adopt(
     let mut assigned = Vec::new();
     for (bot, generation) in selected {
         let body = json!({"bot":bot,"expected_generation":generation});
-        hub.post("runners/adopt", &body, "").await?;
+        hub.post("runners/adopt", &body).await?;
         assigned.push(bot.to_owned());
     }
     Ok(assigned)
@@ -88,7 +142,7 @@ fn repositories(config: &Config, reply: &Value) -> Vec<Value> {
         .collect()
 }
 
-pub async fn doctor(config: &Config, hub: &Hub) -> Result<(Value, bool)> {
+pub async fn doctor(config: &Config, hub: &CommandHub) -> Result<(Value, bool)> {
     let assignments = hub.get("runners/assignments").await?;
     let rows = assignments.get("assignments").unwrap_or(&assignments);
     let mut candidates = BTreeMap::new();

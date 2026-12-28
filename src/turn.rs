@@ -138,6 +138,41 @@ impl Worker {
         Ok(held)
     }
 
+    // Compact a known session without exposing the maintenance response as
+    // the user's reply. Account for any observed usage on the same hop.
+    async fn compact(
+        &mut self,
+        store: &Store,
+        id: &str,
+        meter: &mut crate::meter::Meter,
+    ) -> Result<()> {
+        let mut effects = self.prepare("/compact", store, id).await?;
+        loop {
+            for effect in effects {
+                match effect {
+                    Effect::Write(frame) => self.send(&frame).await?,
+                    Effect::Event(e) => match e["kind"].as_str() {
+                        Some("tokens") => meter.record(&e),
+                        Some("turn_completed") if e["status"] != "interrupted" => return Ok(()),
+                        Some("turn_completed" | "turn_failed") => {
+                            anyhow::bail!("compaction refused")
+                        }
+                        _ => (),
+                    },
+                    Effect::Close | Effect::Terminate => {
+                        anyhow::bail!("provider closed during compaction")
+                    }
+                }
+            }
+            let line = self
+                .output
+                .next_line()
+                .await?
+                .context("provider closed during compaction")?;
+            effects = self.line(store, id, &line);
+        }
+    }
+
     async fn apply(
         &mut self,
         effects: Vec<Effect>,
@@ -823,6 +858,48 @@ impl Engine {
             flight::fact(&self.store, id, "warm", json!(reused));
             flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
             let call = voice::Call::from_attempt(attempt);
+            report.meter.begin(&settings);
+            let mut compacted = false;
+            if call.is_none()
+                && settings["compact_first"] == true
+                && settings["thread_id"].is_string()
+                && attempt["message"]["refs"]["command"].is_null()
+                && matches!(
+                    settings["runtime"].as_str(),
+                    Some("codex" | "pi" | "claude" | "claude-code")
+                )
+            {
+                let result = tokio::select! {
+                    biased;
+                    _=control.wait_for(|v|*v!=Control::Run)=>None,
+                    result=tokio::time::timeout(Duration::from_secs(30),worker.compact(&self.store,id,&mut report.meter))=>Some(result),
+                };
+                match result {
+                    None => {
+                        stream.abort().await;
+                        return self.unstarted(id, &control).await;
+                    }
+                    Some(Ok(Ok(()))) => compacted = true,
+                    Some(_) if settings["require_existing_session"] == true => {
+                        report.error = json!("Continuation cannot be compacted safely");
+                        break;
+                    }
+                    Some(_) => {
+                        // Never send the current prompt to a provider which
+                        // may still be handling the maintenance request.
+                        drop(worker);
+                        plan.replace_after_compaction();
+                        settings.as_object_mut().unwrap().remove("thread_id");
+                        worker = Worker::launch(&home, folder, &settings, &relay)?;
+                        reused = false;
+                        flight::fact(&self.store, id, "warm", json!(false));
+                    }
+                }
+                if first && !admission.start.acquire(self, id, &mut control).await? {
+                    stream.abort().await;
+                    return self.unstarted(id, &control).await;
+                }
+            }
             let prompt = call
                 .as_ref()
                 .map_or_else(|| plan.prompt(attempt), |c| c.primer(worker.claude));
@@ -864,7 +941,6 @@ impl Engine {
                 undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
-            report.meter.begin(&settings);
             if let Some(call) = call {
                 call.run(
                     self,
@@ -918,6 +994,9 @@ impl Engine {
                 fallback = Some(settings["harness"].clone());
             }
             session = plan.session(reused);
+            if compacted && session["kind"] == "resumed" {
+                session["why"] = json!("compacted");
+            }
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
             if report.limit && (report.used_tool || has_text) {
                 source_continuation = plan.source(thread);

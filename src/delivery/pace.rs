@@ -99,7 +99,9 @@ impl Clock {
         }
         if q.len() >= LIMIT
             || q.iter().any(|p| {
-                !matches!(p.row.kind.as_str(), "delta" | "tokens") || (!shown && p.row.visible())
+                !matches!(p.row.kind.as_str(), "delta" | "tokens")
+                    || (!shown && p.row.visible())
+                    || (p.row.kind == "delta" && p.row.payload["voice_turn"].is_string())
             })
             || q.iter().map(|p| p.bytes).sum::<usize>() >= 65536
         {
@@ -130,6 +132,24 @@ impl Pending {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn later_voice_deltas_do_not_wait_for_the_adaptive_window() {
+        let mut clock = Meter::default().track();
+        let now = Instant::now();
+        clock.posted();
+        let mut queue = VecDeque::from([Pending::new(
+            Row {
+                seq: 2,
+                kind: "delta".into(),
+                payload: json!({"text":"next"}),
+            },
+            now,
+        )]);
+        assert!(clock.due(&queue, true, now) > now);
+        queue[0].row.payload["voice_turn"] = json!("question");
+        assert_eq!(clock.due(&queue, true, now), now);
+    }
 
     #[test]
     fn limits_latency_load_idle_and_urgent_deadlines() {

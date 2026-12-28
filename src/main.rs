@@ -4,8 +4,7 @@ mod diagnostics;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use runner_rust::{
-    hub::{Hub, Refusal, segment},
-    jobs::Jobs,
+    hub::{Refusal, segment},
     state::Config,
     supervisor, synthetic,
 };
@@ -54,7 +53,9 @@ enum Action {
         #[arg(long)]
         once: bool,
     },
+    /// Read the assignments and eligible bots from the loopback hub.
     Status,
+    /// Check synthetic repositories and runtime readiness without starting a turn.
     Doctor,
     Adopt {
         #[arg(long)]
@@ -84,6 +85,7 @@ enum Action {
         bot: Option<String>,
         action: Option<String>,
     },
+    /// Manage a task checkout in a private fixture and print one JSON result.
     Worktree {
         #[command(subcommand)]
         action: Tree,
@@ -122,16 +124,19 @@ enum Screen {
 }
 #[derive(Subcommand)]
 enum Tree {
+    /// Create a task checkout or verify its existing registration.
     Add {
         repo: String,
         #[arg(long)]
         task: Option<String>,
     },
+    /// Register a linked checkout in the fixture workspace.
     Attach {
         path: String,
         #[arg(long)]
         task: Option<String>,
     },
+    /// Retry an unfinished synthetic setup.
     Setup {
         repo: String,
         #[arg(long)]
@@ -218,6 +223,9 @@ async fn signal() {
 async fn dispatch(cli: Cli) -> Result<bool> {
     match &cli.command {
         Action::Enroll { .. } => bail!("enrollment disabled in the development runner"),
+        Action::Worktree { action } => {
+            return Ok(diagnostics::worktree(cli.config.as_deref(), action).await);
+        }
         Action::Flight {
             action: Flight::Summary { since, dir, json },
         } => {
@@ -237,7 +245,7 @@ async fn dispatch(cli: Cli) -> Result<bool> {
             .as_deref()
             .context("supply --config for a synthetic hub")?,
     )?;
-    let hub = Hub::new(&cfg.url)?;
+    let hub = diagnostics::CommandHub::new(&cfg.url, 1)?;
     let mut success = true;
     let result = match cli.command {
         Action::Run { once } => {
@@ -276,34 +284,10 @@ async fn dispatch(cli: Cli) -> Result<bool> {
             }
             report
         }
-        Action::Worktree { action } => {
-            let (op, repo, path, task) = match action {
-                Tree::Add { repo, task } => ("add", repo, None, task),
-                Tree::Setup { repo, task } => ("setup", repo, None, task),
-                Tree::Attach { path, task } => (
-                    "attach",
-                    cfg.integrations["repo"]
-                        .as_str()
-                        .context("missing synthetic repo")?
-                        .into(),
-                    Some(path),
-                    task,
-                ),
-            };
-            let jobs = Jobs::new(&cfg.store()?.0)?;
-            let mut row = json!({"repo":repo,"task_id":task,"path":path});
-            if let Some(files) = cfg.integrations["repositories"].get(&repo)
-                && files.is_object()
-            {
-                row["files"] = files.clone();
-                if op == "add" {
-                    jobs.worktree("seed", &row).await?;
-                    jobs.worktree("sync", &row).await?;
-                }
-            }
-            jobs.worktree(op, &row).await?
-        }
-        Action::Flight { .. } | Action::Enroll { .. } | Action::GitCredential { .. } => {
+        Action::Worktree { .. }
+        | Action::Flight { .. }
+        | Action::Enroll { .. }
+        | Action::GitCredential { .. } => {
             unreachable!()
         }
     };

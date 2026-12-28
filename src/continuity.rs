@@ -413,9 +413,18 @@ impl Plan {
         Some(saved)
     }
 
+    pub(crate) fn replace_after_compaction(&mut self) {
+        self.why = Some("compact_failed");
+        self.previous.prompt = PromptState::default();
+        self.previous.thread = None;
+    }
+
     pub fn prompt(&self, attempt: &Value) -> String {
         let mut input = attempt.clone();
-        let replacement = matches!(self.why, Some("not_found" | "resume_failed"));
+        let replacement = matches!(
+            self.why,
+            Some("not_found" | "resume_failed" | "compact_failed")
+        );
         if replacement && self.previous.thread.is_none() && input["moved_history"].is_array() {
             input["history"] = input["moved_history"].take();
         }
@@ -470,7 +479,9 @@ impl Plan {
             );
         }
         if replacement {
-            let reason = if self.why == Some("not_found") {
+            let reason = if self.why == Some("compact_failed") {
+                "The previous session could not be compacted."
+            } else if self.why == Some("not_found") {
                 "The prior transcript is unavailable here."
             } else {
                 "The provider could not resume the prior transcript."

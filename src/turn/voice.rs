@@ -172,7 +172,8 @@ impl Conversation<'_> {
             // A slow hub read must not stall the provider pipe. Only the ready
             // phase admits a new question, even if a busy poll finishes late.
             tokio::select! {
-                _ = control.wait_for(|v| *v != Control::Run) => {
+                // Drop the watch read guard before cancelling the child.
+                _ = async { let _=control.wait_for(|v| *v != Control::Run).await; } => {
                     let _ = self.cancel(worker).await;
                     return Ok(());
                 }
@@ -376,20 +377,30 @@ mod tests {
         assert!(codex.contains("one or two short spoken sentences"));
         assert!(codex.ends_with("Context\n\nHeader\n\nWarm up"));
         attempt["message"]["body"] = json!("Warm up");
-        assert_eq!(Call::from_attempt(&attempt).unwrap().primer(true), "Header\n\nWarm up");
+        assert_eq!(
+            Call::from_attempt(&attempt).unwrap().primer(true),
+            "Header\n\nWarm up"
+        );
         attempt["message"]["sender_id"] = json!("participant");
         assert!(Call::from_attempt(&attempt).is_none());
 
         let stamp = format!("{:x}", Sha256::digest(b"agenda"));
         let mut transcript = Voice::with_stamp(Some(&stamp));
-        assert_eq!(transcript.question("a", "ask", "agenda")?, "Participant utterance:\nask");
+        assert_eq!(
+            transcript.question("a", "ask", "agenda")?,
+            "Participant utterance:\nask"
+        );
         transcript.delta("a", "First.")?;
         assert!(transcript.needs_space());
         transcript.delta("a", " ")?;
         assert!(!transcript.needs_space());
         transcript.delta("a", "Second.")?;
         assert_eq!(transcript.answer("a", "Second.")?, "First. Second.");
-        assert!(transcript.question("b", "ask", "updated")?.contains("updated"));
+        assert!(
+            transcript
+                .question("b", "ask", "updated")?
+                .contains("updated")
+        );
         Ok(())
     }
 

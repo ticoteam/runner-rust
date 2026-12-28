@@ -1,1 +1,1 @@
-Check synthetic usage metering, voice interruptions and deferred checkout reservations.
+Recheck cancellation across Tokio select, usage, CLI and voice rendering.

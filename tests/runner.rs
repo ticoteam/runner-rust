@@ -940,3 +940,39 @@ async fn automatic_pi_compaction_restores_notes_and_invalidates_the_next_short_p
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn oversized_prompt_recovery_compacts_once_or_replaces_the_provider() -> Result<()> {
+    for (case, kind, why) in [
+        ("compact-check", "resumed", "compacted"),
+        ("compact-refusal", "new", "compact_failed"),
+    ] {
+        let mut rows = Vec::new();
+        for id in ["initial", "retry-prompt", "normal"] {
+            let mut row = attempt(id, "pi", case);
+            row["lane"] = json!("main");
+            if id == "retry-prompt" {
+                row["message"]["body"] = json!("must compact first");
+                row["config"]["compact_first"] = json!(true);
+            }
+            rows.push(row);
+        }
+        let f = Fixture::new(rows).await?;
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        let result = &h.saved["complete:retry-prompt"];
+        assert_eq!(result["session"]["kind"], kind);
+        assert_eq!(result["session"]["why"], why);
+        assert_eq!(result["text"], "Synthetic reply");
+        assert_eq!(result["timings"]["warm"], case == "compact-check");
+        assert_eq!(h.saved["complete:normal"]["session"]["kind"], "resumed");
+        assert_eq!(h.saved["complete:normal"]["outcome"], "completed");
+        assert_eq!(h.starts.len(), 3);
+        assert!(
+            !h.events["retry-prompt"]
+                .iter()
+                .any(|event| event.to_string().contains("Synthetic summary"))
+        );
+    }
+    Ok(())
+}

@@ -9,6 +9,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut thread = Uuid::new_v4().to_string();
     let mut turn = String::new();
     let mut pi_round = 0;
+    let mut compacted = false;
     let mut pause_first = case == "hang-first";
     let mut followup: Option<String> = None;
     let mut pending = Value::Null;
@@ -250,6 +251,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"cancelled"}}))?
             }
             ("pi", "compact") => {
+                if case == "compact-refusal" {
+                    send(
+                        json!({"type":"response","command":"compact","id":id,"success":false,"error":"synthetic refusal"}),
+                    )?;
+                    continue;
+                }
+                compacted = true;
                 send(json!({"type":"response","command":"compact","id":id,"success":true}))?;
                 send(
                     json!({"type":"compaction_end","reason":"manual","result":{"summary":"Synthetic summary"}}),
@@ -262,6 +270,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"type":"response","command":method,"id":id,"success":true}))?;
                 if case == "hang" && method == "prompt" {
                     continue;
+                }
+                if case == "compact-check" && method == "prompt" {
+                    let input = frame["message"].as_str().unwrap_or_default();
+                    anyhow::ensure!(
+                        std::mem::take(&mut compacted) == input.contains("must compact first"),
+                        "unexpected compaction order"
+                    );
                 }
                 if case == "restore-notes" && method != "abort" {
                     let has_note = frame["message"]
