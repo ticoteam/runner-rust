@@ -23,7 +23,9 @@ assert __debug__ and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
 assert sys.platform == "linux" and platform.machine() == "x86_64"
 here = Path(__file__).resolve().parent
 peer = here / "pi.py"
-lang, size, turn, binary, source = sys.argv[1:]
+lang, size, turn, binary, source, scenario = sys.argv[1:]
+assert scenario in ("text", "tools", "lost")
+with_tools = scenario != "text"
 size = int(size)
 assert size in (1, 10, 30)
 binary, source = Path(binary).resolve(), Path(source).resolve()
@@ -36,7 +38,7 @@ def percentile(values, p=95):
     return round(sorted(values)[math.ceil(len(values)*p/100)-1], 3)
 
 
-def traffic(h, path, data, seen):
+def traffic(h, path, data, seen, raw, key):
     if path == "runners/heartbeat":
         return dict(turns_at_once=size, start_places=True)
     if path == "jobs/claim":
@@ -65,14 +67,39 @@ def traffic(h, path, data, seen):
     if op == "events":
         assert aid in h.started and aid not in h.completed
         h.uploads += 1
-        for row in data["events"]:
+        batch = data["events"]
+        assert batch and key == f"events:{aid}:{batch[0]['seq']}:{batch[-1]['seq']}", "range key"
+        dropped = h.pending.pop(aid, None)
+        if dropped is not None:
+            sent, original_key, body, rows = dropped
+            # Compare the entire recorded prefix even if later rows were added.
+            assert batch[:len(rows)] == rows, "retry changed an earlier event"
+            if key == original_key:
+                assert body == raw, "same key changed bytes"
+                h.identical += 1
+            else:
+                assert len(batch) > len(rows), "changed range without extending it"
+            h.retry_ms.append((seen - sent) / 1e6)
+            batch = batch[len(rows):]
+        for row in batch:
             h.seq[aid] += 1
             assert row["seq"] == h.seq[aid], "event order"
             h.kinds[row["kind"]] += 1
             if row["kind"] == "delta":
-                h.parts[aid].append((row["payload"]["text"], seen))
+                text = row["payload"]["text"]
+                h.parts[aid].append((text, seen))
+                h.length[aid] += len(text)
+            elif row["kind"] == "tool":
+                p = row["payload"]
+                h.tools[aid].append((h.length[aid], p.get("name"), p.get("tool"), p.get("phase"), seen))
+        # Store the first batch containing a tool, then close without replying.
+        if scenario == "lost" and aid not in h.dropped and h.tools[aid]:
+            h.dropped.add(aid)
+            h.pending[aid] = (seen, key, raw, batch)
+            return None
         return dict(ack_seq=h.seq[aid], historical=False)
     assert op == "complete" and aid not in h.completed
+    assert aid not in h.pending, "completed before replay"
     assert data["last_seq"] == h.seq[aid] and data["outcome"] == "completed", "turn outcome"
     assert data["text"] == expected[aid], "final text"
     h.completed[aid] = seen
@@ -124,7 +151,8 @@ class HTTP(BaseHTTPRequestHandler):
     def do_POST(self):
         h = self.server
         try:
-            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            data = json.loads(raw)
             seen = ns()
             if self.path == "/fixture/ready":
                 with h.guard:
@@ -135,7 +163,7 @@ class HTTP(BaseHTTPRequestHandler):
                         h.ready_at = seen
                         h.ready.set()
                 assert h.release.wait(75)
-                self.reply(dict(start=h.start))
+                self.reply(dict(start=h.start, tools=with_tools))
                 return
             if self.path == "/fixture/emitted":
                 with h.guard:
@@ -148,7 +176,10 @@ class HTTP(BaseHTTPRequestHandler):
             path = self.path.split("?")[0].removeprefix("/api/v2/")
             with h.guard:
                 h.routes[path.split("/")[-1]] += 1
-                reply = traffic(h, path, data, seen)
+                reply = traffic(h, path, data, seen, raw, self.headers.get("Idempotency-Key"))
+            if reply is None:
+                self.close_connection = True
+                return
             self.reply(reply)
             if path.endswith("/complete") and len(h.completed) == size:
                 h.done.set()
@@ -171,6 +202,8 @@ def hub():
         h.sent = h.uploads = 0
         h.error, h.pids, h.emitted, h.completed = "", {}, {}, {}
         h.parts = {aid: [] for aid in ids}
+        h.length, h.tools = Counter(), {aid: [] for aid in ids}
+        h.dropped, h.pending, h.identical, h.retry_ms = set(), {}, 0, []
         thread = Thread(target=h.serve_forever, args=(.02,))
         thread.start()
         try:
@@ -235,6 +268,8 @@ def command(root, url):
 
 def check(h):
     assert h.sent == len(h.started) == len(h.completed) == len(h.emitted) == size
+    assert not h.pending and len(h.dropped) == len(h.retry_ms) == (size if scenario=="lost" else 0)
+    control_ms = []
     emitted, scheduled, lateness, first, first_due, last, tails = [], [], [], [], [], [], []
     for aid in ids:
         received = h.parts[aid]
@@ -242,6 +277,14 @@ def check(h):
         sends = h.emitted[aid]["stamps"]
         # Assign each original fragment the first instant its entire text arrived.
         width = len(expected[aid])//2000
+        controls = h.emitted[aid]["controls"]
+        expected_tools = [(i*width, f"read_{i}", f"read_{i}", "tool_execution_"+phase)
+                          for i in (400,800,1200,1600) for phase in ("start","end")] if with_tools else []
+        assert len(controls) == len(h.tools[aid]) == len(expected_tools), "tool count"
+        for sent, observed, want in zip(controls, h.tools[aid], expected_tools, strict=True):
+            assert observed[:-1] == want, ("tool boundary", aid, observed[:-1], want)
+            assert observed[-1] >= sent
+            control_ms.append((observed[-1]-sent)/1e6)
         times = []
         offset = 0
         for text, at in received:
@@ -258,7 +301,11 @@ def check(h):
         first_due.append((times[0]-h.start)/1e6)
         last.append((times[-1]-sends[-1])/1e6)
         tails.append((h.completed[aid]-sends[-1])/1e6)
-    return dict(verified=True, fragments=len(emitted), event_types=dict(h.kinds),
+    return dict(verified=True, scenario=scenario, fragments=len(emitted), event_types=dict(h.kinds),
+                tool_frames=len(control_ms), tool_p95_ms=percentile(control_ms) if control_ms else None,
+                lost_acks=len(h.dropped), identical_replays=h.identical,
+                extended_replays=len(h.dropped)-h.identical,
+                retry_p95_ms=percentile(h.retry_ms) if h.retry_ms else None,
                 uploads=h.uploads, requests=dict(h.routes), first_p95_ms=percentile(first),
                 first_due_p95_ms=percentile(first_due), final_delta_p95_ms=percentile(last),
                 tail_to_complete_p95_ms=percentile(tails), due_p95_ms=percentile(scheduled),
@@ -308,7 +355,7 @@ def trial(root,h):
         result.update(check(h))
         return result
     except BaseException:
-        print("Failure",lang,size,"exit",p.poll(),"sent",h.sent,"started",len(h.started),
+        print("Failure",lang,size,scenario,"exit",p.poll(),"sent",h.sent,"started",len(h.started),
               "peers",len(h.pids),"emitted",len(h.emitted),"completed",len(h.completed),
               "routes",dict(h.routes),"kinds",dict(h.kinds),flush=True)
         if p.poll() is None:

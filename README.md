@@ -2,7 +2,17 @@
 
 This branch contains the shared workload for the three independent Tico runner rewrites. It uses disposable workspaces, loopback HTTP and a synthetic Python Pi peer. All builds and trials run on GitHub-hosted Ubuntu 24.04 x64.
 
-## Reproduce the study
+## Development check with tool events and a lost receipt
+
+The current pilot pins Rust [89ceefc](https://github.com/ticoteam/runner-rust/tree/89ceefc84c17dd908f444feb46dcc50cbea43b1c) and Blood [05318ae](https://github.com/ticoteam/runner-blood/tree/05318ae520a95f45fcc2d8c72499b44e6f3fa1bc). It exercises three scenarios with 1, 10 and 30 actual Pi peer processes per build. Each trial gets a fresh directory and loopback hub.
+
+1. Deliver 2,000 text fragments per turn at 10 ms intervals.
+2. Repeat with tool start and end frames after fragments 400, 800, 1,200 and 1,600. Check both tool name fields, phase and precise position in the text, including across joined fragments.
+3. Repeat the second scenario, storing the first batch with a tool per turn and closing the HTTP connection before replying. Require the next upload to replay the stored prefix. The same range key must retain the exact request bytes. Count extensions with new keys separately. Only new rows enter the logical stream. Verify all text, final replies, sequence numbers, and exactly one start and completion per turn.
+
+Tool latency runs from the peer's monotonic timestamp just before writing the frame to the first parsed upload containing the event. Retry time starts at that original receipt and ends when the hub parses the retry. A lost receipt is deliberately injected once for each turn in scenario 3. These runs test correctness under a specific schedule. A single pilot does not establish a performance ranking.
+
+## Reproduce the earlier text study
 
 The [three-way workflow](https://github.com/ticoteam/runner-rattle/blob/1ec8f6a/.github/workflows/common-pi.yml) lives with the checked Rattle toolchain cache. Maintainers can rerun the [balanced study](https://github.com/ticoteam/runner-rattle/actions/runs/52364548417) on its trusted revision while the pinned compiler cache is available. The [bootstrap workflow](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220) documents how the compiler was produced. The workflow verifies its digest before building the optimized application. The [two-way pilot workflow](.github/workflows/common-pi.yml) exercises Rust and Blood independently of the compiler cache.
 

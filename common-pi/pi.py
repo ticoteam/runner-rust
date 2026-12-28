@@ -34,17 +34,24 @@ def main():
         aid, port = match[1], int(match[2])
         assert 1024 <= port <= 65535
         send(type="response", command="prompt", id=req.get("id"), success=True)
-        start = report(port, "ready", dict(aid=aid, pid=os.getpid()))["start"]
+        config = report(port, "ready", dict(aid=aid, pid=os.getpid()))
+        start = config["start"]
         chunks = [f"{aid}/{i:04d}." for i in range(2000)]
-        stamps = []
+        stamps, controls = [], []
         for i, text in enumerate(chunks):
             wait = start + i * 10_000_000 - time.monotonic_ns()
             if wait > 0:
                 time.sleep(wait / 1e9)
+            if config["tools"] and i in (400, 800, 1200, 1600):
+                for phase in ("start", "end"):
+                    controls.append(time.monotonic_ns())
+                    send(type="tool_execution_" + phase, toolName=f"read_{i}",
+                         toolCallId=f"{aid}-{i}")
             stamps.append(time.monotonic_ns())
             send(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=text))
         used = resource.getrusage(resource.RUSAGE_SELF)
-        report(port, "emitted", dict(aid=aid, stamps=stamps, cpu_s=used.ru_utime + used.ru_stime))
+        report(port, "emitted", dict(aid=aid, stamps=stamps, controls=controls,
+                                     cpu_s=used.ru_utime + used.ru_stime))
         send(type="message_end", message=dict(role="assistant", stopReason="stop",
              content=[dict(type="text", text="".join(chunks))]))
         send(type="agent_end")
