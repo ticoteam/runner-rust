@@ -111,12 +111,24 @@ impl Config {
     }
 }
 
-/// The supervisor owns the lock for its lifetime. A concurrent child spawn
-/// can inherit the same file description until exec, even with CLOEXEC.
+/// A concurrent child spawn can inherit the same file description until
+/// exec, even with CLOEXEC. End the lock when its owner leaves scope.
 #[derive(Debug)]
-pub struct RunnerLock(File);
+pub struct FileLock(File);
 
-impl Drop for RunnerLock {
+impl FileLock {
+    pub(crate) fn acquire(file: File) -> Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn duplicate(&self) -> Result<File> {
+        Ok(self.0.try_clone()?)
+    }
+}
+
+impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
@@ -125,12 +137,11 @@ impl Drop for RunnerLock {
 #[derive(Clone)]
 pub struct Store(pub PathBuf);
 impl Store {
-    pub fn acquire(&self) -> Result<RunnerLock> {
+    pub fn acquire(&self) -> Result<FileLock> {
         let path = self.0.join("running");
         ensure!(!path.is_symlink());
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.try_lock().context("another runner owns this state")?;
-        Ok(RunnerLock(file))
+        FileLock::acquire(file).context("another runner owns this state")
     }
     pub fn pending(&self, id: &str) -> Result<PathBuf> {
         Ok(self
@@ -197,7 +208,7 @@ mod ownership {
         let dir = tempfile::tempdir()?;
         let store = Store(dir.path().to_owned());
         let owner = store.acquire()?;
-        let inherited = owner.0.try_clone()?;
+        let inherited = owner.duplicate()?;
         assert!(store.acquire().is_err());
         drop(owner);
         let successor = store.acquire()?;

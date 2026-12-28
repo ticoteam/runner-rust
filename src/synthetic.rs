@@ -242,6 +242,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     );
                     anyhow::ensure!(body.ends_with("reply"));
                 }
+                if case == "codex-effort" {
+                    let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
+                    let expected = if prompt.ends_with("Expect xhigh") {
+                        "xhigh"
+                    } else {
+                        anyhow::ensure!(prompt.ends_with("Expect high"));
+                        "high"
+                    };
+                    anyhow::ensure!(p["effort"] == expected, "unexpected reasoning effort");
+                }
                 if case == "named-assistant" {
                     let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
                     anyhow::ensure!(

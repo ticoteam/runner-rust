@@ -1,6 +1,6 @@
 //! Restore and release a task's checkout through the supervisor's heartbeat.
 //! The hub is a loopback fixture and every repository is disposable.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -328,14 +328,25 @@ async fn a_refused_restore_report_is_sent_again_without_moving_the_checkout() ->
     Ok(())
 }
 
+// A measurement job suppresses raw error chains. Keep this outer context
+// limited to the operation and the caller's line in this fixture.
+#[track_caller]
+fn step<T, E>(label: &'static str, result: std::result::Result<T, E>) -> Result<T>
+where
+    std::result::Result<T, E>: Context<T, E>,
+{
+    let line = std::panic::Location::caller().line();
+    result.with_context(|| format!("managed restore {label} at tests/managed_restore.rs:{line}"))
+}
+
 #[tokio::test]
 async fn a_restore_defers_even_a_failing_setup_until_prepare() -> Result<()> {
     let mut row = link("removed", json!({}));
     row["setup_command"] = json!("false");
-    let (f, head) = Fixture::removed(row).await?;
-    fs::create_dir_all(&f.tree)?;
-    fs::write(f.tree.join("run.log"), "kept")?;
-    f.run(action("restore")).await?;
+    let (f, head) = step("fixture", Fixture::removed(row).await)?;
+    step("create", fs::create_dir_all(&f.tree))?;
+    step("write", fs::write(f.tree.join("run.log"), "kept"))?;
+    step("restore", f.run(action("restore")).await)?;
     let reports = f.accepted();
     assert_eq!(phases(&reports), ["checkout_ready"]);
     assert_eq!(reports[0]["state"], "pending");
@@ -346,7 +357,7 @@ async fn a_restore_defers_even_a_failing_setup_until_prepare() -> Result<()> {
     );
 
     f.hub.lock().unwrap().links[0]["setup_command"] = json!("cat tracked");
-    f.run(action("prepare")).await?;
+    step("prepare", f.run(action("prepare")).await)?;
     assert_eq!(
         phases(&f.accepted()),
         ["checkout_ready", "setup_running", "ready"]

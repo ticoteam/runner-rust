@@ -64,15 +64,7 @@ pub(super) fn directory(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(super) struct ResourceLock(File);
-
-impl Drop for ResourceLock {
-    fn drop(&mut self) {
-        // Another task may be between fork and exec, still holding a copy
-        // of the descriptor. Release explicitly at the end of this scope.
-        let _ = self.0.unlock();
-    }
-}
+pub(super) use crate::state::FileLock as ResourceLock;
 
 pub(super) fn lock(root: &Path, resource: &str) -> Result<ResourceLock> {
     let dir = directory(root, "locks")?;
@@ -85,8 +77,7 @@ pub(super) fn lock(root: &Path, resource: &str) -> Result<ResourceLock> {
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(inside(&dir, &name)?)?;
-    file.try_lock().context("resource busy")?;
-    Ok(ResourceLock(file))
+    ResourceLock::acquire(file).context("resource busy")
 }
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {

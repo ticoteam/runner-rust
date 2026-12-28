@@ -37,7 +37,6 @@ struct Data {
     finish_workspace: Option<std::path::PathBuf>,
     stopped_capture: Option<Value>,
     codex_methods: BTreeMap<String, Vec<String>>,
-    codex_efforts: BTreeMap<String, Vec<String>>,
     slow_input_posts: usize,
     input_timed_out: bool,
     delta_during_poll: bool,
@@ -387,14 +386,6 @@ async fn route(
                         return None;
                     }
                     let method = row["frame"]["method"].as_str()?;
-                    if method == "turn/start"
-                        && let Some(effort) = row["frame"]["params"]["effort"].as_str()
-                    {
-                        hub.codex_efforts
-                            .entry(id.to_string())
-                            .or_default()
-                            .push(effort.to_owned());
-                    }
                     matches!(method, "thread/start" | "thread/resume" | "turn/start")
                         .then(|| method.to_owned())
                 })
@@ -1116,9 +1107,11 @@ async fn a_kept_codex_reuses_the_process_only_for_the_same_effective_effort() ->
         ("effort", "effort", "xhigh"),
         ("effort", "reasoning_effort", "high"),
     ] {
-        let mut first = attempt("initial", "codex", "ok");
+        let mut first = attempt("initial", "codex", "codex-effort");
         first["config"]["capture_stream"] = json!("on");
+        first["message"]["body"] = json!("Expect high");
         let mut next = first.clone();
+        next["message"]["body"] = json!(format!("Expect {after}"));
         first["config"][first_key] = json!("high");
         next["id"] = json!("subsequent");
         next["message"]["id"] = json!("second");
@@ -1131,8 +1124,8 @@ async fn a_kept_codex_reuses_the_process_only_for_the_same_effective_effort() ->
 
         let hub = f.hub.lock().unwrap();
         assert_eq!(hub.completed, ["initial", "subsequent"]);
-        assert_eq!(hub.codex_efforts["initial"], ["high"]);
-        assert_eq!(hub.codex_efforts["subsequent"], [after]);
+        // The child checks the raw request. Capture deliberately omits effort.
+        assert_eq!(hub.saved["complete:initial"]["outcome"], "completed");
         assert!(hub.start_bodies[0]["thread_id"].is_string());
         assert_eq!(
             hub.start_bodies[0]["thread_id"],

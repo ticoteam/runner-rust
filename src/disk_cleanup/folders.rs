@@ -5,6 +5,7 @@ use super::{
     inventory::{closed, detail, flag},
     safety::{directory, overlaps, relative},
 };
+use crate::state::FileLock;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -71,7 +72,7 @@ pub(super) fn eligible(snap: &Snapshot, dir: &Path) -> bool {
     folder(snap, dir).is_some_and(|f| f.state == State::Closed)
 }
 
-fn try_lock(path: &Path) -> Option<File> {
+fn try_lock(path: &Path) -> Option<FileLock> {
     match path.symlink_metadata() {
         Ok(meta) if !meta.is_file() => return None,
         Err(e) if e.kind() != ErrorKind::NotFound => return None,
@@ -96,8 +97,7 @@ fn try_lock(path: &Path) -> Option<File> {
             return None;
         }
     }
-    file.try_lock().ok()?;
-    Some(file)
+    FileLock::acquire(file).ok()
 }
 
 /// Keep all CLI locks through the final scan and removal. A failed acquisition
@@ -107,7 +107,7 @@ pub(super) fn hold(
     dir: &Path,
     planned: &Snapshot,
     live: &Snapshot,
-) -> Result<Vec<File>, &'static str> {
+) -> Result<Vec<FileLock>, &'static str> {
     let before = folder(planned, dir).ok_or("changed")?;
     let now = folder(live, dir).ok_or("changed")?;
     if before.links != now.links {
@@ -149,6 +149,28 @@ pub(super) fn hold(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn successive_caches_can_take_the_same_lock_during_a_child_launch() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = Path::new("workspace/tasks/done");
+        fs::create_dir_all(root.path().join(dir))?;
+        let mut snap = Snapshot::default();
+        snap.worktrees.push(json!({
+            "owner":"bot:dev", "task_id":"done", "task_status":"done", "path":"tasks/done/app"
+        }));
+        let take = || hold(root.path(), dir, &snap, &snap);
+        let first = take().unwrap();
+        let inherited = first[0].duplicate()?;
+        assert_eq!(take().unwrap_err(), "in_use");
+        drop(first);
+        let second = take().unwrap();
+        drop(inherited);
+        assert_eq!(take().unwrap_err(), "in_use");
+        drop(second);
+        assert!(take().is_ok());
+        Ok(())
+    }
 
     #[test]
     fn strongest_retention_reason_wins_in_any_row_order() {
