@@ -144,6 +144,10 @@ impl Marker {
 
 impl Jobs {
     pub fn heartbeat_worktrees(&self) -> Vec<Value> {
+        self.registered().iter().map(Marker::heartbeat).collect()
+    }
+
+    pub(super) fn registered(&self) -> Vec<Marker> {
         let Ok(links) = inside(&self.root, "links") else {
             return vec![];
         };
@@ -166,7 +170,7 @@ impl Jobs {
                 && marker.reportable()
                 && path.file_stem().and_then(|s| s.to_str()) == Some(marker.link_id.as_str())
             {
-                reports.insert(marker.link_id.clone(), marker.heartbeat());
+                reports.insert(marker.link_id.clone(), marker);
             }
         }
         reports.into_values().collect()

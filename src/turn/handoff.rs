@@ -14,6 +14,7 @@ pub(super) struct Features {
     pub source: bool,
     pub capacity: bool,
     pub run_failure: bool,
+    pub run_pushes: bool,
     pub limit_resets_at: bool,
 }
 

@@ -751,6 +751,7 @@ impl Engine {
             source: flags["source_continue"] == true,
             capacity: flags["capacity_continue"] == true,
             run_failure: flags["run_failure"] == true,
+            run_pushes: flags["run_pushes"] == true,
             limit_resets_at: flags["limit_resets_at"] == true,
         };
     }
@@ -1185,6 +1186,7 @@ impl Engine {
         places: bool,
         gate: Gate,
     ) -> Result<()> {
+        let begun = chrono::Utc::now().timestamp();
         let mut control = authority.signal.subscribe();
         let grant = match grant::bind(attempt) {
             Ok(None) => None,
@@ -1237,6 +1239,7 @@ impl Engine {
         let mut first = true;
         let mut requirement = None;
         let mut acknowledged = false;
+        let mut had_provider = false;
         let capture = capture::Capture::new(&attempt["config"]);
         let routes = self.accounts.routes(attempt)?;
         let mut providers = routes.providers;
@@ -1900,6 +1903,7 @@ impl Engine {
                     break;
                 }
             }
+            had_provider = true;
             if cut && reused && settings["synthetic_case"] == "exit-after-start" {
                 worker.child.kill().await?;
             }
@@ -2217,6 +2221,31 @@ impl Engine {
         let usage = std::mem::take(&mut report.meter).finish(*self.usage_features.lock().unwrap());
         let completion_flags = *self.threads.lock().unwrap();
         let mut body = report.completion(completion_flags);
+        if had_provider
+            && completion_flags.run_pushes
+            && attempt["task"]["id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && let Ok(jobs) = crate::jobs::Jobs::new(&self.store.0)
+        {
+            // Save this observation with the result. Delivery retries must
+            // not rescan the refs or read the next turn's desired flags.
+            let listed =
+                tokio::time::timeout(Duration::from_secs(2), self.hub.get("runners/me/worktrees"))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+            if let Ok(pushes) = tokio::time::timeout(
+                Duration::from_secs(5),
+                jobs.task_pushes(attempt, &listed, begun),
+            )
+            .await
+                && !pushes.is_empty()
+            {
+                body["pushes"] = Value::Array(pushes);
+            }
+        }
         if let Some(problem) = burst_problem {
             body["burst_checkout"] = json!(problem);
             body["outcome"] = json!("interrupted");

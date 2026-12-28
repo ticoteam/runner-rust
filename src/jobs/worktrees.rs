@@ -21,6 +21,7 @@ mod kept;
 mod late;
 mod lifecycle;
 mod memory;
+mod pushes;
 mod report;
 mod restore;
 mod retired;

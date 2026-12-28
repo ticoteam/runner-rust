@@ -8,6 +8,8 @@ The [CLI checks](docs/cli_parity.md) cover registration and diagnostics. The tur
 
 See the [heartbeat capability ledger](docs/capabilities.md) for offer order, rollback and managed behavior. The [late-edit checks](docs/late_checkout.md) distinguish a disposable linked Git checkout from [simulated disk cleanup](docs/disk_cleanup.md).
 
+Recent investigations cover [managed Pi receipt loss](docs/tool_retry.md), [task push attribution](docs/task_pushes.md) and [the release profile trial](docs/results/release-pair.md). See the [development log](docs/development.md) for verification status by revision.
+
 ## Follow a turn
 
 1. [The supervisor](src/supervisor.rs) advertises readiness, listens for events, negotiates server capabilities, and retries an unanswered claim with its original key and body. The [admission controller](src/admission.rs) separates reserved work from local execution capacity.

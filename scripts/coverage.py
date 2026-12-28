@@ -2950,6 +2950,18 @@ relate("keeper", "tests/kept_sessions", "pruned_sessions_block_only_their_own_la
 relate("keeper", "tests/kept_sessions", "failed_resume_and_expiry_cannot_skip_their_own_stop",
        "a_thread_taken_while_its_session_is_stopped_off_its_path_waits_until_it_has_gone")
 
+relate("keeper", "tests/kept_sessions", "release_and_cold_replacement_block_another_take_until_exit",
+       "release_and_cold_fallback_take_block_concurrent_take_until_stop_finishes")
+relate("keeper", "src/turn/process", "a_late_owned_child_is_still_reaped_after_the_report",
+       "what_a_session_holds_goes_once_it_is_released_and_a_stuck_one_is_dropped")
+
+relate("gittests", "tests/backup_parity", "task_pushes_ignore_siblings_and_fetches",
+       "a_turn_counts_only_its_own_tasks_pushes")
+supplement("gittests", "tests/backup_parity", "task_pushes_require_matching_owner_task_and_registration",
+           "a_turn_counts_only_its_own_tasks_pushes")
+supplement("gittests", "tests/live_features", "pushes_enabled_during_output_are_frozen_before_the_lost_receipt",
+           "a_turn_counts_only_its_own_tasks_pushes")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

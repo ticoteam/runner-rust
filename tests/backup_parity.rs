@@ -703,3 +703,138 @@ async fn closed_task_on_its_own_machine_refuses_ignored_files() -> Result<()> {
     assert_eq!(at.copied()?, copied);
     Ok(())
 }
+
+fn task_link(at: &Checkout) -> Value {
+    let task = at.row["task_id"].as_str().unwrap();
+    json!({"repo":at.row["repo"], "task_id":task, "link_id":at.link,
+        "owner":"bot:ops","branch":"topic","path":format!("tasks/{task}")})
+}
+
+fn publish_topic(at: &Checkout, title: &str) -> Result<()> {
+    git(&at.tree, &["commit", "-q", "--allow-empty", "-m", title])?;
+    git(&at.tree, &["push", "-q", "origin", "HEAD:refs/heads/topic"])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_pushes_ignore_siblings_and_fetches() -> Result<()> {
+    let rig = Rig::new()?;
+    let at = rig.checkout("mine").await?;
+    let link = task_link(&at);
+    let attempt = json!({"task":{"id":"mine"},"bot":"ops","worktrees":[link,link]});
+    let listed = json!({"worktrees":[link]});
+    let since = chrono::Utc::now().timestamp();
+    let pushes = |from| rig.jobs.task_pushes(&attempt, &listed, from);
+    assert!(pushes(since).await.is_empty());
+
+    let sibling = at.tree.with_file_name("sibling");
+    git(
+        &at.tree,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sibling",
+            sibling.to_str().context("path")?,
+            "HEAD",
+        ],
+    )?;
+    git(
+        &sibling,
+        &["commit", "-q", "--allow-empty", "-m", "sibling work"],
+    )?;
+    let sibling_head = git(&sibling, &["rev-parse", "HEAD"])?;
+    for branch in ["sibling", "main"] {
+        git(
+            &sibling,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+        )?;
+        assert_eq!(
+            git(
+                &at.tree,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/remotes/origin/{branch}")
+                ]
+            )?,
+            sibling_head
+        );
+        assert!(pushes(since).await.is_empty());
+    }
+
+    let remote = git(&at.tree, &["remote", "get-url", "origin"])?;
+    let other = rig.root.path().join("peer");
+    git(
+        rig.root.path(),
+        &[
+            "clone",
+            "-q",
+            "--branch",
+            "main",
+            &remote,
+            other.to_str().context("path")?,
+        ],
+    )?;
+    git(
+        &other,
+        &["commit", "-q", "--allow-empty", "-m", "other computer"],
+    )?;
+    git(&other, &["push", "-q", "origin", "HEAD:refs/heads/topic"])?;
+    git(&at.tree, &["fetch", "-q", "origin"])?;
+    let tracking = "refs/remotes/origin/topic";
+    assert_eq!(
+        git(&at.tree, &["rev-parse", tracking])?,
+        git(&other, &["rev-parse", "HEAD"])?
+    );
+    assert!(pushes(since).await.is_empty());
+
+    git(&at.tree, &["merge", "-q", "--ff-only", tracking])?;
+    publish_topic(&at, "one")?;
+    publish_topic(&at, "two")?;
+    assert_eq!(
+        pushes(since).await,
+        [json!({"path":"tasks/mine","count":2})]
+    );
+    assert!(pushes(since + 3600).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_pushes_require_matching_owner_task_and_registration() -> Result<()> {
+    let rig = Rig::new()?;
+    let at = rig.checkout("delta").await?;
+    publish_topic(&at, "own")?;
+    let link = task_link(&at);
+    let attempt = json!({"task":{"id":"delta"},"bot":"ops"});
+    let want = [json!({"path":"tasks/delta","count":1})];
+    for (field, wrong) in [
+        ("task_id", "other"),
+        ("owner", "bot:ops2"),
+        ("owner", "ops"),
+        ("path", "../tasks/delta"),
+        ("link_id", "other"),
+        ("branch", "main"),
+    ] {
+        let mut bad = link.clone();
+        bad[field] = json!(wrong);
+        let listed = json!({"worktrees":[bad]});
+        assert!(
+            rig.jobs.task_pushes(&attempt, &listed, 0).await.is_empty(),
+            "{field}"
+        );
+        let listed = json!({"worktrees":[bad,link,link]});
+        assert_eq!(rig.jobs.task_pushes(&attempt, &listed, 0).await, want);
+    }
+    let claim = json!({"task":{"id":"delta"},"bot":"ops","worktrees":[{"path":"tasks/delta"}]});
+    assert_eq!(rig.jobs.task_pushes(&claim, &Value::Null, 0).await, want);
+    git(&at.tree, &["checkout", "-q", "--detach"])?;
+    assert!(
+        rig.jobs
+            .task_pushes(&claim, &Value::Null, 0)
+            .await
+            .is_empty()
+    );
+    Ok(())
+}
