@@ -406,6 +406,7 @@ pub struct Engine {
     pub slots: crate::admission::Slots,
     pub pressure: Arc<Pressure>,
     leases: Arc<leases::Leases>,
+    renewal: Option<tokio::task::AbortHandle>,
     threads: Arc<Mutex<handoff::Features>>,
     goals: crate::providers::native_goals::GoalCounts,
     python_pi: bool,
@@ -433,6 +434,7 @@ impl Engine {
             slots,
             pressure: Arc::default(),
             leases: Arc::new(leases::Leases::new(&config.url)?),
+            renewal: None,
             threads: Default::default(),
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
@@ -665,8 +667,13 @@ impl Engine {
         }
         let mut lost = control.subscribe();
         let mut supervisors = tokio::task::JoinSet::new();
-        self.leases
-            .supervise(&mut supervisors, id, control.clone(), lease);
+        // The handle belongs to this single attempt. No mutable registry
+        // or ID lookup can stop a later occupant of the same lane.
+        let mut running = self.clone();
+        running.renewal = Some(
+            self.leases
+                .supervise(&mut supervisors, id, control.clone(), lease),
+        );
         let interrupted = control.clone();
         let minutes = attempt["config"]["max_run_minutes"]
             .as_f64()
@@ -686,10 +693,10 @@ impl Engine {
         // Keep the reservation and its renewal alive while recovering the
         // failed worker. The failed future is dropped before reopening its log.
         let work = async {
-            let run = self.execute(id, &attempt, control.clone(), wake, places, gate);
+            let run = running.execute(id, &attempt, control.clone(), wake, places, gate);
             match std::panic::AssertUnwindSafe(run).catch_unwind().await {
                 Ok(outcome) => outcome,
-                Err(_) => self.recover_pending(id, true).await,
+                Err(_) => running.recover_pending(id, true).await,
             }
         };
         let result = tokio::select! {

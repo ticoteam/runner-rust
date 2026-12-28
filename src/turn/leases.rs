@@ -33,11 +33,11 @@ impl Leases {
         id: &str,
         signal: watch::Sender<Control>,
         duration: f64,
-    ) {
+    ) -> tokio::task::AbortHandle {
         tasks.spawn_on(
             crate::placement::renew(self.hub.clone(), id.into(), signal, duration),
             self.runtime.as_ref().expect("live lease executor").handle(),
-        );
+        )
     }
 }
 
@@ -68,7 +68,7 @@ mod tests {
         let pool = Leases::new(&format!("http://{}", listener.local_addr()?))?;
         let mut jobs = JoinSet::new();
         let (control, seen) = watch::channel(Control::Run);
-        pool.supervise(&mut jobs, "blocked", control, 2.0);
+        let _renewal = pool.supervise(&mut jobs, "blocked", control, 2.0);
 
         // No await until both the request and stop instruction have been observed.
         // The only worker on this test's runtime is deliberately occupied.

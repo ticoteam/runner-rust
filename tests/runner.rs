@@ -30,6 +30,7 @@ struct Data {
     acks: Vec<String>,
     renewals: usize,
     held_body: Option<Vec<u8>>,
+    hold_settlement: Option<std::path::PathBuf>,
     pending_renewals: usize,
     refuse_first_post: bool,
     pending_posts: usize,
@@ -122,6 +123,17 @@ async fn held_result(
     timeout(Duration::from_secs(5), release.notified())
         .await
         .expect("missing post-output renewal");
+    // Make synchronous local settlement take longer than two lease periods.
+    // Renewal must already have stopped while the writer waits.
+    let db = shared.lock().unwrap().hold_settlement.clone();
+    if let Some(path) = db {
+        let lock = rusqlite::Connection::open(path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            lock.execute_batch("ROLLBACK").unwrap();
+        });
+    }
     route(
         State(shared),
         Path("attempts/lease-pending/complete".into()),
@@ -165,11 +177,17 @@ async fn route(
         }
         ["runners", "heartbeat"] => {
             hub.beats.push(body.clone());
-            if hub.reject_indices && hub.beats.len() == 1 {
-                return bad(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "body.capabilities.1: invalid; body.capabilities[3]: invalid; body.capacity: greater than maximum",
-                );
+            if hub.reject_indices {
+                let detail = match hub.beats.len() {
+                    1 => {
+                        "body.capacity: too high; body.worktrees.0.backed_up: extra; body.capabilities.0: unknown; body.capabilities[2]: unknown"
+                    }
+                    2 => "body.capacity: too high; body.worktrees.0.backed_up: extra",
+                    3 => "body.capacity: too high",
+                    4 => return Json(json!({"start_places":true})).into_response(),
+                    _ => return Json(json!({"restart":true})).into_response(),
+                };
+                return bad(StatusCode::UNPROCESSABLE_ENTITY, detail);
             }
             if hub.legacy && body["readiness"]["isolated"].is_boolean() {
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
@@ -423,7 +441,7 @@ impl Fixture {
                 "/api/v2/runners/me/events",
                 get(|State(h): State<Shared>| async move {
                     let hub=h.lock().unwrap();
-                    if hub.check_background {
+                    if hub.check_background || hub.reject_indices {
                         "event: runner\ndata: {\"kind\":\"kept_sessions\"}\n\n"
                     } else if hub.release {
                         "event: ready\ndata: {\"seq\":1,\"release\":\"next\"}\n\n"
@@ -904,18 +922,43 @@ async fn heartbeat_retries_only_the_rejected_capabilities_and_capacity() -> Resu
     let mut config = Config::open(&f.root.path().join("runner.json"))?;
     config.capacity = 80;
     config.save()?;
+    let jobs = runner_rust::jobs::Jobs::new(&config.store()?.0)?;
+    let row = json!({"repo":"demo/session","task_id":"task","link_id":"linked",
+        "updated":"2026-12-28T10:00:00Z","files":{"a":"base"}});
+    for op in ["seed", "sync", "add"] {
+        jobs.worktree(op, &row).await?;
+    }
+    let mut edit = row.clone();
+    edit["files"] = json!({"a":"ahead"});
+    jobs.worktree("commit", &edit).await?;
+    let backup = jobs.worktree("backup", &row).await?["backup_head"].clone();
+    assert!(backup.as_str().is_some_and(|sha| !sha.is_empty()));
     f.hub.lock().unwrap().reject_indices = true;
-    f.run(true).await?;
+    let status = timeout(Duration::from_secs(20), f.command().arg("run").status()).await??;
+    assert!(status.success());
     let h = f.hub.lock().unwrap();
-    let [first, second] = h.beats.as_slice() else {
-        anyhow::bail!("expected two posts")
+    let [first, second, third, fourth, fresh] = h.beats.as_slice() else {
+        anyhow::bail!("expected five posts, saw {}", h.beats.len())
     };
+    assert_eq!(first["capacity"], 80);
+    assert_eq!(first["worktrees"][0]["backed_up"], backup);
+    assert_eq!(first["worktrees"][0]["record_updated"], row["updated"]);
+    assert_eq!(first["worktrees"][0]["link_id"], "linked");
     let mut expected = first.clone();
-    expected["capacity"] = json!(32);
     let names = expected["capabilities"].as_array_mut().unwrap();
-    names.remove(3);
-    names.remove(1);
+    names.remove(2);
+    names.remove(0);
     assert_eq!(second, &expected);
+    expected["worktrees"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("backed_up");
+    assert_eq!(third, &expected);
+    expected["capacity"] = json!(32);
+    assert_eq!(fourth, &expected);
+    assert_eq!(fresh["capacity"], 80);
+    assert_eq!(fresh["worktrees"], third["worktrees"]);
+    assert_eq!(fresh["capabilities"], third["capabilities"]);
     Ok(())
 }
 
@@ -1299,6 +1342,8 @@ async fn renewal_spans_unaccepted_completion_and_stops_before_the_next_turn() ->
     observer["lane"] = pending["lane"].clone();
     let fixture = Fixture::new(vec![pending, observer]).await?;
     fixture.hub.lock().unwrap().serial = true;
+    fixture.hub.lock().unwrap().hold_settlement =
+        Some(fixture.root.path().join("runner-state/continuity.sqlite"));
     fixture.run(true).await?;
     let hub = fixture.hub.lock().unwrap();
     assert_eq!(hub.completed, ["lease-pending", "lease-observer"]);

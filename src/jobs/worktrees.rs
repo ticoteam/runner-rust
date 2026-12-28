@@ -17,6 +17,7 @@ mod backlog;
 mod catalog;
 mod lifecycle;
 mod memory;
+mod report;
 mod turn;
 pub(crate) use turn::{Checkout, Checkouts};
 
@@ -51,6 +52,8 @@ struct Marker {
     starting_head: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept_folders: Vec<String>,
+    #[serde(default)]
+    report: report::Observation,
 }
 
 struct Tree {
@@ -161,6 +164,7 @@ impl Tree {
             backup_head: None,
             starting_head: None,
             kept_folders: Vec::new(),
+            report: report::Observation::default(),
         });
         ensure!(
             marker.schema == 1
@@ -206,6 +210,9 @@ impl Tree {
     }
 
     fn transition(&mut self, phase: &str) -> Result<()> {
+        if self.marker.checkout_state != phase {
+            self.marker.report.clear_checkout();
+        }
         self.marker.checkout_state = phase.to_owned();
         save(&self.file, &self.marker)?;
         self.known = true;
@@ -380,6 +387,7 @@ impl Tree {
 
     async fn inspect(&self) -> Result<Value> {
         let mut out = serde_json::to_value(&self.marker)?;
+        out.as_object_mut().unwrap().remove("report");
         let phase = self.marker.checkout_state.as_str();
         out["setup_pending"] = json!(matches!(phase, "checkout_ready" | "setup_running"));
         if !self.dir.exists() {
@@ -627,6 +635,7 @@ impl Tree {
             .await?;
         }
         self.marker.backup_head = Some(head);
+        self.marker.report.backup_failed = false;
         self.transition("ready")
     }
 
@@ -869,10 +878,19 @@ impl Jobs {
         let _link = lock(&self.root, &format!("link:{link}"))?;
         let mut tree = Tree::load(&self.root, repo, input).await?;
         let _tree = lock(&self.root, &format!("worktree:{}", tree.marker.path))?;
+        let stamped = tree.marker.report.stamp(input);
         match operation {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
-            "backup" => tree.backup(false).await?,
+            "backup" => {
+                if let Err(error) = tree.backup(false).await {
+                    if tree.known {
+                        tree.marker.report.backup_failed = true;
+                        save(&tree.file, &tree.marker)?;
+                    }
+                    return Err(error);
+                }
+            }
             "finish" | "catch_up" => tree.finish(operation, input).await?,
             "remove" => {
                 ensure!(
@@ -901,6 +919,10 @@ impl Jobs {
             }
             _ => bail!("unknown local worktree operation"),
         }
-        tree.inspect().await
+        let result = tree.inspect().await;
+        if tree.known {
+            tree.record_inspection(result.as_ref().ok(), stamped)?;
+        }
+        result
     }
 }

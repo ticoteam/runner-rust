@@ -386,6 +386,10 @@ impl Supervisor {
         if self.report_compute {
             body["compute_running"] = work["compute_running"].clone();
         }
+        let worktrees = self.jobs.heartbeat_worktrees();
+        if !worktrees.is_empty() {
+            body["worktrees"] = Value::Array(worktrees);
+        }
         self.update.fields(&mut body);
         self.host
             .update(&self.engine.store.0, &local.integrations, &mut body);

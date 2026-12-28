@@ -33,6 +33,11 @@ impl Engine {
             tokio::time::sleep(Duration::from_millis(1000 + jitter as u64)).await;
             sent = self.hub.post(&endpoint, &body, &key).await;
         }
+        // Receipt ends the lease. The local session and SQLite settlement
+        // below may wait for storage, while renewal has a separate executor.
+        if let Some(renewal) = &self.renewal {
+            renewal.abort();
+        }
         if let Err(error) = sent {
             let Some(reason) = error.downcast_ref::<Refusal>() else {
                 return Err(error);

@@ -10,6 +10,7 @@ enum Part {
     Root(&'static str),
     Readiness(&'static str),
     Profile(&'static str),
+    Worktree(&'static str),
 }
 const ROOT: &[&str] = &[
     "worktrees",
@@ -65,6 +66,15 @@ impl Part {
                 caps.len() != before
             }
             Self::Root(field) => remove(body, field),
+            Self::Worktree(field) => {
+                let mut changed = false;
+                if let Some(rows) = body.get_mut("worktrees").and_then(Value::as_array_mut) {
+                    for row in rows {
+                        changed |= remove(row, field);
+                    }
+                }
+                changed
+            }
             Self::Readiness(field) => remove(&mut body["readiness"], field),
             Self::Profile(field) => {
                 let mut changed = false;
@@ -217,6 +227,15 @@ impl Negotiation {
                         parts.push(Part::Capability(name.into()));
                     }
                 }
+                "worktrees" if path != "worktrees" => {
+                    if item.to_ascii_lowercase().contains("extra") {
+                        for field in ["record_updated", "backed_up", "backup_error"] {
+                            if keys.clone().any(|k| k == field) {
+                                parts.push(Part::Worktree(field));
+                            }
+                        }
+                    }
+                }
                 "profiles" if path != "profiles" => {
                     if let Some(field) = keys.find(|k| PROFILE.contains(k))
                         && let Some(&name) = PROFILE.iter().find(|&&p| p == field)
@@ -248,16 +267,34 @@ impl Negotiation {
                 }
             }
         }
+        // A server can return several unrelated validation errors at once.
+        // Resolve a whole set of indexed capabilities in one pass, then only
+        // one optional field per response. A capacity clamp is per offer.
         let mut changed = false;
-        for part in parts {
-            changed |= self.hold(body, part);
-        }
-        if capacity && body["capacity"].as_u64().unwrap_or(0) > 32 {
-            body["capacity"] = json!(32);
-            changed = true;
+        for part in &parts {
+            if matches!(part, Part::Capability(_)) {
+                changed |= self.hold(body, part.clone());
+            }
         }
         if changed {
             return true;
+        }
+        for part in parts
+            .iter()
+            .filter(|p| matches!(p, Part::Worktree(_) | Part::Profile(_) | Part::Root(_)))
+        {
+            if self.hold(body, part.clone()) {
+                return true;
+            }
+        }
+        if capacity && body["capacity"].as_u64().unwrap_or(0) > 32 {
+            body["capacity"] = json!(32);
+            return true;
+        }
+        for part in parts {
+            if matches!(part, Part::Readiness(_)) && self.hold(body, part) {
+                return true;
+            }
         }
         if refusal.detail.contains("model_weekly") && filter(body, &["model_weekly"]) {
             self.models = false;
@@ -338,6 +375,8 @@ mod tests {
         negotiation.prepare(&mut body);
         assert!(negotiation.adapt(&mut body,&refused("body.capabilities.1: invalid; capabilities[3]: invalid; body.readiness.isolated: extra")));
         assert_eq!(body["capabilities"], json!(["old", "extra"]));
+        assert_eq!(body["readiness"]["isolated"], false);
+        assert!(negotiation.adapt(&mut body, &refused("body.readiness.isolated: extra")));
         assert!(body["readiness"].get("isolated").is_none());
         assert!(body["readiness"].get("compute").is_some());
         tokio::time::advance(Duration::from_secs(599)).await;
@@ -359,6 +398,41 @@ mod tests {
         negotiation.prepare(&mut third);
         assert_eq!(third["capabilities"], offer()["capabilities"]);
         assert_eq!(third["readiness"]["isolated"], false);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn backup_stamp_and_capability_holds_expire_independently() {
+        let mut original = offer();
+        original["worktrees"] = json!([
+            {"link_id":"one","record_updated":"a","backed_up":"b","backup_error":"past"},
+            {"link_id":"two","backed_up":"c"}
+        ]);
+        let mut policy = Negotiation::default();
+        let mut body = original.clone();
+        assert!(policy.adapt(&mut body,&refused("body.capacity: too high; body.worktrees.0.backed_up: extra; body.capabilities.0: unknown; body.capabilities[2]: unknown")));
+        assert_eq!(body["worktrees"], original["worktrees"]);
+        assert_eq!(body["capacity"], 80);
+        assert_eq!(body["capabilities"], json!(["new", "recent"]));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(policy.adapt(
+            &mut body,
+            &refused("body.capacity: too high; body.worktrees.0.backed_up: extra")
+        ));
+        assert_eq!(
+            body["worktrees"],
+            json!([
+                {"link_id":"one","record_updated":"a","backup_error":"past"},
+                {"link_id":"two"}
+            ])
+        );
+        assert_eq!(body["capacity"], 80);
+        tokio::time::advance(Duration::from_secs(599)).await;
+        let mut fresh = original.clone();
+        policy.prepare(&mut fresh);
+        assert_eq!(fresh["capabilities"], original["capabilities"]);
+        assert_eq!(fresh["worktrees"], body["worktrees"]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        policy.prepare(&mut original);
+        assert_eq!(original["worktrees"][1]["backed_up"], "c");
     }
     #[test]
     fn profile_account_and_source_fields_follow_the_last_answer() {
