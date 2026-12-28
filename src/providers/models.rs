@@ -78,7 +78,7 @@ impl Catalog {
                     let valid = |v: &str| {
                         !v.is_empty()
                             && v.len() <= 20
-                            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == '-')
+                            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     };
                     let efforts: Vec<_> = list(&model["supportedReasoningEfforts"])
                         .iter()
