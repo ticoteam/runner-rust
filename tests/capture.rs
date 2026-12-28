@@ -95,9 +95,10 @@ async fn capture_is_optional_ordered_and_best_effort_across_fallback() -> Result
     limited["config"]["fallback"] = json!({"runtime":"claude","model":"fixture"});
     let shared = Arc::new(Mutex::new(Hub {
         queue: VecDeque::from([
+            // The later Codex limit holds that account for the rest of this run.
+            claim("off", "codex", json!(true)),
             limited,
             claim("refused", "claude", json!("on")),
-            claim("off", "codex", json!(true)),
             claim("unsupported", "pi", json!("on")),
         ]),
         ..Default::default()
@@ -134,7 +135,7 @@ async fn capture_is_optional_ordered_and_best_effort_across_fallback() -> Result
     let hub = shared.lock().unwrap();
     assert_eq!(hub.attempts.len(), 4);
     for (id, turn) in &hub.attempts {
-        assert_eq!(turn.result["outcome"], "completed");
+        assert_eq!(turn.result["outcome"], "completed", "attempt {id}");
         assert_eq!(turn.result["last_seq"], turn.last_seq);
         assert!(turn.result.get("frames").is_none());
         let mut order = turn.sequence.iter().map(String::as_str).peekable();

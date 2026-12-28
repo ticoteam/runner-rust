@@ -32,7 +32,7 @@ fn inventory(root: &Path) -> Result<BTreeSet<String>> {
     let mut pending = vec![root.to_owned()];
     let mut remaining = 10_000;
     while let Some(folder) = pending.pop() {
-        for entry in fs::read_dir(folder)? {
+        for entry in fs::read_dir(&folder)? {
             ensure!(remaining > 0, "session too large to inspect");
             remaining -= 1;
             let entry = entry?;
