@@ -1,10 +1,18 @@
-use super::{Services, hash, items, state, string};
-use anyhow::{Context, Result, ensure};
-use chrono::Utc;
-use serde_json::{Value, json};
-use std::collections::BTreeSet;
+mod process;
 
-#[derive(Debug)]
+pub(super) use process::Workers;
+pub use process::watcher_child;
+
+use super::{Hub, Services, hash, items, state, string};
+use anyhow::{Context, Result, ensure};
+use chrono::{SecondsFormat, Utc};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::Path};
+
+const STATE_LIMIT: usize = 1024 * 1024;
+const OUTPUT_LIMIT: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
 pub struct WatchSpec {
     pub name: String,
     pub argv: Vec<String>,
@@ -158,7 +166,10 @@ fn event(line: &str) -> Option<Value> {
 pub fn events(text: &str) -> (Vec<Value>, String) {
     let mut rows = Vec::new();
     let mut log = Vec::new();
-    for line in text.lines() {
+    let lines = text.replace("\r\n", "\n");
+    for line in lines.split_terminator([
+        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+    ]) {
         if rows.len() < 50
             && let Some(row) = event(line)
         {
@@ -170,6 +181,59 @@ pub fn events(text: &str) -> (Vec<Value>, String) {
     (rows, log.join("\n"))
 }
 
+fn stamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn cursor(path: &Path) -> Result<Value> {
+    if !path.try_exists()? {
+        return Ok(Value::Null);
+    }
+    ensure!(path.symlink_metadata()?.len() <= STATE_LIMIT as u64);
+    state::read(path)
+}
+
+struct Run {
+    started: String,
+    output: String,
+    timed_out: bool,
+    exit: i64,
+    previous: Value,
+    next: Value,
+}
+
+impl Run {
+    async fn report(self, hub: &Hub, path: &Path, bot: &str, spec: &WatchSpec) -> Result<Value> {
+        let (rows, log) = events(&self.output);
+        let log = log.trim();
+        let tail = log
+            .chars()
+            .skip(log.chars().count().saturating_sub(2000))
+            .collect::<String>();
+        let body = json!({"name":spec.name,"bot":bot,"events":rows,"output":tail,"every":spec.every,
+            "started":self.started,"finished":stamp(),"timed_out":self.timed_out,"exit":self.exit});
+        let identity = if self.next.is_null() {
+            String::new()
+        } else {
+            hash(serde_json::to_vec(&(
+                &spec.name,
+                bot,
+                &self.previous,
+                &self.next,
+                &rows,
+                &tail,
+                self.exit,
+                self.timed_out,
+            ))?)
+        };
+        hub.post("runners/watchers", &body, &identity).await?;
+        if !self.next.is_null() {
+            state::write(path, &self.next)?;
+        }
+        Ok(body)
+    }
+}
+
 impl Services {
     /// The proposed snapshot becomes current only after acknowledgment.
     /// A replay with the same cursor can return the same report key.
@@ -178,22 +242,18 @@ impl Services {
         let path = self
             .directory
             .join(format!("watch-{}.json", hash(format!("{bot}/{name}"))));
-        let previous: Value = if path.try_exists()? {
-            state::read(&path)?
-        } else {
-            Value::Null
-        };
+        let previous = cursor(&path)?;
         ensure!(
             sample.get("expected").is_none_or(|v| *v == previous),
             "unexpected cursor"
         );
         let next = &sample["state"];
         ensure!(
-            serde_json::to_vec(next)?.len() <= 1024 * 1024,
+            serde_json::to_vec(next)?.len() <= STATE_LIMIT,
             "oversize snapshot"
         );
-        let mut output = string(&sample["output"]).to_owned();
-        ensure!(output.len() <= 256 * 1024, "oversize watcher report");
+        let raw = string(&sample["output"]).as_bytes();
+        let mut output = String::from_utf8_lossy(&raw[..raw.len().min(OUTPUT_LIMIT)]).into_owned();
         let mut values = items(&sample["redact"])
             .iter()
             .filter_map(Value::as_str)
@@ -203,32 +263,21 @@ impl Services {
         for secret in values {
             output = output.replace(secret, "[redacted]");
         }
-        let (rows, log) = events(&output);
-        let log = log.trim();
-        let tail = log
-            .chars()
-            .skip(log.chars().count().saturating_sub(2000))
-            .collect::<String>();
         let timeout = sample["elapsed"].as_u64().unwrap_or(0) >= spec.timeout;
         let exit = if timeout {
             -9
         } else {
             sample["exit"].as_i64().unwrap_or(0).clamp(-255, 255)
         };
-        let stamp = Utc::now().to_rfc3339();
-        let body = json!({"name":name,"bot":bot,"events":rows,"output":tail,"every":spec.every,
-            "started":stamp,"finished":stamp,"timed_out":timeout,"exit":exit});
-        let identity = if next.is_null() {
-            String::new()
-        } else {
-            hash(serde_json::to_vec(&(
-                name, bot, &previous, next, &rows, &tail,
-            ))?)
-        };
-        self.hub.post("runners/watchers", &body, &identity).await?;
-        if !next.is_null() {
-            state::write(&path, next)?;
+        Run {
+            started: stamp(),
+            output,
+            timed_out: timeout,
+            exit,
+            previous,
+            next: next.clone(),
         }
-        Ok(body)
+        .report(&self.hub, &path, bot, spec)
+        .await
     }
 }

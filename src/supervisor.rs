@@ -79,14 +79,31 @@ struct Supervisor {
     places: bool,
     lanes: bool,
     closing: bool,
+    report_shutdown: watch::Sender<bool>,
     assignments: Value,
     pending: Option<(String, Value, Instant)>,
 }
 
-async fn compute(jobs: Jobs, hub: Hub, row: Listing) -> Result<()> {
+fn missing(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Refusal>()
+        .is_some_and(|r| r.status == 404)
+}
+
+async fn compute(
+    jobs: Jobs,
+    hub: Hub,
+    row: Listing,
+    mut closing: watch::Receiver<bool>,
+) -> Result<()> {
     let id = segment(&row.id)?;
     let path = format!("runners/compute/{id}");
-    let input = hub.get(&path).await?;
+    let mut input = match hub.get(&path).await {
+        Ok(job) => job,
+        Err(e) if missing(&e) => {
+            return jobs.forget(id, row.assigned_at.as_deref().unwrap_or_default());
+        }
+        Err(e) => return Err(e),
+    };
     ensure!(
         input["id"] == id
             && row
@@ -95,21 +112,53 @@ async fn compute(jobs: Jobs, hub: Hub, row: Listing) -> Result<()> {
                 .is_none_or(|at| input["assigned_at"] == at),
         "stale assignment"
     );
+    if row.stop {
+        input["stop"] = json!(true);
+    }
     let at = input["assigned_at"].as_str().unwrap_or_default();
-    let mut start = json!({"state":"running","starting":true});
-    if !at.is_empty() {
-        start["assigned_at"] = json!(at);
-    }
-    if hub
-        .post(&path, &start, &assignment_key("start", id, at))
-        .await?["stop"]
-        == true
-    {
-        return Ok(());
-    }
-    let receipt = jobs.run(&input).await?;
-    hub.post(&path, &receipt, &assignment_key("end", id, at))
+    let receipt = jobs
+        .run_with_start(&input, || async {
+            let mut start = json!({"state":"running","starting":true});
+            let key = if at.is_empty() {
+                String::new()
+            } else {
+                start["assigned_at"] = json!(at);
+                assignment_key("start", id, at)
+            };
+            match hub.post(&path, &start, &key).await {
+                Ok(reply) => reply["stop"]
+                    .as_bool()
+                    .context("invalid compute start reply"),
+                Err(e) if missing(&e) => Ok(true),
+                Err(e) => Err(e),
+            }
+        })
         .await?;
+    let key = if at.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        assignment_key("end", id, at)
+    };
+    let report = jobs.reporting(id, at)?;
+    loop {
+        match hub.post(&path, &receipt, &key).await {
+            Ok(_) => break,
+            Err(e) => {
+                let Some(r) = e.downcast_ref::<Refusal>() else {
+                    return Err(e);
+                };
+                if (400..500).contains(&r.status) && !r.retry() && r.fields["retryable"] != true {
+                    break;
+                }
+            }
+        }
+        // The end is durable. A drain can leave it for the next process.
+        tokio::select! {
+            _ = closing.wait_for(|closing| *closing) => return Ok(()),
+            _ = sleep(Duration::from_secs(60)) => (),
+        }
+    }
+    drop(report);
     jobs.acknowledge(id, at)
 }
 
@@ -220,17 +269,15 @@ impl Supervisor {
         if let Some(list) = heartbeat.compute_jobs {
             self.jobs.reconcile(&json!(list))?;
             for row in list {
-                if row.stop {
-                    self.jobs.stop(&row.id);
-                    continue;
-                }
                 if self.closing || !self.assigned.insert(row.id.clone()) {
                     continue;
                 }
                 let jobs = self.jobs.clone();
                 let client = hub.clone();
-                self.background
-                    .spawn(async move { (row.id.clone(), compute(jobs, client, row).await) });
+                let shutdown = self.report_shutdown.subscribe();
+                self.background.spawn(async move {
+                    (row.id.clone(), compute(jobs, client, row, shutdown).await)
+                });
             }
         }
         for mut progress in self.jobs.progress() {
@@ -240,16 +287,21 @@ impl Supervisor {
                 .remove("id")
                 .context("missing job id")?;
             let id = segment(raw.as_str().context("missing job id")?)?;
-            if let Ok(reply) = hub
+            let at = progress["assigned_at"].as_str().unwrap_or_default();
+            match hub
                 .post(&format!("runners/compute/{id}"), &progress, "")
                 .await
             {
-                if reply["stop"] == true {
-                    self.jobs.stop(id);
-                } else {
-                    self.jobs
-                        .renew(id, progress["assigned_at"].as_str().unwrap_or_default());
+                Ok(reply) if reply["stop"] == false => {
+                    self.jobs.renew(id, at);
                 }
+                Ok(reply) if reply["stop"] == true => {
+                    self.jobs.stop_assignment(id, at);
+                }
+                Err(e) if missing(&e) => {
+                    self.jobs.stop_assignment(id, at);
+                }
+                _ => (),
             }
         }
         for row in heartbeat.worktree_actions.unwrap_or_default() {
@@ -407,7 +459,14 @@ impl Supervisor {
                     }
                 }
             }
-            let busy = !self.active.is_empty() || !self.assigned.is_empty();
+            if self.closing && !*self.report_shutdown.borrow() {
+                self.report_shutdown.send_replace(true);
+                self.services.cancel_watchers();
+                self.jobs.close(true);
+            }
+            let busy = !self.active.is_empty()
+                || !self.assigned.is_empty()
+                || self.services.watchers_busy();
             if self.closing && !busy && self.pending.is_none() {
                 break;
             }
@@ -450,12 +509,15 @@ impl Supervisor {
                     next=Instant::now();
                     idle=false;
                 },
+                _=self.services.watcher_finished(),if self.services.watchers_busy()=>(),
                 Some(done)=self.background.join_next()=>{
                     let (id,result)=done?;
                     self.assigned.remove(&id);
                     if let Err(error) = result {
-                        failure.get_or_insert(error);
-                        self.closing = true;
+                        // Re-evaluate only on an authoritative listing. Never log job contents.
+                        let status = error.downcast_ref::<Refusal>().map(|r| r.status);
+                        self.engine.store.flight("compute.deferred", json!({"status":status}))?;
+                        if once { failure.get_or_insert(error); }
                     }
                 },
                 _=sleep_until(heartbeat),if !self.closing=>{
@@ -505,7 +567,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         docker_bytes: None,
         residue: 0,
     });
-    let services = Services::new(&engine.store.0, engine.hub.clone())?;
+    let services = Services::new(&engine.store.0, engine.hub.clone())?.background_watchers();
     let side = SideJobs::new(&engine.store.0)?;
     let mut runner = Supervisor {
         limit: config.capacity,
@@ -525,6 +587,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         places: false,
         lanes: true,
         closing: false,
+        report_shutdown: watch::Sender::new(false),
         assignments: json!([]),
         pending: None,
     };

@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -33,6 +34,14 @@ fn digest(text: &str) -> String {
 pub fn assignment_key(what: &str, id: &str, assigned_at: &str) -> String {
     let hash = digest(&format!("{what} {id} {assigned_at}"));
     uuid::Uuid::parse_str(&hash[..32]).unwrap().to_string()
+}
+
+fn validate_assignment(at: Option<&str>) -> Result<()> {
+    ensure!(
+        at.is_none_or(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control)),
+        "invalid assignment"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -56,10 +65,27 @@ struct Record {
     assigned_at: Option<String>,
     end: Option<Value>,
     restartable: bool,
+    #[serde(default)]
+    docker: bool,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    id: String,
+    assigned_at: Option<String>,
+    #[serde(default)]
+    stop: bool,
+}
+
+impl Listed {
+    fn matches(&self, assignment: Option<&str>) -> bool {
+        self.assigned_at.is_none() || self.assigned_at.as_deref() == assignment
+    }
 }
 
 struct Activity {
     assignment: Option<String>,
+    started: AtomicBool,
     stop: Notify,
     last_seen: Mutex<Instant>,
     log: Tail,
@@ -73,7 +99,23 @@ struct Activity {
 struct Registry {
     closing: bool,
     active: BTreeMap<String, Arc<Activity>>,
+    listed: Option<BTreeMap<String, Listed>>,
+    reporting: BTreeMap<String, String>,
     probes: Probes,
+}
+
+impl Registry {
+    fn stopped(&self, job: &Job) -> Result<bool> {
+        let mut stopped = job.stop == Some(true);
+        if let Some(list) = &self.listed {
+            let row = list
+                .get(&job.id)
+                .ok_or_else(|| anyhow::anyhow!("job withdrawn"))?;
+            ensure!(row.matches(job.assigned_at.as_deref()), "stale assignment");
+            stopped |= row.stop;
+        }
+        Ok(stopped)
+    }
 }
 
 /// Explicit simulated resource readings. Never probe a live Docker daemon,
@@ -92,6 +134,25 @@ pub struct Jobs {
 }
 
 struct Registration<'a>(&'a Jobs, &'a str);
+
+/// Keep an assignment visible while the transport retries its final report.
+/// The file lock also keeps reconciliation from collecting its receipt.
+pub struct Reporting {
+    jobs: Jobs,
+    id: String,
+    _guard: storage::ResourceLock,
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        self.jobs
+            .registry
+            .lock()
+            .unwrap()
+            .reporting
+            .remove(&self.id);
+    }
+}
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
@@ -118,7 +179,12 @@ impl Jobs {
     }
 
     pub fn busy(&self) -> bool {
-        !self.registry.lock().unwrap().active.is_empty()
+        let state = self.registry.lock().unwrap();
+        !state.active.is_empty() || !state.reporting.is_empty()
+    }
+
+    pub fn closing(&self) -> bool {
+        self.registry.lock().unwrap().closing
     }
 
     pub fn close(&self, closing: bool) -> bool {
@@ -137,10 +203,21 @@ impl Jobs {
     }
 
     pub fn stop(&self, id: &str) -> bool {
+        self.request_stop(id, None)
+    }
+
+    pub fn stop_assignment(&self, id: &str, assigned_at: &str) -> bool {
+        self.request_stop(id, Some(assigned_at))
+    }
+
+    fn request_stop(&self, id: &str, assignment: Option<&str>) -> bool {
         let state = self.registry.lock().unwrap();
         let Some(job) = state.active.get(id) else {
             return false;
         };
+        if assignment.is_some_and(|at| at != job.assignment.as_deref().unwrap_or_default()) {
+            return false;
+        }
         job.stop.notify_one();
         true
     }
@@ -162,6 +239,7 @@ impl Jobs {
         state
             .active
             .iter()
+            .filter(|(_, task)| task.started.load(Ordering::Acquire))
             .map(|(id, task)| {
                 let mut row = json!({"id": id, "state":"running", "log":log(&task.log)});
                 if let Some(at) = &task.assignment {
@@ -175,11 +253,16 @@ impl Jobs {
     pub fn report(&self) -> Value {
         let state = self.registry.lock().unwrap();
         let p = state.probes;
-        let running: Vec<_> = state
+        let held: BTreeMap<_, _> = state
             .active
             .iter()
-            .filter_map(|(id, a)| Some(json!({"id":id,"assigned_at":a.assignment.as_ref()?})))
+            .filter_map(|(id, a)| Some((id, a.assignment.as_ref()?)))
+            .chain(state.reporting.iter().filter(|(_, at)| !at.is_empty()))
+            .collect();
+        let running: Vec<_> = held
+            .into_iter()
             .take(64)
+            .map(|(id, at)| json!({"id":id,"assigned_at":at}))
             .collect();
         json!({
             "readiness":{"compute":{
@@ -236,6 +319,40 @@ impl Jobs {
         inside(&directory(&self.root, "compute")?, key(id)?)
     }
 
+    pub fn reporting(&self, id: &str, assigned_at: &str) -> Result<Reporting> {
+        let guard = lock(&self.root, &format!("job:{id}"))?;
+        let record =
+            read::<Record>(&self.record(id)?)?.ok_or_else(|| anyhow::anyhow!("no receipt"))?;
+        ensure!(
+            record.assigned_at.as_deref().unwrap_or_default() == assigned_at
+                && record.end.is_some(),
+            "missing or stale receipt"
+        );
+        let mut state = self.registry.lock().unwrap();
+        state
+            .reporting
+            .insert(id.to_owned(), assigned_at.to_owned());
+        Ok(Reporting {
+            jobs: self.clone(),
+            id: id.to_owned(),
+            _guard: guard,
+        })
+    }
+
+    /// A definitive GET refusal can retire only the assignment requested.
+    pub fn forget(&self, id: &str, assigned_at: &str) -> Result<()> {
+        let _guard = lock(&self.root, &format!("job:{id}"))?;
+        let path = self.record(id)?;
+        if let Some(record) = read::<Record>(&path)? {
+            ensure!(
+                record.assigned_at.as_deref().unwrap_or_default() == assigned_at,
+                "stale refusal"
+            );
+        }
+        remove(&self.folder(id)?)?;
+        remove(&path)
+    }
+
     pub fn acknowledge(&self, id: &str, assigned_at: &str) -> Result<()> {
         let _guard = lock(&self.root, &format!("job:{id}"))?;
         let path = self.record(id)?;
@@ -259,28 +376,22 @@ impl Jobs {
     /// or malformed response must never authorize pruning.
     pub fn reconcile(&self, listed: &Value) -> Result<()> {
         let mut wanted = BTreeMap::new();
-        for row in listed
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("expected job list"))?
-        {
-            let id = row["id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing job id"))?;
-            ensure!(wanted.insert(key(id)?, row).is_none(), "duplicate job id");
+        for row in serde_json::from_value::<Vec<Listed>>(listed.clone())? {
+            validate_assignment(row.assigned_at.as_deref())?;
+            let id = key(&row.id)?.to_owned();
+            ensure!(wanted.insert(id, row).is_none(), "duplicate job id");
         }
         {
-            let state = self.registry.lock().unwrap();
+            let mut state = self.registry.lock().unwrap();
             for (id, activity) in &state.active {
-                let keep = wanted.get(id.as_str()).is_some_and(|row| {
-                    row["stop"] != true
-                        && (row["assigned_at"].is_null()
-                            || activity.assignment.is_none()
-                            || row["assigned_at"].as_str() == activity.assignment.as_deref())
-                });
+                let keep = wanted
+                    .get(id.as_str())
+                    .is_some_and(|row| !row.stop && row.matches(activity.assignment.as_deref()));
                 if !keep {
                     activity.stop.notify_one();
                 }
             }
+            state.listed = Some(wanted);
         }
         let mut obsolete = BTreeSet::new();
         for name in ["compute", "records"] {
@@ -293,13 +404,22 @@ impl Jobs {
                 } else {
                     &file
                 };
-                if key(id).is_ok() && !wanted.contains_key(id) {
+                if key(id).is_ok() {
                     obsolete.insert(id.to_owned());
                 }
             }
         }
         for id in obsolete {
             if let Ok(_guard) = lock(&self.root, &format!("job:{id}")) {
+                let state = self.registry.lock().unwrap();
+                if state
+                    .listed
+                    .as_ref()
+                    .is_some_and(|list| list.contains_key(&id))
+                {
+                    continue;
+                }
+                drop(state);
                 remove(&self.folder(&id)?)?;
                 remove(&self.record(&id)?)?;
             }
@@ -310,22 +430,45 @@ impl Jobs {
     /// The caller uploads the receipt and acknowledges it only once the
     /// hub accepts it. A replay before that point returns the saved body.
     pub async fn run(&self, input: &Value) -> Result<Value> {
+        self.run_with_start(input, || async { Ok(false) }).await
+    }
+
+    /// The start callback returns true if the hub has stopped this assignment.
+    /// A transport error leaves no intent, so the same start can be retried.
+    pub async fn run_with_start<F, Fut>(&self, input: &Value, start: F) -> Result<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<bool>>,
+    {
         let job: Job = serde_json::from_value(input.clone())?;
         let id = key(&job.id)?;
-        ensure!(
-            job.assigned_at
-                .as_ref()
-                .is_none_or(|s| !s.is_empty() && s.len() <= 200),
-            "invalid assignment"
-        );
+        validate_assignment(job.assigned_at.as_deref())?;
         let _guard = lock(&self.root, &format!("job:{id}"))?;
         let path = self.record(id)?;
         let existing = read::<Record>(&path)?;
+        let stopped = self.registry.lock().unwrap().stopped(&job)?;
         let restartable = job.restartable == Some(true);
+        let mut replace_folder = false;
         if let Some(prior) = existing {
-            if prior.assigned_at == job.assigned_at {
+            ensure!(
+                job.assigned_at.is_some() || prior.assigned_at.is_none(),
+                "legacy request cannot replace an assignment"
+            );
+            if job.assigned_at.is_some() && prior.assigned_at == job.assigned_at {
                 if let Some(end) = prior.end {
+                    ensure!(
+                        end["assigned_at"].as_str() == job.assigned_at.as_deref()
+                            && matches!(end["state"].as_str(), Some("done" | "failed" | "stopped")),
+                        "invalid saved receipt"
+                    );
                     return Ok(end);
+                }
+                if prior.restartable && prior.docker {
+                    let p = self.registry.lock().unwrap().probes;
+                    ensure!(
+                        p.docker_bytes.is_some() && p.residue == 0,
+                        "Docker cleanup pending"
+                    );
                 }
                 let end = receipt(
                     &job,
@@ -345,29 +488,31 @@ impl Jobs {
                 )?;
                 return Ok(end);
             }
-            if !prior.restartable
-                || prior
-                    .end
-                    .as_ref()
-                    .is_some_and(|v| v["failure_kind"] != "runner_restart")
-            {
-                remove(&self.folder(id)?)?;
-            }
+            replace_folder = job.assigned_at.is_some()
+                && (prior.assigned_at.is_none()
+                    || !prior.restartable
+                    || prior
+                        .end
+                        .as_ref()
+                        .is_some_and(|v| v["failure_kind"] != "runner_restart"));
         }
         let task = Arc::new(Activity {
             assignment: job.assigned_at.clone(),
+            started: AtomicBool::new(false),
             stop: Notify::new(),
             last_seen: Mutex::new(Instant::now()),
             log: Tail::default(),
-            blocks_restart: !restartable,
+            blocks_restart: job.assigned_at.is_some() && !restartable && !stopped,
             docker: job.docker == Some(true),
             quota: job.disk_gb.map(|n| (n * ((1u64 << 30) as f64)) as u64),
             cutoff: Mutex::default(),
         });
         {
             let mut state = self.registry.lock().unwrap();
-            ensure!(!state.closing || restartable, "runner is closing");
-            if task.docker {
+            // A complete list may have changed while the record was read.
+            ensure!(state.stopped(&job)? == stopped, "assignment changed");
+            ensure!(!state.closing || !task.blocks_restart, "runner is closing");
+            if task.docker && !stopped && job.assigned_at.is_some() {
                 ensure!(
                     state.probes.docker_bytes.is_some() && state.probes.residue == 0,
                     "Docker unavailable"
@@ -379,16 +524,50 @@ impl Jobs {
         }
         let _registration = Registration(self, id);
         let folder = self.folder(id)?;
+        if replace_folder {
+            remove(&folder)?;
+        }
+        if job.assigned_at.is_none() {
+            // Legacy jobs can run again in the same folder. An interrupted
+            // attempt must not expose an end left by an earlier invocation.
+            remove(&path)?;
+        }
         let mut record = Record {
             assigned_at: job.assigned_at.clone(),
             restartable,
             end: None,
+            docker: task.docker,
         };
-        save(&path, &record)?;
-        let result = if job.stop == Some(true) {
-            Ok(receipt(&job, "stopped", None, "Stopped", None, "", ""))
+        let stopped_end = || receipt(&job, "stopped", None, "Stopped", None, "", "");
+        let result = if stopped {
+            Ok(stopped_end())
         } else {
-            self.execute(&job, &folder, &task).await
+            let prepared = tokio::select! {
+                biased;
+                _ = task.stop.notified() => Ok(true),
+                result = self.prepare(&job, &folder) => result.map(|()| false),
+            };
+            match prepared {
+                Err(error) => Err(error),
+                Ok(true) => Ok(stopped_end()),
+                Ok(false) => {
+                    let refused = tokio::select! {
+                        biased;
+                        _ = task.stop.notified() => true,
+                        reply = start() => reply?,
+                    };
+                    if refused {
+                        Ok(stopped_end())
+                    } else {
+                        if job.assigned_at.is_some() {
+                            save(&path, &record)?;
+                        }
+                        *task.last_seen.lock().unwrap() = Instant::now();
+                        task.started.store(true, Ordering::Release);
+                        self.execute(&job, &folder, &task).await
+                    }
+                }
+            }
         };
         let end = match result {
             Ok(value) => value,
@@ -408,7 +587,7 @@ impl Jobs {
         Ok(end)
     }
 
-    async fn execute(&self, job: &Job, folder: &Path, task: &Activity) -> Result<Value> {
+    async fn prepare(&self, job: &Job, folder: &Path) -> Result<()> {
         fs::create_dir_all(folder)?;
         let work = inside(folder, "work")?;
         if !work.is_dir() {
@@ -424,8 +603,14 @@ impl Jobs {
             )?;
             fs::rename(stage.path(), &work)?;
         }
-        let out = directory(folder, "out")?;
+        directory(folder, "out")?;
         directory(folder, "tmp")?;
+        Ok(())
+    }
+
+    async fn execute(&self, job: &Job, folder: &Path, task: &Activity) -> Result<Value> {
+        let work = inside(folder, "work")?;
+        let out = inside(folder, "out")?;
         let duration = Duration::try_from_secs_f64(job.hours.unwrap_or(1.) * 3600.)?;
         ensure!(
             duration <= Duration::from_secs(31_536_000),

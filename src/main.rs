@@ -163,6 +163,7 @@ fn main() -> ExitCode {
             println!("dev");
             Ok(true)
         }
+        Some("__watcher") if args.len() == 2 => return runner_rust::services::watcher_child(),
         Some("__synthetic") if args.len() >= 4 => {
             synthetic::child(&args[2], &args[3]).map(|()| true)
         }

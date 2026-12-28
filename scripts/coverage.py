@@ -293,6 +293,12 @@ relate("execute/tests", "tests/continuity", "only_acknowledged_threads_survive_r
        "a_session_whose_last_turn_was_cut_off_resumes_and_is_told_to_check_what_it_did")
 
 
+relate("state", "tests/retention", "sync_removes_three_old_runs_at_a_time_and_restart_reclaims_space",
+       "finished_runs_are_forgotten_a_few_at_a_time_and_their_space_goes_back_at_the_next_start")
+LINKS[("jobs.rs", "an_end_is_kept_until_the_hub_has_it_and_its_command_never_runs_twice")].append(
+    ("tests/runner.rs", "compute_outage_then_process_kill_reuses_end_without_second_start"))
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

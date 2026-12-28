@@ -122,6 +122,25 @@ pub(super) fn fake(work: &Path, description: &str, id: &str, docker: bool) -> Re
     if docker {
         cmd.env("COMPOSE_PROJECT_NAME", format!("tico-{id}"));
     }
+    // A hard exit skips Group::drop. All fixture commands are direct children
+    // with no descendants, so Linux can end them even if the worker is killed.
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: only async-signal-safe operations in the forked child.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Cover a parent death between fork and installing the signal.
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     Ok(cmd)
 }
 
@@ -148,7 +167,7 @@ pub(super) async fn drain(mut pipe: impl AsyncRead + Unpin, tail: Tail) -> Resul
 }
 
 pub(super) fn log(tail: &Tail) -> String {
-    String::from_utf8_lossy(&tail.lock().unwrap()).into_owned()
+    String::from_utf8_lossy(&tail.lock().unwrap()).replace('\0', "")
 }
 
 pub(super) async fn setup(work: &Path, description: &str) -> Result<()> {

@@ -1,15 +1,34 @@
 //! Parse employee manifests without executing tags, and read harness capability data.
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+mod catalog;
+mod compatibility;
+mod tools;
+
+pub use catalog::{Auth, Capabilities, Catalog, Harness, Install, Login, SignInStatus, Update};
+pub use compatibility::{Versions, newer, version_key};
+pub use tools::{Located, ToolStatus, search_path};
+
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 use yaml_rust2::{
     parser::{Event, Parser},
     scanner::TScalarStyle,
 };
 
-fn scalar(s: String, plain: bool, tag: &str) -> Value {
-    if !plain && tag.is_empty() || tag == "str" {
+fn scalar(s: String, style: TScalarStyle, tag: Option<yaml_rust2::parser::Tag>) -> Value {
+    let resolve = match tag {
+        None => style == TScalarStyle::Plain,
+        Some(tag) => {
+            matches!(tag.handle.as_str(), "!!" | "tag:yaml.org,2002:")
+                && matches!(tag.suffix.as_str(), "null" | "bool" | "int" | "float")
+        }
+    };
+    if !resolve {
         return Value::String(s);
     }
     match s.as_str() {
@@ -22,44 +41,44 @@ fn scalar(s: String, plain: bool, tag: &str) -> Value {
         }
         _ => {}
     }
-    let raw = s.replace('_', "");
-    let abs = raw.trim_start_matches(['-', '+']);
-    let sign = if raw.starts_with('-') { -1 } else { 1 };
-    if abs.len() + 1 >= raw.len() && abs.starts_with(|c: char| c.is_ascii_digit()) {
-        let value = if let Some(hex) = abs.strip_prefix("0x") {
-            i64::from_str_radix(hex, 16).ok()
-        } else if let Some(binary) = abs.strip_prefix("0b") {
-            i64::from_str_radix(binary, 2).ok()
-        } else if abs.starts_with('0') {
-            i64::from_str_radix(abs, 8).ok()
-        } else if abs.contains(':') {
-            let mut terms = abs.split(':');
-            terms
-                .next()
-                .and_then(|head| head.parse::<i64>().ok())
-                .and_then(|n| {
-                    terms.try_fold(n, |n, part| {
-                        let digit = part.parse::<u8>().ok()?;
-                        if digit >= 60 || part.len() > 2 {
-                            return None;
-                        }
-                        n.checked_mul(60)?.checked_add(i64::from(digit))
-                    })
-                })
-        } else {
-            abs.parse().ok()
-        };
-        if let Some(n) = value {
-            return json!(sign * n);
-        }
-    }
-    if (raw.contains('.') || tag == "float")
-        && let Ok(float) = raw.parse::<f64>()
-        && float.is_finite()
+    static INTEGER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+-]?(?:0|0[0-7_]+|0x[0-9a-fA-F_]+|0b[01_]+|[1-9][0-9_]*(?::[0-5]?[0-9])*)$")
+            .unwrap()
+    });
+    static FLOAT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+-]?(?:[0-9][0-9_]*\.[0-9_]*|\.[0-9_]+)(?:[eE][+-][0-9]+)?$").unwrap()
+    });
+    if INTEGER.is_match(&s)
+        && let Some(number) = integer(&s)
     {
-        return json!(float);
+        return json!(number);
+    }
+    if FLOAT.is_match(&s)
+        && let Ok(number) = s.replace('_', "").parse::<f64>()
+        && number.is_finite()
+    {
+        return json!(number);
     }
     Value::String(s)
+}
+
+fn integer(raw: &str) -> Option<i64> {
+    let sign = if raw.starts_with('-') { -1 } else { 1 };
+    let body = raw.trim_start_matches(['+', '-']).replace('_', "");
+    let mut parts = body.split(':');
+    let part = parts.next()?;
+    let (base, digits) = match part {
+        "0" if raw.ends_with('_') => return None,
+        _ if part.starts_with("0x") => (16, &part[2..]),
+        _ if part.starts_with("0b") => (2, &part[2..]),
+        _ if part.starts_with('0') => (8, part),
+        _ => (10, part),
+    };
+    let head = i64::from_str_radix(digits, base).ok()?;
+    let total = parts.try_fold(head, |n, part| {
+        n.checked_mul(60)?.checked_add(part.parse().ok()?)
+    })?;
+    Some(total * sign)
 }
 
 struct Document<'a> {
@@ -85,14 +104,7 @@ impl Document<'_> {
                     .ok_or_else(|| anyhow::anyhow!("expanded manifest too large"))?;
                 return Ok(value.clone());
             }
-            Event::Scalar(text, style, id, tag) => (
-                id,
-                scalar(
-                    text,
-                    style == TScalarStyle::Plain,
-                    tag.as_ref().map_or("", |t| t.suffix.as_str()),
-                ),
-            ),
+            Event::Scalar(text, style, id, tag) => (id, scalar(text, style, tag)),
             Event::SequenceStart(id, _) => {
                 let mut items = vec![];
                 loop {
@@ -114,17 +126,8 @@ impl Document<'_> {
                     let merge =
                         matches!(&e,Event::Scalar(key,TScalarStyle::Plain,_,None) if key=="<<");
                     let key = match self.read(e, depth + 1)? {
-                        Value::String(s) => s,
-                        Value::Bool(v) => {
-                            if v {
-                                "True".into()
-                            } else {
-                                "False".into()
-                            }
-                        }
-                        Value::Number(n) => n.to_string(),
-                        Value::Null => "None".into(),
-                        _ => bail!("non-scalar key"),
+                        Value::Object(_) | Value::Array(_) => bail!("non-scalar key"),
+                        key => py_str(&key),
                     };
                     let e = self.next()?;
                     let v = self.read(e, depth + 1)?;
@@ -185,74 +188,81 @@ pub fn parse(input: &str) -> Result<Value> {
     Ok(value)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Harness {
-    pub id: String,
-    pub host: String,
-    pub name: String,
-    pub executable: String,
-    pub runtime: Option<String>,
-    pub providers: Vec<String>,
-    pub capabilities: Value,
-    #[serde(default)]
-    pub version: Value,
-    #[serde(flatten)]
-    pub metadata: HashMap<String, Value>,
+/// Prefer the current spelling even if the file turns out to contain invalid YAML.
+pub fn manifest_path(folder: &Path) -> PathBuf {
+    let current = folder.join("bot.yaml");
+    let old = folder.join("employee.yaml");
+    if !current.is_file() && old.is_file() {
+        old
+    } else {
+        current
+    }
 }
-impl Harness {
-    pub fn parse(text: &str) -> Result<Self> {
-        let spec: Self = toml::from_str(text)?;
-        for field in [&spec.id, &spec.host, &spec.executable] {
-            crate::hub::segment(field)?;
+
+pub fn read(folder: &Path) -> Result<Value> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::fs::File::open(manifest_path(folder))?
+        .take(1_800_001)
+        .read_to_string(&mut input)?;
+    parse(&input)
+}
+
+/// Null is an explicit override, so a legacy name only fills an absent field.
+pub fn pick<'a>(doc: &'a Value, current: &str, legacy: &str) -> Option<&'a Value> {
+    doc.get(current).or_else(|| doc.get(legacy))
+}
+
+pub fn tools_of(doc: &Value) -> &Value {
+    pick(doc, "tools", "access").unwrap_or(&Value::Null)
+}
+
+pub fn py_str(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Null => "None".into(),
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap_or_default();
+            if f.fract() == 0. && f.abs() < 1e16 {
+                format!("{f:.1}")
+            } else {
+                f.to_string()
+            }
         }
-        ensure!(
-            spec.capabilities.is_object() && !spec.providers.is_empty(),
-            "invalid harness"
-        );
-        Ok(spec)
+        _ => value.to_string(),
     }
-    pub fn compatible(&self, version: &str) -> bool {
-        let key = |v: &str| {
-            v.trim_start_matches('v')
-                .split('.')
-                .map(str::parse::<u64>)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()
-        };
-        let Some(candidate) = key(version) else {
-            return false;
-        };
-        if self.version["minimum"]
-            .as_str()
-            .and_then(key)
-            .is_some_and(|v| candidate < v)
-        {
-            return false;
-        }
-        !self.version["broken"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|expr| {
-                expr.split_whitespace().all(|term| {
-                    let Some(target) = key(term.trim_start_matches(['<', '>', '='])) else {
-                        return false;
-                    };
-                    if term.starts_with(">=") {
-                        candidate >= target
-                    } else if term.starts_with("<=") {
-                        candidate <= target
-                    } else if term.starts_with('>') {
-                        candidate > target
-                    } else if term.starts_with('<') {
-                        candidate < target
-                    } else {
-                        candidate == target
-                    }
-                })
-            })
+}
+
+pub fn text_or_empty(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null | Value::Bool(false)) => String::new(),
+        Some(Value::Number(n)) if n.as_f64() == Some(0.) => String::new(),
+        Some(Value::Array(a)) if a.is_empty() => String::new(),
+        Some(Value::Object(o)) if o.is_empty() => String::new(),
+        Some(v) => py_str(v),
     }
+}
+
+/// Older bot files described Antigravity as a Gemini harness. Preserve only the
+/// combinations the server migration moved, including the Flash rename.
+pub fn matches_runtime(doc: &Value, expected: &Value) -> bool {
+    if !doc.is_object() || !expected.is_object() {
+        return false;
+    }
+    let omitted = |k: &str| doc[k].is_null() || doc[k] == "";
+    let agrees = |k: &str| omitted(k) || doc[k] == expected[k];
+    if agrees("runtime") && agrees("model") {
+        return true;
+    }
+    let migrated =
+        doc["harness"] == "antigravity" || (omitted("harness") && doc["model"] == "gemini-4-neon");
+    let renamed = doc["model"] == "gemini-3.8-flash" && expected["model"] == "gemini-4-hydrogen";
+    expected["runtime"] == "antigravity"
+        && migrated
+        && (omitted("runtime") || doc["runtime"] == "gemini")
+        && (agrees("model") || renamed)
 }
 
 #[cfg(test)]

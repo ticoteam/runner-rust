@@ -7,7 +7,7 @@ mod workers;
 
 pub use prompts::{PromptState, goal_event, prompt, task_goal, waiting_on};
 pub use skills::{bundle_sha, prepare_skills};
-pub use watchers::{WatchSpec, events, watchers};
+pub use watchers::{WatchSpec, events, watcher_child, watchers};
 pub use workers::{Searches, broad_search, drain_rewrites, rewrite_result};
 
 use crate::{
@@ -109,9 +109,8 @@ pub fn readiness(assignments: &Value) -> Value {
             problems.push("Missing checkout");
         }
         let valid = declared(entry).is_ok_and(|doc| {
-            ["name", "runtime", "model"]
-                .iter()
-                .all(|k| doc[*k].is_null() || expected[*k].is_null() || doc[*k] == expected[*k])
+            (doc["name"].is_null() || expected["name"].is_null() || doc["name"] == expected["name"])
+                && manifest::matches_runtime(&doc, expected)
                 && watchers(&doc["watchers"]).is_ok()
         });
         if !valid {
@@ -193,6 +192,7 @@ pub struct Services {
     directory: PathBuf,
     hub: Hub,
     due: BTreeMap<(String, String), Instant>,
+    workers: Option<watchers::Workers>,
     published: BTreeSet<String>,
     accepted: BTreeMap<String, String>,
     searches: Searches,
@@ -204,6 +204,7 @@ impl Services {
             directory: subdir(&state::temporary(root)?, "services")?,
             hub,
             due: BTreeMap::new(),
+            workers: None,
             published: BTreeSet::new(),
             accepted: BTreeMap::new(),
             searches: Searches::default(),
@@ -220,8 +221,31 @@ impl Services {
         Ok(())
     }
 
-    /// Each assignment supplies its synthetic watcher output, publication
-    /// result and optional instruction text. No repository code is executed.
+    /// Enable the development executable's fixed watcher scenarios. The
+    /// supervisor polls completions independently of the heartbeat.
+    pub fn background_watchers(mut self) -> Self {
+        self.workers = Some(watchers::Workers::default());
+        self
+    }
+
+    pub fn watchers_busy(&self) -> bool {
+        self.workers.as_ref().is_some_and(watchers::Workers::busy)
+    }
+
+    pub async fn watcher_finished(&mut self) {
+        if let Some(workers) = &mut self.workers {
+            workers.finish_one().await;
+        }
+    }
+
+    pub fn cancel_watchers(&mut self) {
+        if let Some(workers) = &mut self.workers {
+            workers.cancel();
+        }
+    }
+
+    /// Supplied watcher results remain available for deterministic replay.
+    /// No repository code is executed.
     pub async fn tick(&mut self, assignments: &Value) -> Result<Value> {
         let mut reports = Vec::new();
         let mut errors = Vec::new();
@@ -232,6 +256,7 @@ impl Services {
         let mut bytes = 0;
         let mut pending = false;
         let mut valid = BTreeSet::new();
+        let mut programs = BTreeMap::new();
         for row in rows(assignments) {
             let Ok(bot) = segment(string(&row["bot"])) else {
                 continue;
@@ -281,6 +306,13 @@ impl Services {
             };
             for spec in specs {
                 let key = (bot.to_owned(), spec.name.clone());
+                let sample = &row["watcher_results"][&spec.name];
+                if !sample.is_object() {
+                    if self.workers.is_some() && spec.fixture() {
+                        programs.insert(key, spec);
+                    }
+                    continue;
+                }
                 valid.insert(key.clone());
                 let now = Instant::now();
                 if self.due.get(&key).is_some_and(|deadline| *deadline > now) {
@@ -288,10 +320,6 @@ impl Services {
                 }
                 self.due
                     .insert(key, now + std::time::Duration::from_secs(spec.every));
-                let sample = &row["watcher_results"][&spec.name];
-                if !sample.is_object() {
-                    continue;
-                }
                 match self.watch(bot, &spec, sample).await {
                     Ok(report) => reports.push(report),
                     Err(_) => errors
@@ -300,6 +328,14 @@ impl Services {
             }
         }
         self.due.retain(|key, _| valid.contains(key));
+        if let Some(workers) = &mut self.workers {
+            workers.tick(
+                &self.directory,
+                &self.hub,
+                programs,
+                !rows(assignments).is_empty(),
+            );
+        }
         let end = self.searches.observe(assignments);
         let rewrites = if assignments["inbox_rewrites"] == true {
             drain_rewrites(&self.hub).await?

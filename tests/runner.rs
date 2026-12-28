@@ -42,6 +42,9 @@ struct Data {
     burst: bool,
     start_keys: Vec<String>,
     compute: bool,
+    stop_compute: bool,
+    refuse_end: Option<StatusCode>,
+    receipt_keys: Vec<String>,
     job_receipts: Vec<Value>,
 }
 type Shared = Arc<Mutex<Data>>;
@@ -89,7 +92,8 @@ async fn route(
                 reply["turns_at_once"] = json!(0);
             }
             if hub.compute {
-                reply["compute_jobs"] = json!([{"id":"worker","assigned_at":"a1","stop":false}]);
+                reply["compute_jobs"] =
+                    json!([{"id":"worker","assigned_at":"a1","stop":hub.stop_compute}]);
             }
             reply
         }
@@ -220,9 +224,15 @@ impl Fixture {
             .route("/api/v2/{*path}", post(route))
             .route("/api/v2/runners/compute/worker",get(||async{
                 Json(json!({"id":"worker","assigned_at":"a1","command":"echo completed","memory_gb":1.0,"hours":1.0,"files_base64":""}))
-            }).post(|State(shared):State<Shared>,Json(body):Json<Value>|async move{
-                shared.lock().unwrap().job_receipts.push(body);
-                Json(json!({"stop":false}))
+            }).post(|State(shared):State<Shared>,headers:HeaderMap,Json(body):Json<Value>|async move{
+                let mut h = shared.lock().unwrap();
+                let end = body["state"] != "running";
+                h.receipt_keys.push(key(&headers));
+                h.job_receipts.push(body);
+                if end && let Some(status) = h.refuse_end {
+                    return bad(status, "refused");
+                }
+                Json(json!({"stop":false})).into_response()
             }))
             .route(
                 "/api/v2/runners/assignments",
@@ -655,5 +665,52 @@ async fn burst_cutoff_yields_only_a_resumable_primary_turn() -> Result<()> {
             .unwrap()
             .contains("review")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compute_outage_then_process_kill_reuses_end_without_second_start() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    {
+        let mut hub = f.hub.lock().unwrap();
+        hub.paused = true;
+        hub.compute = true;
+        hub.refuse_end = Some(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut child = f.command().args(["run", "--once"]).spawn()?;
+    timeout(Duration::from_secs(15), async {
+        while f.hub.lock().unwrap().job_receipts.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    child.kill().await?;
+    f.hub.lock().unwrap().refuse_end = None;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.job_receipts.len(), 3);
+    assert_eq!(h.job_receipts[0]["starting"], true);
+    assert_eq!(h.job_receipts[1]["exit_code"], 0);
+    assert_eq!(h.job_receipts[1], h.job_receipts[2]);
+    assert_eq!(h.receipt_keys[1], h.receipt_keys[2]);
+    assert_ne!(h.receipt_keys[0], h.receipt_keys[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_listing_reports_once_even_if_the_end_is_permanently_refused() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    {
+        let mut hub = f.hub.lock().unwrap();
+        hub.paused = true;
+        hub.compute = true;
+        hub.stop_compute = true;
+        hub.refuse_end = Some(StatusCode::GONE);
+    }
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.job_receipts.len(), 1);
+    assert_eq!(h.job_receipts[0]["state"], "stopped");
+    assert_eq!(h.job_receipts[0]["assigned_at"], "a1");
     Ok(())
 }
