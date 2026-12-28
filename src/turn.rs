@@ -1179,7 +1179,8 @@ impl Engine {
             };
             let mut reused = false;
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
-            let cut = self.synthetic_faults && runtime == "codex";
+            let codex = runtime == "codex";
+            let cut = self.synthetic_faults && codex;
             if cut
                 && settings["synthetic_case"] == "exit-while-parked"
                 && let Some(previous) = &mut warm
@@ -1457,7 +1458,7 @@ impl Engine {
             }
             // A retained server can disappear during hub admission. Once
             // admitted, do not send or replay its prompt in another process.
-            if reused && runtime == "codex" && worker.child.try_wait()?.is_some() {
+            if reused && codex && worker.child.try_wait()?.is_some() {
                 let failure = worker.finish_exit().await?;
                 worker
                     .apply(failure, &stream, &mut report, &self.store, id)
