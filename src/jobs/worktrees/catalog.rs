@@ -144,6 +144,10 @@ impl Repository {
     /// The fixture source is a normal working copy. Fetch the exact commit
     /// into it, then fast-forward a clean main branch under the repository lock.
     pub(super) async fn publish_main(&self, head: &str) -> Result<()> {
+        self.publish_branch(head, "refs/heads/main").await
+    }
+
+    pub(super) async fn publish_branch(&self, head: &str, branch: &str) -> Result<()> {
         self.verify()?;
         let source = &self.source;
         main_branch(source).await?;
@@ -154,8 +158,8 @@ impl Repository {
             "source has local work"
         );
         ensure!(
-            self.ancestor(revision(head)?, "refs/heads/main").await?,
-            "commit no longer on main"
+            self.ancestor(revision(head)?, branch).await?,
+            "commit no longer on its branch"
         );
         git(
             source,

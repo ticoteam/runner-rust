@@ -41,6 +41,8 @@ pub(crate) struct Checkout {
 enum Managed {
     Base(Repository),
     Task(Box<Tree>),
+    Session(Box<Tree>),
+    Pass(Box<memory::Pass>),
 }
 
 impl Checkout {
@@ -48,13 +50,43 @@ impl Checkout {
         git(&self.directory, args).await
     }
 
-    pub(crate) async fn commit_memory(&self, run_id: &str) -> Result<bool> {
+    pub(crate) fn is_pass(&self) -> bool {
+        matches!(self.managed, Managed::Pass(_))
+    }
+
+    pub(crate) async fn discard_pass(&self) -> Result<Vec<String>> {
+        let Managed::Pass(pass) = &self.managed else {
+            anyhow::bail!("expected a disposable memory pass")
+        };
+        self.check_identity()?;
+        pass.changes().await
+    }
+
+    fn check_identity(&self) -> Result<()> {
         let dir = &self.directory;
         ensure!(
             dir.canonicalize()? == *dir && self.binding[1] == identity(dir)?,
             "checkout changed during the turn"
         );
+        Ok(())
+    }
+
+    pub(crate) async fn finish_memory(&self, run_id: &str, stateless: bool) -> Result<()> {
+        self.check_identity()?;
+        if let Managed::Session(tree) = &self.managed {
+            return tree.finish_session(run_id, !stateless).await;
+        }
+        if !stateless {
+            self.commit_memory(run_id).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn commit_memory(&self, run_id: &str) -> Result<bool> {
+        self.check_identity()?;
+        let dir = &self.directory;
         let admin = match &self.managed {
+            Managed::Pass(_) => anyhow::bail!("cannot publish a memory pass"),
             Managed::Base(repo) => {
                 repo.verify_base()?;
                 ensure!(
@@ -63,7 +95,7 @@ impl Checkout {
                 );
                 dir.join(".git")
             }
-            Managed::Task(tree) => {
+            Managed::Task(tree) | Managed::Session(tree) => {
                 tree.repo.verify_base()?;
                 tree.verify().await?;
                 tree.registration()?
@@ -212,6 +244,10 @@ impl Checkouts {
             _ => anyhow::bail!("expected a fixture repository name"),
         };
         if row.is_null() && name.is_empty() {
+            ensure!(
+                !freshness::enabled(&attempt["config"]["memory_pass"]),
+                "memory pass requires its own checkout"
+            );
             return Ok(None);
         }
         let jobs = Jobs::new(root)?;
@@ -231,14 +267,19 @@ impl Checkouts {
         let repo = Repository::new(&jobs.root, name)?;
         let repository = lock(&jobs.root, &format!("repository:{}", repo.name))?;
         let config = &attempt["config"];
-        let task_lane = attempt["lane"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("task:"));
+        let lane = crate::placement::Lane::of(attempt)?;
+        let task_lane = lane.name.strip_prefix("task:");
+        let pass = freshness::enabled(&config["memory_pass"]);
+        if pass {
+            ensure!(
+                row.is_null() && task_lane.is_some() && !shared(config),
+                "memory pass requires a private task"
+            );
+        }
         let (managed, warning, guards) = if row.is_null()
             && let Some(task) = task_lane
             && !shared(config)
-            && config["session"] != "bot"
-            && config["memory_pass"] != true
+            && (config["session"] != "bot" || config["stateless"] == true || pass)
             && !attempt["make_page"]["task"].is_object()
             && (attempt["personal"].is_null() || attempt["personal"] == false)
         {
@@ -251,16 +292,28 @@ impl Checkouts {
                 }
             }
             crate::jobs::storage::key(task)?;
+            if pass {
+                let copy = memory::Pass::open(repo, task).await?;
+                let directory = copy.directory().to_owned();
+                return Ok(Some(Checkout {
+                    binding: json!([row, identity(&directory)?]),
+                    directory,
+                    warning: None,
+                    managed: Managed::Pass(Box::new(copy)),
+                    _guards: vec![],
+                }));
+            }
             if !repo.base.try_exists()? {
                 repo.sync().await?;
             }
             let session = session::open(&jobs.root, repo, task, attempt).await?;
             (
-                Managed::Task(Box::new(session.tree)),
+                Managed::Session(Box::new(session.tree)),
                 None,
                 session.guards.into_iter().map(Arc::new).collect::<Vec<_>>(),
             )
         } else if row.is_null() {
+            ensure!(!pass, "memory pass requires a private checkout");
             let repository = Arc::new(repository);
             let warning = self.refresh(bot, attempt, &repo, &repository).await?;
             git(&repo.base, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
@@ -300,7 +353,8 @@ impl Checkouts {
         };
         let directory = match &managed {
             Managed::Base(repo) => repo.base.clone(),
-            Managed::Task(tree) => tree.dir.clone(),
+            Managed::Task(tree) | Managed::Session(tree) => tree.dir.clone(),
+            Managed::Pass(copy) => copy.directory().to_owned(),
         };
         Ok(Some(Checkout {
             binding: json!([row, identity(&directory)?]),

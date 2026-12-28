@@ -149,3 +149,51 @@ async fn dirty_memory_does_not_publish_an_unrelated_local_commit() -> Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn memory_notes_keep_both_appends_but_state_conflicts_stay_local() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let jobs = Jobs::new(root.path())?;
+    let repo = Repository::new(&jobs.root, "demo/notes")?;
+    repo.seed(&json!({"files":{"memory/notes.md":"initial\n","memory/state.md":"ready\n"}}))
+        .await?;
+    let turns = Checkouts::default();
+    let mut row = json!({"bot":"demo","config":{"repo":repo.name}});
+    for lane in ["main", "task:issue"] {
+        row["lane"] = json!(lane);
+        let checkout = turns.prepare(root.path(), &row).await?.unwrap();
+        let dir = &checkout.directory;
+        let notes = dir.join("memory/notes.md");
+        let before = fs::read_to_string(&notes)?;
+        fs::write(&notes, format!("{before}mine {lane}\n"))?;
+        repo.seed(&json!({"files":{"memory/notes.md":format!("{before}other {lane}\n")}}))
+            .await?;
+        checkout.finish_memory("notes", false).await?;
+        let after = fs::read_to_string(&notes)?;
+        assert!(after.contains(&format!("mine {lane}\n")));
+        assert!(after.contains(&format!("other {lane}\n")));
+        assert!(!after.contains("<<<<<<<"));
+        assert_eq!(
+            fs::read_to_string(repo.source.join("memory/notes.md"))?,
+            after
+        );
+        assert!(!dir.join(".gitattributes").try_exists()?);
+        assert!(!repo.base.join(".git/info/attributes").try_exists()?);
+        assert_eq!(git(dir, &["status", "--porcelain"]).await?, "");
+    }
+    let checkout = turns.prepare(root.path(), &row).await?.unwrap();
+    let dir = &checkout.directory;
+    fs::write(dir.join("memory/state.md"), "mine\n")?;
+    repo.seed(&json!({"files":{"memory/state.md":"theirs\n"}}))
+        .await?;
+    let problem = checkout.finish_memory("state", false).await.unwrap_err();
+    assert!(problem.to_string().contains("memory/state.md"));
+    assert_eq!(fs::read_to_string(dir.join("memory/state.md"))?, "mine\n");
+    assert_eq!(
+        fs::read_to_string(repo.source.join("memory/state.md"))?,
+        "theirs\n"
+    );
+    assert_eq!(git(dir, &["status", "--porcelain"]).await?, "");
+    assert_eq!(git(dir, &["ls-files", "-u"]).await?, "");
+    Ok(())
+}

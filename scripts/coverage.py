@@ -1547,6 +1547,44 @@ relate("execute/tests","tests/drain_start",
        "planned_drain_resolves_the_in_flight_start_before_deciding_to_hand_back",
        "drain_execute_returns_workers_waiting_for_initial_or_renewed_start_places")
 
+prompt_facts = "tests/prompt_facts"
+relate("prompt", prompt_facts, "current_sender_and_message_identify_work_even_when_rules_are_held",
+       "a_persons_ask_is_filed_for_them_from_their_message_and_a_bots_is_not")
+relate("prompt", prompt_facts, "page_references_preserve_attribution_and_quote_only_pointer_fields",
+       "every_goals_message_from_a_person_gets_the_card_hint_and_a_bots_does_not",
+       "the_page_a_message_names_is_quoted_as_data_never_as_instructions",
+       "a_turn_from_the_ask_panel_names_the_page_it_was_asked_from")
+relate("prompt", prompt_facts, "current_updates_and_spoken_instructions_survive_a_short_prompt",
+       "only_a_turn_from_the_updates_chat_carries_the_updates_it_was_handed",
+       "this_turns_own_lines_are_never_taken_for_standing_ones")
+relate("prompt", prompt_facts, "checkpoints_follow_the_active_task_and_session",
+       "resumed_task_models_receive_the_current_checkpoint_without_changing_bot_lane_prompts")
+relate("prompt", prompt_facts, "stateless_checkout_keeps_branch_and_sync_facts_without_persistence_advice",
+       "a_stateless_bot_is_told_to_keep_no_memory_and_is_pointed_at_neither_memory_nor_state")
+relate("prompt", prompt_facts, "page_creation_uses_the_supplied_request_in_scratch_only",
+       "make_page_prompt_uses_normal_rights_and_request_scratch",
+       "a_make_page_turn_keeps_its_run_header_at_its_tail")
+relate("prompt", "src/services/prompts/facts", "editable_material_is_excluded_from_guidance",
+       "standing_lines_leave_editable_data_in_the_turn_text",
+       "every_turn_is_told_to_act_on_reversible_steps")
+
+memory_cases = "src/jobs/worktrees/memory/tests"
+relate("gittests", "src/jobs/worktrees/memory/lane",
+       "task_lane_replays_two_commits_retries_a_race_and_keeps_the_run",
+       "a_task_lane_commits_its_memory_stamps_its_run_and_lands_beside_the_other_lanes")
+relate("gittests", memory_cases, "stateless_session_publishes_task_work_but_never_stages_its_memory",
+       "a_stateless_task_lane_commits_no_memory_and_leaves_what_it_wrote_in_memory_as_it_is")
+relate("gittests", memory_cases, "staged_session_publishes_only_memory_without_losing_the_index "
+       "staged_memory_retry_preserves_the_base_index_and_working_copy",
+       "a_memory_commit_takes_only_the_memory_folders_and_leaves_other_staged_changes_staged",
+       "a_memory_pass_keeps_a_file_staged_in_one_version_and_edited_in_another")
+relate("gittests", memory_cases, "memory_pass_discards_its_commits_and_edits_without_reusing_a_task",
+       "a_memory_pass_checkout_drops_its_edits_and_commits_and_leaves_main_alone",
+       "a_memory_pass_with_nothing_changed_discards_nothing_and_says_so")
+relate("gittests", "src/jobs/worktrees/memory/publication/tests",
+       "memory_notes_keep_both_appends_but_state_conflicts_stay_local",
+       "memory_notes_both_checkouts_added_to_keep_both_sides_and_push")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

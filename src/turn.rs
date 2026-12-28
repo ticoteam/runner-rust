@@ -1098,6 +1098,7 @@ impl Engine {
                 break;
             }
             let keep = grant.is_none()
+                && !checkout.as_ref().is_some_and(|c| c.is_pass())
                 && call.is_none()
                 && plan.keep
                 && !space.disposable()
@@ -1423,6 +1424,7 @@ impl Engine {
             if !lost
                 && report.outcome == "completed"
                 && !space.disposable()
+                && !checkout.as_ref().is_some_and(|c| c.is_pass())
                 && (settings["files"]["publish"].is_array()
                     || settings["synthetic_integrations"]["files"] == true)
             {
@@ -1521,11 +1523,22 @@ impl Engine {
             first = false;
         }
         let writable = !space.disposable() && *control.borrow() == Control::Run;
+        let pass = checkout.as_ref().is_some_and(|c| c.is_pass());
+        if let Some(selected) = &checkout
+            && pass
+            && writable
+        {
+            let text = match selected.discard_pass().await {
+                Ok(changes) if changes.is_empty() => "Memory pass left no changes.".to_owned(),
+                Ok(changes) => format!("Discarded {} memory pass changes.", changes.len()),
+                Err(_) => "Could not inspect the disposable memory pass.".to_owned(),
+            };
+            stream.append("diagnostic", json!({"text":text})).await?;
+        }
         if let Some(selected) = &checkout
             && report.outcome == "completed"
             && writable
-            && attempt["config"]["stateless"] != true
-            && attempt["config"]["memory_pass"] != true
+            && !pass
             && matches!(
                 attempt["config"]["shared"],
                 Value::Null | Value::Bool(false)
@@ -1533,7 +1546,10 @@ impl Engine {
             && attempt["config"]["shared_from"]
                 .as_str()
                 .is_none_or(str::is_empty)
-            && selected.commit_memory(id).await.is_err()
+            && selected
+                .finish_memory(id, attempt["config"]["stateless"] == true)
+                .await
+                .is_err()
         {
             stream
                 .append(
@@ -1543,7 +1559,7 @@ impl Engine {
                 .await?;
         }
         drop(checkout);
-        if acknowledged && !space.disposable() && *control.borrow() == Control::Run {
+        if acknowledged && !pass && !space.disposable() && *control.borrow() == Control::Run {
             self.catalog.finish(attempt).await;
         }
         flight::mark(&self.store, id, "model_done");

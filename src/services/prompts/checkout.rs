@@ -31,6 +31,21 @@ pub(super) fn guidance(a: &Value, lines: &mut Vec<String>) {
     } else {
         lines.push(format!("Read {name} before starting work."));
     }
+    let session = &a["_session"];
+    if session.is_object() {
+        let branch = string(&session["branch"]);
+        let upstream = string(&session["upstream"]);
+        lines.push(format!(
+            "Keep task changes in the assigned checkout. Branch {} tracks {}.",
+            json!(branch),
+            json!(upstream)
+        ));
+        if config["memory_pass"] == true {
+            lines.push("Review only. Leave this temporary checkout unchanged.".into());
+        } else if config["stateless"] != true {
+            lines.push("At turn end the runner attempts to commit remaining changes in memory/ and knowledge/.".into());
+        }
+    }
 }
 
 impl PromptState {

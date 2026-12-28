@@ -1,12 +1,18 @@
 //! Commit only the two documented memory folders in a sealed fixture.
 use super::{Repository, Tree, git, inside, other_operation, revision};
-use crate::jobs::process::git_with_index;
+use crate::jobs::{
+    process::{git_status, git_with_index},
+    repositories::text,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs::File, io, path::Path};
 use tempfile::TempPath;
 
+mod lane;
+mod pass;
 mod publication;
+pub(super) use pass::Pass;
 #[cfg(test)]
 mod tests;
 
@@ -157,12 +163,36 @@ async fn prepare_update(
     let target = if repo.ancestor(head, &incoming).await? {
         incoming
     } else {
-        let tree = git(dir, &["merge-tree", "--write-tree", head, &incoming]).await?;
+        let rules = MergeRules::new(repo)?;
+        let (status, output) = git_status(
+            dir,
+            &[
+                "-c",
+                &rules.option,
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "-z",
+                head,
+                &incoming,
+            ],
+        )
+        .await?;
+        let mut fields = output.split('\0');
+        let tree = fields.next().context("missing merge tree")?;
+        if status.code() == Some(1) {
+            let paths = fields.take_while(|v| !v.is_empty()).collect::<Vec<_>>();
+            anyhow::bail!(
+                "source changes conflict with unpushed commits in {}",
+                paths.join(", ")
+            );
+        }
+        ensure!(status.success(), "memory merge failed");
         git(
             dir,
             &[
                 "commit-tree",
-                revision(&tree)?,
+                revision(tree)?,
                 "-p",
                 head,
                 "-p",
@@ -173,13 +203,38 @@ async fn prepare_update(
         )
         .await?
     };
+    check_collisions(dir, head, &target).await?;
+    Ok(target)
+}
+
+// A command-scoped attributes file leaves a bot's Git settings untouched.
+struct MergeRules {
+    _file: tempfile::NamedTempFile,
+    option: String,
+}
+
+impl MergeRules {
+    fn new(repo: &Repository) -> Result<Self> {
+        let file = tempfile::NamedTempFile::new_in(&repo.workspace)?;
+        std::fs::write(
+            file.path(),
+            "memory/**/*.md merge=union\nmemory/state.md merge=text\n",
+        )?;
+        Ok(Self {
+            option: format!("core.attributesFile={}", text(file.path())?),
+            _file: file,
+        })
+    }
+}
+
+async fn check_collisions(dir: &Path, head: &str, target: &str) -> Result<()> {
     // Include ignored files in this check. A new tracked directory can
     // collide with an untracked file at any component of its name.
     let local = git(dir, &["ls-files", "--others", "-z"]).await?;
     let local: BTreeSet<_> = local.split_terminator('\0').map(str::to_owned).collect();
     let changed = git(
         dir,
-        &["diff", "--name-only", "--no-renames", "-z", head, &target],
+        &["diff", "--name-only", "--no-renames", "-z", head, target],
     )
     .await?;
     for name in changed.split_terminator('\0') {
@@ -194,7 +249,7 @@ async fn prepare_update(
             .any(|path| local.contains(path));
         ensure!(!above && !below, "local file blocks catch-up: {name}");
     }
-    Ok(target)
+    Ok(())
 }
 
 async fn apply_update(dir: &Path, target: &str) -> Result<()> {

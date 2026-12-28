@@ -170,7 +170,7 @@ impl Repository {
         })
     }
 
-    fn configuration(&self, repo: &Path) -> Result<(PathBuf, String)> {
+    pub(super) fn configuration(&self, repo: &Path) -> Result<(PathBuf, String)> {
         let (git_dir, label) = if repo == self.mirror {
             (repo.to_owned(), "mirror")
         } else {
@@ -260,6 +260,10 @@ impl Repository {
 
     pub(super) fn verify_base(&self) -> Result<()> {
         self.check_config(&self.base, false)
+    }
+
+    pub(super) fn verify_source(&self) -> Result<()> {
+        self.check_config(&self.source, false)
     }
 
     /// The managed base follows only the sealed fixture's main branch.

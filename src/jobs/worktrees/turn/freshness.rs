@@ -11,7 +11,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 mod tests;
 
-fn enabled(value: &Value) -> bool {
+pub(super) fn enabled(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,

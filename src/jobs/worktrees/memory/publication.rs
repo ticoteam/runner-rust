@@ -7,7 +7,7 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 
-const MAIN: &str = "refs/heads/main";
+pub(super) const MAIN: &str = "refs/heads/main";
 
 async fn main_tip(repo: &Repository) -> Result<String> {
     repo.verify()?;
@@ -24,7 +24,7 @@ async fn main_tip(repo: &Repository) -> Result<String> {
 // A stale sender may lack the remote commit altogether. In that case Git
 // reports "fetch first" instead of "non-fast-forward". No other failure
 // authorizes a merge or a second push.
-async fn push(dir: &Path, bare: &Path, head: &str) -> Result<bool> {
+pub(super) async fn push(dir: &Path, bare: &Path, head: &str) -> Result<bool> {
     let mapping = format!("{}:{MAIN}", revision(head)?);
     let (status, report) = git_status(dir, &["push", "--porcelain", text(bare)?, &mapping]).await?;
     if status.success() {
@@ -52,24 +52,8 @@ impl Repository {
             "unpublished local history precedes memory"
         );
 
-        // The source has a checked-out main. Keep the receiver disposable so
-        // a refused push or source update cannot strand the shared mirror.
-        let receiver = tempfile::tempdir_in(&self.workspace)?;
+        let receiver = self.memory_receiver().await?;
         let bare = receiver.path();
-        git(
-            bare,
-            &[
-                "clone",
-                "--bare",
-                "--no-local",
-                "--template=",
-                "--single-branch",
-                "--branch=main",
-                text(&self.source)?,
-                ".",
-            ],
-        )
-        .await?;
         if push(&self.base, bare, &head).await? {
             return self.publish_main(&head).await;
         }
@@ -98,5 +82,27 @@ impl Repository {
             "memory push retry failed"
         );
         self.publish_main(&target).await
+    }
+
+    // The source has a checked-out main. Keep the receiver disposable so
+    // a refused push or source update cannot strand the shared mirror.
+    pub(super) async fn memory_receiver(&self) -> Result<tempfile::TempDir> {
+        self.verify()?;
+        let receiver = tempfile::tempdir_in(&self.workspace)?;
+        git(
+            receiver.path(),
+            &[
+                "clone",
+                "--bare",
+                "--no-local",
+                "--template=",
+                "--single-branch",
+                "--branch=main",
+                text(&self.source)?,
+                ".",
+            ],
+        )
+        .await?;
+        Ok(receiver)
     }
 }
