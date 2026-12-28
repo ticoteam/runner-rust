@@ -13,6 +13,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut thread = Uuid::new_v4().to_string();
     let mut turn = String::new();
     let mut pi_round = 0;
+    let mut busy_round = 0;
+    let mut resumed = false;
     let mut compacted = false;
     let mut pause_first = case == "hang-first";
     let mut followup: Option<String> = None;
@@ -44,6 +46,11 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ))?,
             (_, "initialized") => (),
             ("codex", "thread/start" | "thread/resume" | "thread/fork") => {
+                if method == "thread/resume" && case == "busy-missing" {
+                    send(json!({"id":id,"error":{"code":-32000,"message":"thread not found"}}))?;
+                    continue;
+                }
+                resumed = method == "thread/resume";
                 if case == "close-before-thread" {
                     return Ok(());
                 }
@@ -81,6 +88,28 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
+                if case.starts_with("busy-") {
+                    anyhow::ensure!(p["threadId"] == thread, "busy retry changed threads");
+                    let input = p["input"].as_array().expect("turn input");
+                    anyhow::ensure!(
+                        input.is_empty() == (busy_round > 0),
+                        "busy retry duplicated input"
+                    );
+                    busy_round += 1;
+                    if !resumed && (case != "busy-once" || busy_round == 1) {
+                        if busy_round == 1 && case != "busy-before" {
+                            send(
+                                json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,
+                                "item":{"id":"fixture-action","type":"commandExecution","command":"echo synthetic","exitCode":0}}}),
+                            )?;
+                        }
+                        send(
+                            json!({"method":"turn/completed","params":{"threadId":thread,
+                            "turn":{"id":turn,"status":"failed","error":{"message":"Selected model is at capacity.","codexErrorInfo":"serverOverloaded"}}}}),
+                        )?;
+                        continue;
+                    }
+                }
                 if case == "slow-input" {
                     std::thread::sleep(std::time::Duration::from_millis(1800));
                 }

@@ -20,3 +20,5 @@ For privacy the CLI suppresses the previous hook's raw output and filters join e
 ## UTC record
 
 On 2026-12-28 at 14:00 UTC the reference review identified the maintenance ordering and worker cleanup requirements. At 14:02 UTC the recorder, CLI wiring and synthetic checks were drafted. One delegated contributor covered these files. Exact start, model time, token breakdown and cost are unknown. No local builds or tests ran. Hosted results and integration timing belong to the coordinating run.
+
+At [5b95f9b](https://github.com/ticoteam/runner-rust/actions/runs/52311167053) the recorder and CLI checks passed along with `worker_panic_recovers_ordered_output_and_frees_the_lane`. The binary reported one sanitized site after the staged status event, posted one interrupted result and accepted a second claim on the same lane. A separate Clippy error in an idle fixture was corrected in [9ccdef4](https://github.com/ticoteam/runner-rust/actions/runs/52312134902). Panics outside the turn execution future and shutdown during recovery need separate coverage.

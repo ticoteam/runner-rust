@@ -807,6 +807,150 @@ relate("idle_load", "tests/idle_transport", "hourly_even_when_empty_or_refused",
 relate("runner", "src/supervisor/polling", "grace_ends_at_the_fallback_deadline_and_replay_is_independent",
        "idle_claims_back_off_to_two_seconds")
 
+# See docs/late_crosswalk.md for the limits of these assertion overlaps.
+freshness = "src/jobs/worktrees/turn/freshness/tests"
+expiry = "reuse_expires_from_fetch_start_and_only_for_eligible_turns"
+prefetch = "recent_chat_stages_only_the_private_ref_and_next_chat_promotes_it"
+relate("fetch_fresh", freshness, f"{expiry} same_attempt_applies_its_fetch_after_dirty_files_are_cleared",
+       "a_turn_fetches_each_repository_once_and_every_turn_fetches_its_own")
+relate("fetch_fresh", freshness, f"{expiry} {prefetch}",
+       "a_chat_turn_starts_on_the_runners_recent_fetch_and_fetches_behind_it")
+relate("fetch_fresh", freshness, prefetch,
+       "a_push_the_hub_tells_of_makes_the_next_chat_turn_fetch_first_and_is_fetched_at_once")
+relate("fetch_fresh", freshness, "failed_prefetch_and_rewritten_history_force_a_foreground_fetch",
+       "a_rewritten_upstream_or_a_failed_background_fetch_makes_the_next_chat_turn_fetch_first")
+relate("gittests", freshness, "shared_turn_rebases_clean_changes_and_aborts_conflicts",
+       "a_shared_checkout_never_forces_and_says_which_files_conflict")
+relate("sessions", freshness, expiry,
+       "only_a_persons_chat_in_the_bots_own_checkout_starts_on_the_runners_recent_fetch")
+relate("gittests", "tests/git_recovery", restore,
+       "an_unpushed_commit_is_copied_to_its_wip_branch_and_copied_again_only_once_it_moves",
+       "a_checkout_rebuilt_on_a_fresh_disk_starts_from_its_wip_copy_not_the_older_task_branch")
+relate("gittests", "tests/git_recovery", "independent_history_blocks_cleanup_until_a_merge_contains_both_tips",
+       "a_copy_never_replaces_other_work_on_its_wip_branch")
+relate("gittests", "tests/git_recovery", "staged_and_unstaged_versions_survive_reopening_and_restore",
+       "an_archived_bots_checkout_saves_a_files_staged_and_unstaged_edits_both")
+relate("gittests", "tests/git_recovery", "ignored_notes_and_intervening_folders_stay_local_and_separate",
+       "a_left_behind_checkout_with_ignored_files_is_saved_and_removed",
+       "a_reopened_task_gets_its_checkout_back_and_keeps_a_leftover_folders_files_beside_it")
+relate("execute/tests", "src/isolation", "personal_copy_is_remote_free_and_starts_at_the_committed_tree",
+       "a_personal_turn_is_granted_its_own_copy_alone_and_the_copy_goes_while_its_lane_is_held",
+       "a_chats_copy_comes_from_the_bots_chat_source_with_nothing_of_the_last_turn_or_what_no_branch_reaches",
+       "a_personal_turn_works_in_a_copy_and_leaves_the_shared_checkout_and_remote_as_they_were")
+relate("execute/tests", "tests/isolation", "cancelled_page_and_relationship_leave_no_workspace",
+       "relationship_turns_take_distinct_lanes_sessions_and_scratch",
+       "make_page_placement_discards_outputs_and_never_grants_the_shared_checkout")
+relate("sessions", "tests/isolation", "startup_reclaims_only_marked_inactive_scratch",
+       "a_runners_sweep_removes_only_the_copies_it_recorded_and_never_follows_a_link")
+
+relate("panics", "src/faults", "relative_modules_only_and_a_single_anonymous_site "
+       "overflow_does_not_silence_the_next_batch_or_extend_the_hour",
+       "keeps_only_a_location_in_this_crate_once_an_hour_and_at_most_five")
+relate("runner", "tests/faults", "cli_reports_first_and_survives_an_old_hub",
+       "a_panic_since_the_last_pass_is_the_first_thing_a_pass_sends")
+relate("runner", "tests/idle_transport", "ready_slows_empty_claims_and_hints_wake_only_the_requested_reads",
+       "a_channel_is_taken_once_per_ask_and_each_channel_keeps_its_own_interval")
+LINKS[("events.rs", "kinds_map_to_the_python_channels")].append(
+    ("tests/idle_transport.rs", "ready_slows_empty_claims_and_hints_wake_only_the_requested_reads"))
+relate("events", "tests/delivery_notices", "channels_special_hints_unknown_kind_and_reset",
+       "a_push_is_handed_to_the_checkout_fetch_and_reads_nothing_again",
+       "an_importers_hint_wakes_the_side_jobs_and_asks_for_nothing_else")
+relate("events", "src/supervisor/polling", "grace_ends_at_the_fallback_deadline_and_replay_is_independent",
+       "down_grace_and_shared_hub_backoff_smooth_outages")
+
+relate("lines", "src/turn/process", "record_limit_counts_bytes_and_never_resynchronizes "
+       "cancelled_read_keeps_the_frame_and_its_budget",
+       "lines_read_as_tokio_reads_them_and_one_past_the_limit_fails")
+relate("run_diagnostics", "src/turn/process", "stderr_retains_only_whole_labels_and_forgets_old_lines",
+       "tail_is_bounded_and_a_kill_is_not_guessed_to_be_oom")
+relate("run_diagnostics", "src/turn/process", "stderr_resets_at_reuse_and_bounds_drain_with_a_writer_open",
+       "drain_closes_a_pipe_inherited_by_a_live_child")
+relate("run_diagnostics", "tests/process_io", "lost_stdout_and_stderr_flood_do_not_block_the_next_claim",
+       "stderr_is_drained_and_scrubbed_without_a_provider_stream")
+relate("hosts/claude", "tests/process_io", "inherited_writers_end_on_crash_drop_and_parked_shutdown",
+       "a_claude_that_dies_with_its_output_held_open_ends_the_turn_and_its_job_is_stopped")
+
+relate("hosts/codex", "tests/ordered_frames", codex_frames,
+       "no_thread_keeps_a_codex_memory_outside_the_repository",
+       "threads_and_turns_ask_only_mcp_elicitations")
+codex_turn = "a_turn_carries_the_threads_folder_model_and_mode_and_asks_for_reasoning_summaries"
+relate("hosts/codex", "tests/providers", "codex_recovers_archived_session_then_reuses_live_server",
+       codex_turn)
+LINKS[("hosts/codex.rs", codex_turn)].append(("tests/ordered_frames.rs", codex_frames))
+relate("hosts/codex", "tests/runner", "a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse",
+       "an_interrupted_turn_keeps_its_app_server_for_the_threads_next_turn")
+relate("hosts/codex", "tests/kept_sessions", "refused_handoffs_leave_the_parked_generation_intact",
+       "an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept")
+relate("hosts/codex", "tests/kept_sessions", "only_current_parked_attempts_can_be_ended",
+       "a_lease_lost_after_the_handoff_never_stops_the_next_attempts_process")
+pi_thinking = "a_turn_started_differently_restarts_pi_on_the_same_session_and_a_new_effort_is_set_in_place"
+relate("hosts/pi", "tests/pi_effort", "changes_precede_the_next_prompt_without_waiting_for_an_ack",
+       pi_thinking)
+LINKS[("hosts/pi.rs", pi_thinking)].append(
+    ("tests/runner.rs", "retained_interpreter_changes_pi_thinking_before_the_next_prompt"))
+LINKS[("hosts/pi.rs", "models_efforts_usage_and_keys_follow_the_python_host")].append(
+    ("tests/runner.rs", "retained_interpreter_changes_pi_thinking_before_the_next_prompt"))
+relate("hosts/pi", "tests/runner", "independent_pi_rpc_receives_real_arguments_and_reuses_its_isolated_child",
+       "a_threads_turns_share_one_pi_that_waits_in_the_pool_between_attempts_with_its_token_blanked")
+relate("hosts/antigravity", "tests/extra_frames", acp,
+       "a_turn_gets_its_company_skills_and_a_new_process_only_when_they_change")
+
+codex_mcp = "codex_thread_config_reaches_only_the_granted_relay"
+claude_mcp = "claude_argv_preserves_placeholders_and_obeys_managed_policy"
+pi_mcp = "pi_agent_files_are_private_per_launch_and_cleaned_on_drop"
+relate("mcp", "tests/mcp_launch", codex_mcp, "codex_reads_env_headers_itself_and_resolves_the_rest")
+relate("mcp", "tests/mcp_launch", f"{codex_mcp} {claude_mcp}",
+       "granted_servers_never_share_a_name_nor_take_ticos_own")
+transports = "servers_for_a_run_need_their_granted_variable_and_each_harness_takes_its_transports"
+for check in (codex_mcp, claude_mcp, pi_mcp, "acp_agent_capabilities_cannot_override_the_harness"):
+    LINKS[("mcp.rs", transports)].append(("tests/mcp_launch.rs", check))
+relate("hosts/claude", "tests/mcp_launch", claude_mcp,
+       "a_turn_gets_only_tico_declared_and_project_mcp_servers",
+       "no_secret_value_is_on_the_claude_command_line",
+       "claude_searches_its_tools_unless_the_turn_says_otherwise",
+       "a_cold_resume_waits_for_its_mcp_servers_unless_the_turn_says_otherwise")
+relate("hosts/pi", "tests/mcp_launch", pi_mcp,
+       "a_pi_turn_gets_the_hub_and_the_declared_and_repository_servers_deferred_behind_tool_search",
+       "the_runners_own_agent_dir_is_written_private_and_never_through_a_planted_link",
+       "two_turns_of_one_bot_with_different_servers_each_read_their_own_mcp_json")
+
+relate("execute/tests", "tests/runner", "threaded_replies_and_provider_usage_survive_completion",
+       "a_reply_to_a_sub_thread_message_goes_under_that_message",
+       "a_completions_parent_is_only_ever_echoed_from_the_claim")
+pi_notes = "automatic_pi_compaction_restores_notes_and_invalidates_the_next_short_prompt"
+relate("execute/tests", "tests/runner", pi_notes,
+       "a_turn_tells_tico_which_notes_lists_its_prompt_gave")
+LINKS[("execute/tests.rs", "a_compaction_that_gives_back_the_notes_a_turn_held_reports_them_as_given")].append(
+    ("tests/runner.rs", pi_notes))
+relate("execute/tests", "tests/runner", f"{pi_notes} idle_old_server_claim_replay_and_session_fencing",
+       "the_result_carries_the_session_only_for_a_server_that_takes_it")
+# The shared observation is the session kind and reason in the completion.
+# Each provider uses its own command sequence.
+relate("execute/tests", "tests/runner", "oversized_prompt_recovery_compacts_once_or_replaces_the_provider",
+       "compact_first_compacts_the_resumed_session_and_then_runs_the_turn",
+       "compact_first_compacts_a_codex_thread_before_its_turn_and_a_failed_compaction_starts_a_new_session")
+relate("execute/tests", "tests/continuity", sides,
+       "a_tasks_next_limit_fallback_on_the_same_model_resumes_its_side_session",
+       "a_fallback_hop_leaves_the_primarys_saved_session_for_its_next_turn")
+source_handoff = "quota_capacity_or_computer_stopped_fallback_survives_a_runner_restart_in_its_own_session"
+relate("execute/tests", "tests/runner", "negotiated_source_identity_precedes_work_and_retries_without_a_second_prompt",
+       source_handoff)
+LINKS[("execute/tests.rs", source_handoff)].append(
+    ("tests/continuity.rs", "source_resumes_only_the_recorded_job_account_and_epoch"))
+
+
+LINKS[("profiles.rs", "add_and_list_write_the_registration")].append(
+    ("tests/profiles.rs", "cli_readd_keeps_isolated_logins_without_leaking_into_shared_mode"))
+LINKS[("profiles.rs", "computer_login_selection_waits_for_the_server_handshake_and_survives_rollback")].append(
+    ("tests/profiles.rs", "old_and_new_assignments_survive_restart_handshake_and_rollback"))
+relate("execute/tests", "tests/runner",
+       "capacity_after_action_retries_without_input_then_requires_the_original_thread",
+       "a_codex_capacity_continuation_resumes_the_thread_that_ran_tools",
+       "a_codex_capacity_continuation_never_replaces_a_missing_or_refused_thread",
+       "a_cleared_capacity_continuation_never_resurrects_its_session")
+relate("drive", "tests/runner", "overload_can_clear_fall_back_or_end_without_server_support",
+       "a_model_at_capacity_is_a_limit_before_the_bot_acts_and_a_continuation_after")
+
 
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
@@ -923,8 +1067,9 @@ def main():
           "No reference tests ran here. A passing check establishes neither a full match nor parity. "
           f"See [scope and gaps]({base}/docs/coverage.md), "
           f"[assertion limits]({base}/docs/crosswalk.md), "
-          f"[additional assertion limits]({base}/docs/iteration_crosswalk.md) and "
-          f"[current assertion limits]({base}/docs/current_crosswalk.md).\n")
+          f"[additional assertion limits]({base}/docs/iteration_crosswalk.md), "
+          f"[current assertion limits]({base}/docs/current_crosswalk.md) and "
+          f"[later assertion limits]({base}/docs/late_crosswalk.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:

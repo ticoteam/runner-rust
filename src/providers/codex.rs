@@ -17,12 +17,22 @@ fn policy() -> Value {
 fn error_fields(error: &Value, terminal: bool) -> Value {
     let mut text = error["additionalDetails"]
         .as_str()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| error["message"].as_str())
         .or_else(|| error.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| error.to_string().replace("\":", "\": "));
     let info = &error["codexErrorInfo"];
+    let kind = info
+        .as_str()
+        .or_else(|| info.as_object()?.keys().next().map(String::as_str))
+        .or_else(|| error["type"].as_str().filter(|kind| *kind != "error"))
+        .or_else(|| error["error"]["type"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace('_', "");
+    let quota = kind.contains("ratelimit") || kind.contains("usagelimit");
     let code = match string(info) {
         "usageLimitExceeded" | "rateLimitExceeded" => Some(429),
         "unauthorized" => Some(401),
@@ -38,17 +48,24 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
         && failure(&text)["auth_rejected"] != true
     {
         text.push_str(" (authentication_error)");
+    } else if quota && (!is_limit(&text) || capacity::busy(&text)) {
+        // Keep a structured plan limit out of the hub's busy-model path
+        // even when its own message suggests a short retry.
+        text.push_str(" (usage limit)");
     } else if !is_limit(&text) {
         if code == Some(429) {
-            text.push_str(" (usage limit)");
-        } else if code == Some(503) || info == "serverOverloaded" {
+            text.push_str(" (status 429)");
+        } else if kind.contains("overloaded") {
             text.push_str(" (overloaded)");
+        } else if code == Some(503) {
+            text.push_str(" (status 503)");
         }
     }
     let mut fields = json!({"error":text,"limit":is_limit(&text)});
     if terminal && code == Some(429) {
         fields["code"] = json!("api_error_429");
         fields["class"] = json!("usage_limit");
+        fields["limit"] = json!(true);
     } else if terminal && code == Some(401) && !login_changed {
         fields["code"] = json!("api_error_401");
         fields["class"] = json!("permission_error");
@@ -58,7 +75,11 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
 
 impl Adapter {
     pub(super) fn codex_begin(&mut self) {
-        if self.connected {
+        if self.settings["require_existing_session"] == true
+            && (self.thread.is_none() || self.thread_id() != self.settings["thread_id"].as_str())
+        {
+            self.fail(failure("Codex continuation requires its original thread"));
+        } else if self.connected {
             self.codex_prompt();
         } else {
             self.codex = Session::default();
@@ -228,8 +249,18 @@ impl Adapter {
                 }
             }
             "turn/start" | "review/start" => {
-                if let Some(turn) = result["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(turn) = result["turn"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if self.codex.ended.contains(turn)
+                        || self.turn_id().is_some_and(|known| known != turn)
+                    {
+                        self.fail(failure("Codex returned an unexpected turn"));
+                        return;
+                    }
                     self.turn.id = Some(turn.to_owned());
+                    self.turn.capacity = capacity::Retry::None;
                 } else {
                     self.fail(failure("Codex returned no turn id"));
                 }
@@ -268,6 +299,11 @@ impl Adapter {
         }
         let tid = p["threadId"].as_str();
         let turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
+        if !self.connected && self.settings["require_existing_session"] == true {
+            // Only the matching thread/resume response can establish a
+            // required session. Notifications can precede its rejection.
+            return;
+        }
         if method == "thread/started" {
             let thread = &p["thread"];
             let parent = thread["parentThreadId"].as_str().or_else(|| {
@@ -307,6 +343,15 @@ impl Adapter {
         }
         match method {
             "turn/started" => {
+                if self.capacity_start_pending() {
+                    if !self.active()
+                        || tid != self.thread_id()
+                        || turn.is_none_or(|key| key.trim().is_empty())
+                    {
+                        return;
+                    }
+                    self.turn.capacity = capacity::Retry::None;
+                }
                 if !self.active() {
                     self.turn = Turn {
                         active: true,
@@ -339,15 +384,32 @@ impl Adapter {
                     .push(event("error", tid, turn, error_fields(&p["error"], false)));
             }
             "turn/completed" | "error" => {
+                if self.turn.capacity == capacity::Retry::Eligible {
+                    self.turn.capacity = capacity::Retry::None;
+                }
+                let matched = self.active()
+                    && self.connected
+                    && tid == self.thread_id()
+                    && turn.is_some_and(|v| !v.trim().is_empty())
+                    && turn == self.turn_id();
                 if let Some(key) = turn {
                     self.codex.ended.insert(key.to_owned());
                     self.turn.id = Some(key.to_owned());
                 }
                 self.turn.active = true;
-                if method == "error" {
-                    self.fail(error_fields(&p["error"], true));
-                } else if p["turn"]["status"] == "failed" {
-                    self.fail(error_fields(&p["turn"]["error"], true));
+                if method == "error" || p["turn"]["status"] == "failed" {
+                    let source = if method == "error" { p } else { &p["turn"] };
+                    let mut fields = error_fields(&source["error"], true);
+                    if fields["limit"] == true
+                        && fields["class"] != "permission_error"
+                        && capacity::busy(string(&fields["error"]))
+                    {
+                        fields["capacity"] = json!(true);
+                        if matched {
+                            self.turn.capacity = capacity::Retry::Eligible;
+                        }
+                    }
+                    self.fail(fields);
                 } else {
                     self.finish(
                         json!({"status":p["turn"]["status"].as_str().unwrap_or("completed")}),

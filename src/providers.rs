@@ -2,6 +2,7 @@
 //! pipes. Every input produces an ordered list, so backpressure, persistence
 //! and cancellation can all be handled by the same driver.
 mod acp;
+mod capacity;
 mod claude;
 mod codex;
 mod failure;
@@ -85,6 +86,7 @@ fn event(kind: &str, thread: Option<&str>, turn: Option<&str>, mut fields: Value
 
 #[derive(Default)]
 struct Turn {
+    capacity: capacity::Retry,
     goal: native_goals::SyncState,
     context: Option<u64>,
     compacted: bool,
@@ -430,6 +432,9 @@ impl Adapter {
 
     /// Called once the driver's interrupt grace expires, or during teardown.
     pub fn shutdown(&mut self) -> Vec<Effect> {
+        if self.turn.capacity == capacity::Retry::Eligible {
+            self.turn.capacity = capacity::Retry::None;
+        }
         self.out.push(Effect::Close);
         if self.runtime != Runtime::Claude || self.turn.interrupt.is_some() && self.active() {
             self.out.push(Effect::Terminate);

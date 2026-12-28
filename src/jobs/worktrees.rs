@@ -16,6 +16,7 @@ use std::{
 mod backlog;
 mod catalog;
 mod lifecycle;
+mod memory;
 mod turn;
 pub(crate) use turn::{Checkout, Checkouts};
 
@@ -677,6 +678,35 @@ impl Tree {
         Ok(())
     }
 
+    fn validate_files(dir: &Path, paths: &BTreeSet<String>) -> Result<regex::bytes::Regex> {
+        ensure!(
+            !paths.is_empty() && paths.len() <= 1000,
+            "unexpected snapshot size"
+        );
+        let sensitive_name = regex::Regex::new(
+            r"(?i)(?:^|/)(?:\.env.*|credentials.*|id_rsa.*|.*\.(?:key|pem|p12))$",
+        )?;
+        let sensitive = regex::bytes::Regex::new(concat!(
+            r"(?i)-----BEGIN .*PRIVATE KEY-----|(?:password|token|secret|api[_-]?key)\s*[:=]",
+            r"|(?:gh[pousr]_|github_pat_)[a-z0-9_]{20,}|AKIA[a-z0-9]{16}|sk-[a-z0-9_-]{24,}"
+        ))?;
+        for name in paths {
+            ensure!(!sensitive_name.is_match(name), "unsafe snapshot name");
+            let path = inside(dir, name)?;
+            if path.try_exists()? {
+                ensure!(
+                    path.is_file() && path.metadata()?.len() <= 2_000_000,
+                    "unsafe file"
+                );
+                ensure!(
+                    !sensitive.is_match(&fs::read(path)?),
+                    "unsafe snapshot contents"
+                );
+            }
+        }
+        Ok(sensitive)
+    }
+
     /// Preserve the index before staging the working copy. Each step leaves
     /// a normal commit on the local task branch so a retry can resume there.
     async fn snapshot(&self) -> Result<()> {
@@ -698,31 +728,7 @@ impl Tree {
                 .await?,
         );
         paths.extend(staged.iter().cloned());
-        ensure!(
-            !paths.is_empty() && paths.len() <= 1000,
-            "unexpected snapshot size"
-        );
-        let sensitive_name = regex::Regex::new(
-            r"(?i)(?:^|/)(?:\.env.*|credentials.*|id_rsa.*|.*\.(?:key|pem|p12))$",
-        )?;
-        let sensitive = regex::bytes::Regex::new(concat!(
-            r"(?i)-----BEGIN .*PRIVATE KEY-----|(?:password|token|secret|api[_-]?key)\s*[:=]",
-            r"|(?:gh[pousr]_|github_pat_)[a-z0-9_]{20,}|AKIA[a-z0-9]{16}|sk-[a-z0-9_-]{24,}"
-        ))?;
-        for name in &paths {
-            ensure!(!sensitive_name.is_match(name), "unsafe snapshot name");
-            let path = inside(&self.dir, name)?;
-            if path.try_exists()? {
-                ensure!(
-                    path.is_file() && path.metadata()?.len() <= 2_000_000,
-                    "unsafe file"
-                );
-                ensure!(
-                    !sensitive.is_match(&fs::read(path)?),
-                    "unsafe snapshot contents"
-                );
-            }
-        }
+        let sensitive = Self::validate_files(&self.dir, &paths)?;
         if !staged.is_empty() {
             let index = self.paths(&["ls-files", "--stage", "-z"]).await?;
             for entry in index {
@@ -867,6 +873,7 @@ impl Jobs {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
             "backup" => tree.backup(false).await?,
+            "finish" | "catch_up" => tree.finish(operation, input).await?,
             "remove" => {
                 ensure!(
                     !crate::integrations::Integrations::pending_under(

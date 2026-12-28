@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 pub(super) struct Features {
     pub thread: bool,
     pub source: bool,
+    pub capacity: bool,
 }
 
 pub(super) struct Handoff {

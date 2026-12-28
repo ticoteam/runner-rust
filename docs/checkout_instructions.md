@@ -25,3 +25,5 @@ The following synthetic tests in `tests/checkout_instructions.rs` await the coor
 ## Work record
 
 One delegated contributor started around 14:05 UTC on 2026-12-28. The source comparison led to separate bot and repository invalidation at 14:06 UTC. The reader was in place at 14:08 UTC and the tests at 14:09 UTC. Handoff was around 14:10 UTC. No nested agents, external accounts or deployments. The coordinator records hosted compile and test results, revisions and retries. Model time, waits, token categories and cost are unknown.
+
+The six tests passed on [9ccdef4 x64](https://github.com/ticoteam/runner-rust/actions/runs/52312134902) and [Linux and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52312134731).

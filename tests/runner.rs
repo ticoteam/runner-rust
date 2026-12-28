@@ -1524,3 +1524,123 @@ async fn a_held_inputs_request_cannot_block_the_first_provider_delta() -> Result
     assert_eq!(hub.saved["complete:slow-input"]["text"], "Synthetic reply");
     Ok(())
 }
+
+async fn busy_fixture(case: &str, supported: bool) -> Result<Fixture> {
+    let mut row = attempt("busy", "codex", case);
+    row["job_id"] = json!("busy-job");
+    row["session_epoch"] = json!(0);
+    row["config"]["fallback"] = json!({"runtime":"claude","model":"synthetic"});
+    let fixture = Fixture::new(vec![row]).await?;
+    fixture.hub.lock().unwrap().desired["features"]["capacity_continue"] = json!(supported);
+    let mut cfg = Config::open(&fixture.root.path().join("runner.json"))?;
+    cfg.integrations = json!({"fast_capacity_fixture":true});
+    cfg.save()?;
+    fixture.run(true).await?;
+    Ok(fixture)
+}
+
+#[tokio::test]
+async fn capacity_after_action_retries_without_input_then_requires_the_original_thread()
+-> Result<()> {
+    for (case, mode) in [
+        ("busy-after", "resume"),
+        ("busy-missing", "missing"),
+        ("busy-after", "clear"),
+        ("busy-after", "other"),
+    ] {
+        let f = busy_fixture(case, true).await?;
+        let requested = {
+            let mut h = f.hub.lock().unwrap();
+            let rows = &h.events["busy"];
+            assert_eq!(rows.iter().filter(|e| e["kind"] == "tool").count(), 1);
+            assert_eq!(
+                rows.iter()
+                    .filter(|e| e["kind"] == "error"
+                        && e["payload"]["error"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .starts_with("Model overloaded, retrying"))
+                    .count(),
+                5
+            );
+            let first = &h.saved["complete:busy"];
+            assert_eq!(first["outcome"], "failed");
+            assert_eq!(first["continues"], true);
+            assert!(first.get("limited").is_none() && first.get("fallback").is_none());
+            let mut next = attempt("continue", "codex", case);
+            next["lane"] = json!("busy");
+            next["job_id"] = json!("busy-job");
+            next["session_epoch"] = json!(if mode == "clear" { 1 } else { 0 });
+            let thread = if mode == "other" {
+                json!("different")
+            } else {
+                h.start_bodies[0]["thread_id"].clone()
+            };
+            next["continue_thread"] = thread.clone();
+            h.queue.push_back(next);
+            thread
+        };
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        assert_eq!(h.starts, ["busy", "continue"]);
+        assert_eq!(h.start_bodies[1]["thread_id"], requested);
+        let result = &h.saved["complete:continue"];
+        assert!(result.get("continues").is_none());
+        if mode == "resume" {
+            assert_eq!(result["outcome"], "completed");
+            assert_eq!(result["text"], "Synthetic reply");
+        } else {
+            assert_eq!(result["outcome"], "interrupted");
+            assert!(h.events.get("continue").is_none_or(|rows| rows.is_empty()));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn overload_can_clear_fall_back_or_end_without_server_support() -> Result<()> {
+    for (case, outcome) in [
+        ("busy-once", "completed"),
+        ("busy-before", "completed"),
+        ("busy-after", "failed"),
+    ] {
+        let f = busy_fixture(case, false).await?;
+        let h = f.hub.lock().unwrap();
+        let result = &h.saved["complete:busy"];
+        assert_eq!(result["outcome"], outcome);
+        assert!(result.get("continues").is_none());
+        assert_eq!(result.get("fallback").is_some(), case == "busy-before");
+        if case == "busy-once" {
+            assert_eq!(result["text"], "Synthetic reply");
+            assert_eq!(
+                h.events["busy"]
+                    .iter()
+                    .filter(|e| e["kind"] == "error")
+                    .count(),
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_cancels_an_overload_wait_before_a_new_start() -> Result<()> {
+    let mut pending = attempt("stop", "codex", "busy-after");
+    pending["lease_seconds"] = json!(1.5);
+    let f = Fixture::new(vec![pending]).await?;
+    f.run(true).await?;
+    let hub = f.hub.lock().unwrap();
+    let result = &hub.saved["complete:stop"];
+    assert_eq!(result["outcome"], "interrupted");
+    assert_eq!(result["text"], "operator requested");
+    assert!(result.get("continues").is_none());
+    assert_eq!(
+        hub.events["stop"]
+            .iter()
+            .filter(|r| r["kind"] == "error")
+            .count(),
+        1
+    );
+    Ok(())
+}

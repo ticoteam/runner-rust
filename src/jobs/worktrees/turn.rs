@@ -1,5 +1,5 @@
 //! Turn placement is limited to the same private fixtures as maintenance.
-use super::{Jobs, Repository, Tree, digest, git, lock, text};
+use super::{Jobs, Repository, Tree, digest, git, lock, memory, text};
 use crate::jobs::{
     repositories::{CatchUp, Fetch},
     storage::ResourceLock,
@@ -33,13 +33,43 @@ pub(crate) struct Checkout {
     pub directory: PathBuf,
     pub binding: Value,
     pub warning: Option<String>,
+    managed: Managed,
     // Hold maintenance off until the last provider and any fallback are done.
     _guards: Vec<Arc<ResourceLock>>,
+}
+
+enum Managed {
+    Base(Repository),
+    Task(Box<Tree>),
 }
 
 impl Checkout {
     pub(crate) async fn publication_git(&self, args: &[&str]) -> Result<String> {
         git(&self.directory, args).await
+    }
+
+    pub(crate) async fn commit_memory(&self, run_id: &str) -> Result<bool> {
+        let dir = &self.directory;
+        ensure!(
+            dir.canonicalize()? == *dir && self.binding[1] == identity(dir)?,
+            "checkout changed during the turn"
+        );
+        let admin = match &self.managed {
+            Managed::Base(repo) => {
+                repo.verify_base()?;
+                ensure!(
+                    git(dir, &["symbolic-ref", "HEAD"]).await? == "refs/heads/main",
+                    "base branch changed"
+                );
+                dir.join(".git")
+            }
+            Managed::Task(tree) => {
+                tree.repo.verify_base()?;
+                tree.verify().await?;
+                tree.registration()?
+            }
+        };
+        memory::commit(dir, &admin, run_id).await
     }
 }
 
@@ -196,11 +226,11 @@ impl Checkouts {
         };
         let repo = Repository::new(&jobs.root, name)?;
         let repository = lock(&jobs.root, &format!("repository:{}", repo.name))?;
-        let (directory, warning, guards) = if row.is_null() {
+        let (managed, warning, guards) = if row.is_null() {
             let repository = Arc::new(repository);
             let warning = self.refresh(bot, attempt, &repo, &repository).await?;
             git(&repo.base, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
-            (repo.base, warning, vec![repository])
+            (Managed::Base(repo), warning, vec![repository])
         } else {
             repo.verify()?;
             let task = row["task_id"].as_str().context("missing worktree task")?;
@@ -229,15 +259,20 @@ impl Checkouts {
                 .context("worktree registration or branch changed")?;
             // Other registered worktrees can run concurrently.
             (
-                tree.dir,
+                Managed::Task(Box::new(tree)),
                 None,
                 vec![Arc::new(registration), Arc::new(checkout)],
             )
+        };
+        let directory = match &managed {
+            Managed::Base(repo) => repo.base.clone(),
+            Managed::Task(tree) => tree.dir.clone(),
         };
         Ok(Some(Checkout {
             binding: json!([row, identity(&directory)?]),
             directory,
             warning,
+            managed,
             _guards: guards,
         }))
     }
@@ -296,6 +331,35 @@ mod tests {
         turns.prepare(root, &attempt).await?;
         assert!(turns.warning("demo").unwrap().contains("diverged"));
         assert_eq!(content()?, "third");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_finish_rechecks_the_selected_checkout_after_the_turn() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        let jobs = Jobs::new(root)?;
+        let row = json!({"repo":"acme/demo","task_id":"issue","link_id":"link",
+            "branch":"topic","path":"tasks/issue","files":{"memory/note":"old"}});
+        for op in ["seed", "sync", "add"] {
+            jobs.worktree(op, &row).await?;
+        }
+        let turns = Checkouts::default();
+        for attempt in [
+            json!({"bot":"demo","config":{"repo":"acme/demo"}}),
+            json!({"bot":"demo","task":{"id":"issue"},"worktree":row}),
+        ] {
+            let checkout = turns.prepare(root, &attempt).await?.unwrap();
+            let path = &checkout.directory;
+            fs::write(path.join("memory/note"), "first")?;
+            assert!(checkout.commit_memory("r1").await?);
+            assert!(!checkout.commit_memory("r1").await?);
+            git(path, &["switch", "--detach"]).await?;
+            fs::write(path.join("memory/note"), "second")?;
+            assert!(checkout.commit_memory("r2").await.is_err());
+            assert_eq!(git(path, &["show", "HEAD:memory/note"]).await?, "first");
+            assert_eq!(fs::read_to_string(path.join("memory/note"))?, "second");
+        }
         Ok(())
     }
 

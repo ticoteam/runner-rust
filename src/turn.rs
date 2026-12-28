@@ -1,3 +1,4 @@
+mod capacity;
 mod handoff;
 mod leases;
 mod process;
@@ -240,7 +241,14 @@ impl Worker {
                     let _ = self.child.kill().await;
                 }
                 Effect::Event(mut event) => {
-                    if let Some(account) = &report.account {
+                    if event["kind"] == "turn_failed"
+                        && event["capacity"] == true
+                        && event["limit"] == true
+                    {
+                        // Only an exhausted busy model before any action can
+                        // impose an account hold. Intermediate failures cannot.
+                        report.busy = Some(event.clone());
+                    } else if let Some(account) = &report.account {
                         account.try_record(&event)?;
                     }
                     let kind = event
@@ -295,6 +303,7 @@ impl Worker {
                         }
                         "rate_limits" => continue,
                         "message" => {
+                            report.spoke = true;
                             if let Some(text) = event["text"].as_str() {
                                 report.text = text.into();
                             }
@@ -338,6 +347,9 @@ struct Report {
     error: Value,
     limit: bool,
     used_tool: bool,
+    spoke: bool,
+    busy: Option<Value>,
+    continues: bool,
     refused: bool,
     undelivered: Vec<(String, String)>,
 }
@@ -360,6 +372,9 @@ impl Report {
         }
         if let Some(n) = self.tokens_out {
             body["tokens_out"] = json!(n);
+        }
+        if self.continues {
+            body["continues"] = json!(true);
         }
         if self.limit {
             body["limited"] = json!(true);
@@ -396,6 +411,7 @@ pub struct Engine {
     python_pi: bool,
     bot_workspaces: bool,
     synthetic_faults: bool,
+    capacity_delay: Duration,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
@@ -421,6 +437,11 @@ impl Engine {
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
             bot_workspaces: config.integrations["bot_workspaces"] == true,
+            capacity_delay: if config.integrations["fast_capacity_fixture"] == true {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_secs(2)
+            },
             synthetic_faults: config.integrations["faults"]["synthetic"] == true,
             catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
@@ -436,6 +457,7 @@ impl Engine {
         *self.threads.lock().unwrap() = handoff::Features {
             thread: flags["attempt_thread"] == true,
             source: flags["source_continue"] == true,
+            capacity: flags["capacity_continue"] == true,
         };
     }
 
@@ -928,19 +950,15 @@ impl Engine {
                 match continuity::Plan::open(&self.store, &placed, &mut settings, index > 0) {
                     Ok(value) => value,
                     Err(err) if err.is::<continuity::LostThread>() => {
-                        if !self
+                        acknowledged = self
                             .start(
                                 id,
                                 &json!({"thread_id":attempt["continue_thread"]}),
                                 &mut admission,
                                 &mut control,
                             )
-                            .await?
-                        {
-                            report.outcome = "interrupted";
-                        } else {
-                            acknowledged = true;
-                        }
+                            .await?;
+                        report.outcome = "interrupted";
                         report.error = json!("continuation thread unavailable");
                         break;
                     }
@@ -1017,6 +1035,15 @@ impl Engine {
                     }
                     Some(Ok(Ok(()))) => compacted = true,
                     Some(_) if settings["require_existing_session"] == true => {
+                        acknowledged = self
+                            .start(
+                                id,
+                                &json!({"thread_id":attempt["continue_thread"]}),
+                                &mut admission,
+                                &mut control,
+                            )
+                            .await?;
+                        report.outcome = "interrupted";
                         report.error = json!("Continuation cannot be compacted safely");
                         break;
                     }
@@ -1053,6 +1080,19 @@ impl Engine {
                     return self.unstarted(id, &control).await;
                 }
                 Some(Ok(Ok(effects))) => effects,
+                Some(_) if settings["require_existing_session"] == true => {
+                    acknowledged = self
+                        .start(
+                            id,
+                            &json!({"thread_id":attempt["continue_thread"]}),
+                            &mut admission,
+                            &mut control,
+                        )
+                        .await?;
+                    report.outcome = "interrupted";
+                    report.error = json!("continuation thread unavailable");
+                    break;
+                }
                 Some(_) => {
                     report.outcome = "failed";
                     report.error = json!("Provider session could not be opened");
@@ -1153,7 +1193,17 @@ impl Engine {
                     .publish_completed(attempt, folder, &settings, checkout.as_ref())
                     .await;
             }
+            let after_action = report.busy.is_some() && (report.used_tool || report.spoke);
+            if after_action {
+                report.limit = false;
+            }
             if let Some(account) = report.account.take() {
+                if !after_action
+                    && report.outcome == "failed"
+                    && let Some(busy) = &report.busy
+                {
+                    account.try_record(busy)?;
+                }
                 account.finish(&self.hub, id).await?;
             }
             let thread = worker
@@ -1180,9 +1230,20 @@ impl Engine {
                 session["why"] = json!("compacted");
             }
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
-            if features.source && report.limit && (report.used_tool || has_text) {
+            if features.source
+                && ((report.limit && (report.used_tool || has_text))
+                    || (features.capacity && after_action))
+            {
                 source_continuation = plan.source(thread);
             }
+            report.continues = features.capacity
+                && after_action
+                && report.outcome == "failed"
+                && thread.is_some()
+                && (plan.resumable() || source_continuation.is_some())
+                && report.busy.as_ref().is_some_and(|failure| {
+                    settings["runtime"] != "codex" || worker.adapter.can_retry_capacity(failure)
+                });
             let ended_interrupt = settings["runtime"] == "codex"
                 && report.outcome == "interrupted"
                 && report.provider_ended
@@ -1209,6 +1270,28 @@ impl Engine {
                 )
                 .await?;
             first = false;
+        }
+        let writable = !space.disposable() && *control.borrow() == Control::Run;
+        if let Some(selected) = &checkout
+            && report.outcome == "completed"
+            && writable
+            && attempt["config"]["stateless"] != true
+            && attempt["config"]["memory_pass"] != true
+            && matches!(
+                attempt["config"]["shared"],
+                Value::Null | Value::Bool(false)
+            )
+            && attempt["config"]["shared_from"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            && selected.commit_memory(id).await.is_err()
+        {
+            stream
+                .append(
+                    "diagnostic",
+                    json!({"text":"Memory changes remain in the local checkout for review."}),
+                )
+                .await?;
         }
         drop(checkout);
         if acknowledged && !space.disposable() && *control.borrow() == Control::Run {
@@ -1326,6 +1409,7 @@ impl Engine {
         // One in-flight request, owned by this turn. Provider output and
         // interrupts remain readable while a quiet hub holds the response.
         let mut inputs = FuturesUnordered::new();
+        let mut overloads = 0;
         let mut grace = None;
         loop {
             worker
@@ -1361,6 +1445,21 @@ impl Engine {
                 continue;
             }
             if !worker.adapter.active() {
+                let running = grace.is_none() && *control.borrow() == Control::Run;
+                if running
+                    && let Some(retry) = worker
+                        .capacity_retry(
+                            &mut overloads,
+                            self.capacity_delay,
+                            report,
+                            stream,
+                            control,
+                        )
+                        .await?
+                {
+                    effects = retry;
+                    continue;
+                }
                 if report.outcome == "completed"
                     && !worker.adapter.goal_controlled()
                     && worker.adapter.pause_note().is_none()
