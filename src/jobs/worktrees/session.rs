@@ -195,8 +195,29 @@ pub(super) async fn open(
         tree.finish_creation().await?;
     }
     if tree.marker.checkout_state == "ready" {
-        tree.verify().await?;
-        return Ok(session);
+        if tree.dir.try_exists()? {
+            tree.verify().await?;
+            return Ok(session);
+        }
+        // A normal Git worktree removal preserves its branch. Only a prior
+        // session registration proves we own this name. Keep the private tip
+        // as the copy source, even if the remote has advanced since then.
+        ensure!(
+            tree.known && tree.stale_registration()?.is_none(),
+            "missing session still has a Git registration"
+        );
+        let tip = tree
+            .repo
+            .resolve(&tree.session_branch())
+            .await?
+            .context("missing session branch")?;
+        ensure!(
+            tree.repo.ancestor(&tree.marker.expected_head, &tip).await?,
+            "session branch no longer descends from its recorded checkout"
+        );
+        tree.marker.expected_head = tip.clone();
+        tree.marker.checkout_target = tip;
+        tree.transition("initializing")?;
     }
     match tree.marker.checkout_state.as_str() {
         "parked" => {

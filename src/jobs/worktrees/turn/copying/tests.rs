@@ -195,3 +195,89 @@ async fn an_expired_checkout_is_removed_and_its_turn_never_uses_the_base() -> Re
     assert_eq!(fs::read_to_string(cold.join("note"))?, "one");
     Ok(())
 }
+
+/// Hold the checkout phase of a real worktree add until the session timer
+/// expires. In particular, failure before Git registers the tree cannot pass.
+#[tokio::test]
+async fn timeout_after_git_registration_preserves_a_preexisting_private_branch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let jobs = Jobs::new(root)?;
+    let name = "fixture/timeout";
+    let base = base(&jobs, name).await?;
+    let repo = Repository::new(&jobs.root, name)?;
+    let turns = Checkouts::default();
+    let other = turns
+        .prepare(root, &task(name, "neighbor", "bot:peer"))
+        .await?
+        .context("no neighbor")?
+        .directory;
+    fs::write(other.join("draft"), b"neighbor\0draft")?;
+    let mut row = task(name, "resume", "human:reader");
+    let path = other.with_file_name("resume");
+    let branch = "refs/heads/tico-session/resume";
+    let admin = base.join(".git/worktrees/resume");
+    let control = watch::Sender::new(Control::Run);
+
+    for private in [false, true] {
+        let before = repo.resolve(branch).await?;
+        assert_eq!(before.is_some(), private);
+        row["checkout_timeout_ms"] = json!(2000);
+        let gate = Gate::new(&base)?;
+        let observe = async {
+            let pipe = gate.reached().await?;
+            ensure!(path.join(".git").is_file(), "no linked checkout");
+            ensure!(
+                fs::read_to_string(admin.join("gitdir"))?.trim_end() == text(&path.join(".git"))?,
+                "incorrect Git reverse link"
+            );
+            ensure!(
+                admin.join("locked").is_file(),
+                "Git already released its lock"
+            );
+            ensure!(
+                fs::read_to_string(admin.join("HEAD"))?.trim_end() == format!("ref: {branch}"),
+                "unexpected registered branch"
+            );
+            Ok::<_, anyhow::Error>(pipe)
+        };
+        let (result, observed) = tokio::join!(turns.wait(root, &row, control.subscribe()), observe);
+        gate.open(observed?)?;
+        let error = result.err().context("expected timeout")?;
+        let timeout = error.downcast_ref::<TimedOut>().context("not a timeout")?;
+        assert!(timeout.left.is_none(), "{timeout}");
+        assert!(!path.try_exists()? && !admin.try_exists()?);
+        assert_eq!(
+            git(&base, &["worktree", "list", "--porcelain"])
+                .await?
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            2
+        );
+        assert_eq!(repo.resolve(branch).await?, before);
+        assert_eq!(fs::read(other.join("draft"))?, b"neighbor\0draft");
+        drop(lock(&jobs.root, "repository:fixture/timeout")?);
+        row.as_object_mut().unwrap().remove("checkout_timeout_ms");
+        let retry = turns
+            .wait(root, &row, control.subscribe())
+            .await?
+            .context("no retry checkout")?;
+        assert_eq!(retry.directory, path);
+        assert!(!admin.join("locked").try_exists()?);
+        if let Some(expected) = before {
+            assert_eq!(git(&path, &["rev-parse", "HEAD"]).await?, expected);
+            assert_eq!(fs::read(path.join("note"))?, b"local only");
+        } else {
+            fs::write(path.join("note"), "local only")?;
+            git(&path, &["commit", "-am", "private tip"]).await?;
+            assert_eq!(
+                git(&path, &["rev-list", "--count", "origin/main..HEAD"]).await?,
+                "1"
+            );
+            drop(retry);
+            git(&base, &["worktree", "remove", text(&path)?]).await?;
+        }
+    }
+    Ok(())
+}

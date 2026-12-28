@@ -80,3 +80,10 @@ Assignment 157, one contributor, no nested agents. First clock reading
 2026-12-28 18:03:57 UTC. The code and tests were written by 18:10:17 UTC,
 with small corrections and this page after that. No local build, test, lint
 or formatting ran. Token usage, model time and cost are unknown.
+
+## Expiry during Git registration
+
+The case `timeout_after_git_registration_preserves_a_preexisting_private_branch` maps to [gittests.rs 5564](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L5564).
+It uses the ordinary session queue, a disposable repository, real Git and the existing two-second fixture deadline. A FIFO at the repository-local attributes file blocks checkout. The test requires the forward and reverse registration, branch and Git creation lock to be present during the stall. It then checks that cleanup and retry succeed for a fresh branch and for a previously registered session whose directory was removed after a private commit. A neighboring draft must survive verbatim.
+
+The reference uses a slow filter and can use an existing session branch without a prior local session record. This runner requires the matching record, a tip descended from the recorded checkout and no leftover registration. New branches are reserved with Git's must-not-exist update and removed with an expected tip. Other processes editing a branch between cleanup checks remain a limitation. The default deadline stays at 60 seconds.

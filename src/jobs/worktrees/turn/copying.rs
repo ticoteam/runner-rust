@@ -62,7 +62,23 @@ pub(in crate::jobs::worktrees) async fn bounded(tree: &mut Tree, input: &Value) 
     let limit = input["checkout_timeout_ms"].as_u64().unwrap_or(LIMIT_MS);
     ensure!((1..=LIMIT_MS).contains(&limit), "invalid checkout timeout");
     let branch = format!("refs/heads/{}", tree.marker.branch);
-    let made = tree.repo.resolve(&branch).await?.is_none();
+    let existing = tree.repo.resolve(&branch).await?;
+    if let Some(tip) = &existing {
+        ensure!(
+            tip == &tree.marker.expected_head,
+            "session branch changed before checkout"
+        );
+    }
+    let made = existing.is_none();
+    if made {
+        // Reserve the exact ref with a must-not-exist precondition. A
+        // preceding absence check alone cannot prove who created the ref.
+        git(
+            &tree.repo.base,
+            &["update-ref", &branch, &tree.marker.expected_head, ""],
+        )
+        .await?;
+    }
     // Dropping the unfinished step kills Git's whole process group.
     let copied = timeout(Duration::from_millis(limit), tree.add("add", &Value::Null)).await;
     if let Ok(result) = copied {
@@ -110,9 +126,21 @@ async fn discard(tree: &mut Tree, made: Option<&str>) -> Result<()> {
         && tree.repo.resolve(branch).await?.is_some()
     {
         let target = &tree.marker.expected_head;
+        ensure!(
+            !git(&base, &["worktree", "list", "--porcelain"])
+                .await?
+                .lines()
+                .any(|line| line.strip_prefix("branch ") == Some(branch)),
+            "another worktree acquired the new branch"
+        );
         git(&base, &["update-ref", "-d", branch, target])
             .await
             .context("the new branch moved")?;
     }
-    tree.transition("queued")
+    // Retry an existing branch at its recorded tip. Queued sessions may
+    // create a new branch only and deliberately reject an unowned name.
+    if made.is_some() {
+        tree.transition("queued")?;
+    }
+    Ok(())
 }

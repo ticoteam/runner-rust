@@ -2772,6 +2772,10 @@ supplement("execute/tests", "tests/burst_recovery",
            "burst_claim_checks_the_reserved_base_before_start_and_publishes_before_completion",
            "burst_turns_start_only_on_a_checkout_with_nothing_unpushed")
 
+relate("gittests", "src/jobs/worktrees/turn/copying/tests",
+       "timeout_after_git_registration_preserves_a_preexisting_private_branch",
+       "a_worktree_add_that_runs_out_of_time_leaves_no_locked_checkout_behind")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
