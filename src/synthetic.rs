@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut thread = Uuid::new_v4().to_string();
     let mut turn = String::new();
+    let mut pi_round = 0;
     let mut pause_first = case == "hang-first";
     let mut followup: Option<String> = None;
     let mut pending = Value::Null;
@@ -38,6 +39,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ))?,
             (_, "initialized") => (),
             ("codex", "thread/start" | "thread/resume" | "thread/fork") => {
+                if case == "close-before-thread" {
+                    return Ok(());
+                }
+                if case == "oversized-thread" {
+                    thread = "z".repeat(201);
+                }
                 if method == "thread/fork" {
                     thread = Uuid::new_v4().to_string();
                 } else if let Some(old) = p["threadId"].as_str() {
@@ -68,6 +75,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
                 if case == "crash" {
                     std::process::exit(7);
+                }
+                if case == "usage" {
+                    for n in [1, 2, 2] {
+                        let tokens = json!({"inputTokens":n*40,"cachedInputTokens":n*8,"outputTokens":n*5,"totalTokens":n*45});
+                        send(
+                            json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":turn,"tokenUsage":{"total":tokens,"last":tokens}}}),
+                        )?;
+                    }
                 }
                 if case == "limits-then-ok" {
                     send(
@@ -228,7 +243,26 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 if case == "hang" && method == "prompt" {
                     continue;
                 }
-                if method != "abort" {
+                if case == "restore-notes" && method != "abort" {
+                    let has_note = frame["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("synthetic stage policy"));
+                    if method == "prompt" {
+                        pi_round += 1;
+                        anyhow::ensure!(has_note == (pi_round != 2), "unexpected prompt policy");
+                        if pi_round == 2 {
+                            send(
+                                json!({"type":"compaction_end","reason":"auto","result":{"summary":"fixture"}}),
+                            )?;
+                            continue;
+                        }
+                    } else {
+                        anyhow::ensure!(pi_round == 2 && has_note, "missing restored policy");
+                    }
+                    send(
+                        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop","usage":{"totalTokens":120,"input":100,"output":20}}}),
+                    )?;
+                } else if method != "abort" {
                     send(
                         json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop"}}),
                     )?;

@@ -83,6 +83,11 @@ fn event(kind: &str, thread: Option<&str>, turn: Option<&str>, mut fields: Value
 
 #[derive(Default)]
 struct Turn {
+    context: Option<u64>,
+    compacted: bool,
+    restore: String,
+    restore_key: Option<String>,
+    restored: bool,
     id: Option<String>,
     prompt: String,
     reply: String,
@@ -154,6 +159,43 @@ impl Adapter {
 
     pub fn turn_id(&self) -> Option<&str> {
         self.turn.id.as_deref()
+    }
+
+    pub(crate) fn refresh_after_compaction(&mut self, restore: String) {
+        self.turn.restore = restore;
+    }
+
+    pub(crate) fn prompt_context(&self) -> (u64, bool) {
+        (self.turn.context.unwrap_or_default(), self.turn.compacted)
+    }
+
+    pub(crate) fn restored(&self) -> bool {
+        self.turn.restored
+    }
+
+    fn compacted(&mut self) {
+        self.turn.compacted = true;
+        if self.turn.interrupt.is_some() || self.turn.restore.trim().is_empty() {
+            return;
+        }
+        let text = format!(
+            "Context was compacted. Restore these standing instructions for this turn.\n{}",
+            self.turn.restore
+        );
+        let before = self.out.len();
+        match self.runtime {
+            Runtime::Pi => self.pi_steer(&text),
+            Runtime::Claude => self.claude_input(&text, true),
+            _ => (),
+        }
+        if self.out.len() > before
+            && let Some(Effect::Write(frame)) = self.out.last()
+        {
+            self.turn.restore_key = frame["id"]
+                .as_str()
+                .or_else(|| frame["uuid"].as_str())
+                .map(str::to_owned);
+        }
     }
 
     pub(crate) fn opening(&self) -> bool {
@@ -262,6 +304,26 @@ impl Adapter {
     pub fn receive(&mut self, frame: Value) -> Vec<Effect> {
         if !frame.is_object() || (!self.active() && self.runtime != Runtime::Codex) {
             return vec![];
+        }
+        if let Some(key) = self.turn.restore_key.as_deref() {
+            let accepted = match self.runtime {
+                Runtime::Pi => {
+                    frame["type"] == "response"
+                        && frame["command"] == "steer"
+                        && frame["success"] == true
+                        && frame["id"] == key
+                }
+                Runtime::Claude => {
+                    frame["type"] == "user"
+                        && frame["parent_tool_use_id"].is_null()
+                        && frame["uuid"] == key
+                }
+                _ => false,
+            };
+            if accepted {
+                self.turn.restored = true;
+                self.turn.restore_key = None;
+            }
         }
         match self.runtime {
             Runtime::Codex => self.codex_receive(&frame),

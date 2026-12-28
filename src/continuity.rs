@@ -1,8 +1,9 @@
-//! Durable provider bindings for the synthetic runner. Only identifiers and
-//! disposition flags go in this database. The delivery journal owns replies.
+//! Durable provider bindings for the synthetic runner. Persist identifiers,
+//! disposition flags, prompt digests and counts. The delivery journal owns replies.
 use crate::{
     hub::segment,
-    providers, services,
+    providers,
+    services::PromptState,
     state::{self, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -10,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, sync::Mutex};
 use uuid::Uuid;
 
 fn text(v: &Value) -> &str {
@@ -157,11 +158,15 @@ fn database(store: &Store) -> Result<Connection> {
     }
     let db = Connection::open(path)?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rooms(room TEXT PRIMARY KEY, epoch INTEGER, fence INTEGER);
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS rooms(room TEXT PRIMARY KEY, epoch INTEGER, fence INTEGER);
          CREATE TABLE IF NOT EXISTS bindings(
            slot TEXT PRIMARY KEY, room TEXT NOT NULL, side INTEGER NOT NULL, nonce TEXT NOT NULL,
            owner TEXT, thread TEXT, cursor TEXT, interrupted INTEGER DEFAULT 0,
            away INTEGER DEFAULT 0, refusal TEXT, proposal TEXT, job TEXT);
+         CREATE TABLE IF NOT EXISTS prompts(
+           slot TEXT PRIMARY KEY REFERENCES bindings(slot) ON DELETE CASCADE,
+           digests TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS by_room ON bindings(room);
          CREATE INDEX IF NOT EXISTS by_attempt ON bindings(owner);",
     )?;
@@ -194,6 +199,7 @@ fn observe(db: &Connection, scope: &Scope) -> Result<bool> {
 
 #[derive(Default)]
 struct Saved {
+    prompt: PromptState,
     job: Option<String>,
     thread: Option<String>,
     cursor: Option<String>,
@@ -204,6 +210,8 @@ struct Saved {
 
 #[derive(Serialize, Deserialize)]
 struct Proposal {
+    #[serde(default)]
+    prompt: PromptState,
     discard: bool,
     job: Option<String>,
     thread: String,
@@ -228,6 +236,9 @@ pub struct Plan {
     replay: bool,
     clear: bool,
     model: String,
+    runtime: String,
+    task: bool,
+    draft: Mutex<PromptState>,
 }
 
 impl Plan {
@@ -290,6 +301,7 @@ impl Plan {
             let existing = tx.query_row(
                 "SELECT nonce,thread,cursor,interrupted,away,refusal,owner,job FROM bindings WHERE slot=?1",
                 [&slot], |row| Ok((row.get::<_, String>(0)?, Saved {
+                    prompt: PromptState::default(),
                     thread: row.get(1)?, cursor: row.get(2)?, interrupted: row.get(3)?,
                     away: row.get(4)?, refusal: row.get(5)?, job: row.get(7)?,
                 }, row.get::<_, Option<String>>(6)?))
@@ -299,6 +311,18 @@ impl Plan {
                 if !side || scope.task || !required.is_empty() {
                     key = nonce;
                     old = record;
+                    if old.thread.is_some() && old.refusal.is_none() {
+                        let saved: Option<String> = tx
+                            .query_row(
+                                "SELECT digests FROM prompts WHERE slot=?1",
+                                [&slot],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if let Some(raw) = saved {
+                            old.prompt = serde_json::from_str(&raw).unwrap_or_default();
+                        }
+                    }
                 }
             }
         }
@@ -368,6 +392,9 @@ impl Plan {
             replay: scope.native && !scope.disposable,
             clear,
             model,
+            runtime,
+            task: scope.task,
+            draft: Mutex::default(),
         })
     }
 
@@ -387,73 +414,108 @@ impl Plan {
     }
 
     pub fn prompt(&self, attempt: &Value) -> String {
-        let raw = attempt["message"]["body"]
-            .as_str()
-            .unwrap_or_else(|| text(&attempt["prompt"]));
-        if matches!(
-            raw.split_whitespace().next(),
-            Some("/compact" | "/goal" | "/review")
-        ) {
-            return raw.to_owned();
-        }
         let mut input = attempt.clone();
         let replacement = matches!(self.why, Some("not_found" | "resume_failed"));
-        let moved =
-            replacement && self.previous.thread.is_none() && input["moved_history"].is_array();
-        if moved {
-            input["history"] = input["moved_history"].clone();
+        if replacement && self.previous.thread.is_none() && input["moved_history"].is_array() {
+            input["history"] = input["moved_history"].take();
         }
-        // A hub page can already include later messages. Neither rendering
-        // path may treat a later message as context for this turn.
-        let history = input["history"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let end = history
-            .iter()
-            .position(|m| m["id"] == attempt["message"]["id"])
-            .unwrap_or(history.len());
+        let after = self.previous.cursor.as_deref().filter(|id| !id.is_empty());
         let pack = !self.clear
-            && (self.side
-                || (self.previous.away && self.previous.cursor.is_none())
+            && ((self.side && self.why.is_some())
+                || (self.previous.away && after.is_none())
                 || (self.replay && self.why == Some("none_saved"))
-                || (replacement && self.previous.cursor.is_none()));
-        let after = self.previous.cursor.as_deref();
-        let mut prompt = if pack {
-            input["history"] = json!(&history[..end]);
+                || (replacement
+                    && (after.is_none()
+                        || matches!(self.runtime.as_str(), "antigravity" | "agy"))));
+        let replay = if pack {
             providers::history(&input, 16_000)
         } else {
-            input["history"] = if after.is_some() && !self.clear && self.slot.is_some() {
-                json!(&history[..end])
-            } else {
-                json!([])
-            };
             String::new()
         };
-        input["after"] = if pack { Value::Null } else { json!(after) };
+        input["after"] = if pack || self.clear || self.slot.is_none() {
+            Value::Null
+        } else {
+            json!(after)
+        };
+        // Use the selected provider, even when the claim still names the primary.
+        input["thread_id"] = json!(self.key);
+        input["config"]["runtime"] = json!(self.runtime);
+        input["config"]["model"] = json!(self.model);
+        input["_task_lane"] = json!(self.task);
+        input["_resumed"] = json!(self.why.is_none());
         input["_replaced"] = json!(replacement);
+        input["_side"] = json!(self.side);
         input["_side_ran"] = json!(self.previous.away || self.side);
+        input["_after_interrupt"] = json!(self.previous.interrupted);
+        let mut tail = Vec::new();
         if self.side {
-            prompt.push_str(&format!(
-                "This fallback turn uses model {}. Check for work in the main session.\n",
+            tail.push(format!(
+                "This fallback turn uses model {}. Check for work in the main session.",
                 json!(self.model)
             ));
+            if self.why.is_none() {
+                tail.push("This fallback session has resumed. Check changes made elsewhere since your previous turn.".into());
+            }
         }
         if self.previous.away {
-            prompt.push_str(
-                "A separate fallback session ran. Review its replies and check what changed.\n",
+            tail.push(
+                "A separate fallback session ran. Review its replies and check what changed."
+                    .into(),
             );
         }
         if self.previous.interrupted {
-            prompt.push_str(
-                "Your previous turn was interrupted. Check for partial work before repeating it.\n",
+            tail.push(
+                "Your previous turn was interrupted. Check for partial work before repeating it."
+                    .into(),
             );
         }
         if replacement {
-            prompt.push_str("The prior transcript is unavailable. Review the task and recent conversation before acting.\n");
+            let reason = if self.why == Some("not_found") {
+                "The prior transcript is unavailable here."
+            } else {
+                "The provider could not resume the prior transcript."
+            };
+            let seed = if text(&input["task"]["checkpoint"]).is_empty() {
+                "Check the recent conversation including your own replies."
+            } else {
+                "Start from the latest checkpoint and verify progress in the conversation."
+            };
+            let read = if input["config"]["stateless"] == true {
+                "Read the task chat before acting."
+            } else {
+                "Read the task chat and memory/ before acting."
+            };
+            tail.push(format!("New session. {reason} {seed} {read}"));
         }
-        prompt.push_str(&services::prompt(&input));
+        let mut draft = self.previous.prompt.clone();
+        let prompt = draft.managed(&input, &replay, &tail);
+        *self.draft.lock().unwrap() = draft;
         prompt
+    }
+
+    pub fn notes(&self) -> Option<Value> {
+        self.draft.lock().unwrap().notes.clone()
+    }
+
+    pub fn restore(&self) -> String {
+        self.draft.lock().unwrap().restore.clone()
+    }
+
+    /// The provider received the omitted sections during compaction.
+    pub fn refreshed(&mut self) {
+        if let Some(Value::Object(status)) = &mut self.draft.get_mut().unwrap().notes {
+            for value in status.values_mut() {
+                if *value == "held" {
+                    *value = json!("given");
+                }
+            }
+        }
+    }
+
+    /// Only a provider with verified context and compaction signals can
+    /// opt into a shorter next turn. Unknown context keeps the full prompt.
+    pub fn context(&mut self, tokens: u64, compacted: bool) {
+        self.draft.get_mut().unwrap().context = (!compacted && tokens > 0).then_some(tokens);
     }
 
     /// Stage a confirmed ID under this reservation. A later Clear can delete
@@ -471,13 +533,19 @@ impl Plan {
             return Ok(());
         };
         ensure!(valid_thread(thread), "invalid confirmed thread");
-        if self.why.is_none() && self.previous.thread.as_deref() != Some(thread) {
+        let switched = self.why.is_none() && self.previous.thread.as_deref() != Some(thread);
+        if switched {
             self.why = Some("not_found");
         }
         let job = self.job.clone().filter(|_| {
             outcome == "interrupted" || (outcome == "failed" && providers::is_limit(text(error)))
         });
         let proposal = Proposal {
+            prompt: if outcome == "completed" && !switched {
+                self.draft.get_mut().unwrap().clone()
+            } else {
+                PromptState::default()
+            },
             discard: self.chat_side && job.is_none(),
             thread: thread.to_owned(),
             cursor: if outcome == "completed" {
@@ -568,6 +636,11 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
             }
             if next.discard {
                 tx.execute("DELETE FROM bindings WHERE slot=?1", [&slot])?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO prompts(slot,digests) VALUES(?1,?2)",
+                    params![slot, serde_json::to_string(&next.prompt)?],
+                )?;
             }
         } else {
             tx.execute(

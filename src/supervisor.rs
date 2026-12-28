@@ -78,6 +78,8 @@ struct Supervisor {
     update: Follower,
     desired: String,
     report_compute: bool,
+    disk: Option<crate::disk_cleanup::DiskCleanup>,
+    disk_details: bool,
     clock: Clock,
     start: Instant,
     limit: usize,
@@ -193,7 +195,12 @@ impl Supervisor {
         if let Ok(answer) = hub.get("runners/desired").await {
             let features = &answer["features"];
             self.report_compute = features["readiness_compute_jobs"] == true;
+            self.disk_details = features["readiness_disk_cleanup_details"] == true;
             crate::state::flight::set_timings(&self.engine.store, features["run_timings"] == true);
+            self.engine.notes_enabled.store(
+                features["run_notes"] == true,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             self.engine.session_enabled.store(
                 features["run_session"] == true,
                 std::sync::atomic::Ordering::Relaxed,
@@ -248,6 +255,30 @@ impl Supervisor {
             let now = chrono::Utc::now().timestamp().max(0) as u64;
             manager.tick(hub, &busy, now).await?;
             readiness["harnesses"] = manager.report(&readiness["runtimes"], now);
+        }
+        if let Some(fixture) = local.integrations.get("disk").filter(|v| v.is_object()) {
+            let reading = crate::disk_cleanup::Snapshot::from_fixture(fixture)?;
+            let owner = self.disk.take();
+            let (owner, report) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                let mut owner = match owner {
+                    Some(active) => active,
+                    None => crate::disk_cleanup::DiskCleanup::new()?,
+                };
+                owner.check(&reading)?;
+                let report = owner.report();
+                Ok((owner, report))
+            })
+            .await??;
+            self.disk = Some(owner);
+            if let Some(report) = report {
+                readiness["disk_cleanup"] = if self.disk_details {
+                    report
+                } else {
+                    crate::disk_cleanup::without_details(report)
+                };
+            }
+        } else {
+            self.disk = None;
         }
         let work = self.jobs.report();
         if self.report_compute {
@@ -652,6 +683,8 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         update: Follower::default(),
         desired: String::new(),
         report_compute: false,
+        disk: None,
+        disk_details: false,
         clock: Clock::default(),
         start: Instant::now(),
         claims: placement::Claims::default(),

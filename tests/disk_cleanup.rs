@@ -1,0 +1,396 @@
+//! Exercise cleanup using private temporary trees, deterministic readings and fake providers.
+use runner_rust::disk_cleanup::{
+    DiskCleanup, Request, Snapshot, Sweep, low_mark, sweep_mark, without_details,
+};
+use serde_json::{Value, json};
+use std::fs;
+
+const GIB: u64 = 1 << 30;
+const DAY: u64 = 86400;
+const NOW: u64 = 1_800_000_000;
+
+fn reading(mut extra: Value) -> Snapshot {
+    let mut base =
+        json!({"total_bytes":100*GIB,"free_bytes":GIB,"now":NOW,"held":[],"assigned":[]});
+    base.as_object_mut()
+        .unwrap()
+        .append(extra.as_object_mut().unwrap());
+    Snapshot::from_fixture(&base).unwrap()
+}
+
+fn exists(disk: &DiskCleanup, path: &str) -> bool {
+    disk.root().join(path).symlink_metadata().is_ok()
+}
+
+#[test]
+fn rates_are_independent_and_empty_sweeps_preserve_readiness() {
+    for (capacity, threshold) in [(20, 5), (50, 10), (100, 15), (1000, 40)] {
+        assert_eq!(low_mark(capacity * GIB), threshold * GIB);
+    }
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut data = reading(json!({}));
+    data.free_bytes = sweep_mark(data.total_bytes);
+    assert_eq!(disk.check(&data).unwrap(), Some(Sweep::Generated));
+    assert_eq!(disk.check(&data).unwrap(), None);
+    data.free_bytes = low_mark(data.total_bytes);
+    assert_eq!(disk.check(&data).unwrap(), Some(Sweep::Daily));
+    assert!(disk.report().is_none());
+    data.free_bytes -= 1;
+    assert_eq!(disk.check(&data).unwrap(), Some(Sweep::Low));
+    let report = disk.report().unwrap();
+    assert_eq!(report["still_low"], true);
+    assert_eq!(report["at"], "2027-01-15T08:00:00+00:00");
+    data.now += 1799;
+    assert_eq!(disk.check(&data).unwrap(), None);
+    data.now += 1;
+    assert_eq!(disk.check(&data).unwrap(), Some(Sweep::Low));
+    let last = disk.report();
+    data.free_bytes += 1;
+    assert_eq!(disk.check(&data).unwrap(), None);
+    data.now = NOW + DAY;
+    assert_eq!(disk.check(&data).unwrap(), Some(Sweep::Daily));
+    assert_eq!(disk.report(), last);
+}
+
+#[test]
+fn fixture_paths_cannot_escape_or_seed_twice() {
+    for path in [
+        "../tmp/escape",
+        "/tmp/escape",
+        "home/../tmp/bad",
+        "unmanaged/file",
+        "tmp",
+    ] {
+        let invalid = json!({"total_bytes":99,"files":{(path):"sample"}});
+        assert!(Snapshot::from_fixture(&invalid).is_err());
+    }
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut data = reading(json!({"files":{"tmp/old/x":"x"}}));
+    disk.check(&data).unwrap();
+    assert!(!exists(&disk, "tmp/old"));
+    data.free_bytes = 50 * GIB;
+    disk.check(&data).unwrap();
+    assert!(!exists(&disk, "tmp/old"));
+}
+
+#[test]
+fn daily_respects_allowlist_and_newest_descendant_then_low_shortens_cutoff() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut data = reading(json!({
+        "free_bytes":20*GIB,
+        "files":{
+            "tmp/old": "gone",
+            "tmp/scratch/.git/HEAD":"fake",
+            "tmp/scratch/src/credentials.rs":"fixture",
+            "tmp/recent/bytes":"six hours",
+            "tmp/.system":"keep",
+            "tmp/tico-turn-screen-state":"keep",
+            "home/.cache/pip/body":"cache",
+            "home/.cargo/bin/example":"keep",
+            "home/.cache/ms-playwright/browser":"keep",
+            "workspace/emp-moved.data/old":"gone",
+            "workspace/bot-still.data/current":"keep",
+            "workspace/tasks/t/node_modules/files":"keep until low"
+        },
+        "assigned":["bot-still"],
+        "worktrees":[{"path":"tasks/t/r","task_status":"done","owner":"bot:a"}]
+    }));
+    data.free_bytes = 50 * GIB;
+    disk.check(&data).unwrap();
+    let file = fs::File::open(disk.root().join("tmp/recent/bytes")).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW - 21600))
+        .unwrap();
+    drop(file);
+    data.free_bytes = 20 * GIB;
+    disk.check(&data).unwrap();
+    for gone in [
+        "tmp/old",
+        "tmp/scratch",
+        "home/.cache/pip",
+        "workspace/emp-moved.data",
+    ] {
+        assert!(!exists(&disk, gone), "{gone}");
+    }
+    for kept in [
+        "tmp/recent",
+        "tmp/.system",
+        "tmp/tico-turn-screen-state",
+        "home/.cargo/bin/example",
+        "home/.cache/ms-playwright",
+        "workspace/bot-still.data",
+        "workspace/tasks/t/node_modules",
+    ] {
+        assert!(exists(&disk, kept), "{kept}");
+    }
+    data.free_bytes = GIB;
+    disk.check(&data).unwrap();
+    assert!(!exists(&disk, "tmp/recent"));
+    assert!(!exists(&disk, "workspace/tasks/t/node_modules"));
+}
+
+#[test]
+fn task_links_require_consensus_and_clean_checkout_and_retry_only_requested_links() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut rows = vec![];
+    let mut files = json!({});
+    for name in [
+        "closed", "givenup", "person", "open", "busy", "locked", "tracked", "dirty", "new",
+        "unknown",
+    ] {
+        files[format!("workspace/tasks/{name}/repo/node_modules/x")] = json!("bytes");
+        if name != "unknown" {
+            rows.push(json!({"id":name,"task_id":name,"owner":"bot:a","path":format!("tasks/{name}/repo"),
+                "task_status":"done","detail_json":{"cleanup_requested":name=="closed" || name=="givenup" || name=="dirty",
+                    "cleanup_gave_up":name=="givenup"}}));
+        }
+    }
+    rows.push(json!({"path":"tasks/person/other","owner":"person","task_status":"done"}));
+    rows.push(
+        json!({"path":"tasks/open/other","owner":"bot:b","state":"removed","task_status":"doing"}),
+    );
+    rows.push(json!({"path":"tasks/locked/other","owner":"bot:b","task_status":"closed"}));
+    for name in ["closed", "tracked", "dirty"] {
+        files[format!("workspace/tasks/{name}/repo/.git")] = json!("checkout");
+    }
+    let data = reading(json!({"files":files,"worktrees":rows,"busy_tasks":["busy"],
+        "locked":["workspace/tasks/locked/other"],"queued_links":["dirty"],
+        "published":["workspace/tasks/closed/repo","workspace/tasks/tracked/repo"],
+        "tracked":["workspace/tasks/tracked/repo/node_modules/x"]}));
+    disk.check_with_refresh(&data, |live| {
+        live.busy_tasks.insert("new".to_owned());
+    })
+    .unwrap();
+    assert_eq!(disk.requests, vec![Request::Expedite("closed".into())]);
+    assert!(!exists(&disk, "workspace/tasks/closed/repo/node_modules"));
+    for name in [
+        "givenup", "person", "open", "busy", "locked", "tracked", "dirty", "new", "unknown",
+    ] {
+        assert!(
+            exists(
+                &disk,
+                &format!("workspace/tasks/{name}/repo/node_modules/x")
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn newly_held_reassigned_and_unverified_repositories_survive() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let data = reading(json!({"files":{
+        "tmp/work/file":"keep","home/.cache/uv/build":"keep","workspace/bot-back.data/notes":"keep",
+        "workspace/bot-unknown.data/project/.git/HEAD":"dirty",
+        "workspace/bot-done.data/project/.git/HEAD":"published",
+        "workspace/bot-bare.data/project/HEAD":"x","workspace/bot-bare.data/project/objects":"y",
+        "workspace/bot-bare.data/project/refs":"z"
+    },"published":["workspace/bot-done.data/project"]}));
+    disk.check_with_refresh(&data, |live| {
+        live.assigned
+            .as_mut()
+            .unwrap()
+            .insert("bot-back".to_owned());
+        live.held
+            .as_mut()
+            .unwrap()
+            .extend(["tmp/work/file", "home/.cache/uv/build"].map(std::path::PathBuf::from));
+    })
+    .unwrap();
+    assert!(!exists(&disk, "workspace/bot-done.data"));
+    for kept in [
+        "tmp/work/file",
+        "home/.cache/uv/build",
+        "workspace/bot-back.data",
+        "workspace/bot-unknown.data",
+        "workspace/bot-bare.data",
+    ] {
+        assert!(exists(&disk, kept), "{kept}");
+    }
+}
+
+#[test]
+fn unknown_process_inventory_and_unknown_assignments_fail_closed() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut data = reading(json!({"held":null,"assigned":null,"files":{
+        "workspace/bot-x.data/bytes":"keep","tmp/work/file":"keep","home/.cache/pip/files":"keep"}}));
+    disk.check(&data).unwrap();
+    assert!(exists(&disk, "tmp/work"));
+    assert!(exists(&disk, "home/.cache/pip"));
+    data.held = Some(Default::default());
+    data.now += 1800;
+    disk.check(&data).unwrap();
+    assert!(exists(&disk, "workspace/bot-x.data"));
+}
+
+#[test]
+fn keep_mount_credentials_links_and_in_use_are_bounded_and_redacted() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let data = reading(json!({"files":{
+        "tmp/runner/config":"x","tmp/mount/bytes":"x","tmp/secret/auth.json":"x","tmp/key/private.pem":"x",
+        "tmp/profile/Login Data":"x","tmp/held/bytes":"x","tmp/linked/.git/worktrees/other/gitdir":"x",
+        "tmp/safe":"x","home/.cache/pip/.git/HEAD":"repo"
+    },"keep":["tmp/runner/config"],"held":["tmp/held/bytes"],"mounts":["tmp/mount"],
+    "volumes":{"home":{"device":0,"before":1,"after":2},"docker":{"device":2,"before":1,"after":2}},
+    "builder":{"dedicated":false,"elapsed_seconds":0,"reclaimed_bytes":999}}));
+    disk.check(&data).unwrap();
+    for path in [
+        "tmp/runner",
+        "tmp/mount",
+        "tmp/secret",
+        "tmp/key",
+        "tmp/profile",
+        "tmp/held",
+        "tmp/linked",
+        "home/.cache/pip",
+    ] {
+        assert!(exists(&disk, path), "{path}");
+    }
+    assert!(!exists(&disk, "tmp/safe"));
+    let report = disk.report().unwrap();
+    assert_eq!(report["volumes"].as_array().unwrap().len(), 2);
+    let reasons = report["blocked"].as_array().unwrap();
+    assert_eq!(reasons.len(), 5);
+    assert!(
+        reasons
+            .windows(2)
+            .all(|pair| pair[0]["bytes"].as_u64() >= pair[1]["bytes"].as_u64())
+    );
+    assert!(!report.to_string().contains("auth.json"));
+    assert_eq!(report["classes"][0]["kind"], "tmp");
+    assert_eq!(
+        report["classes"][0]["reclaimed_bytes"],
+        report["freed_bytes"]
+    );
+    let old = without_details(report);
+    assert!(old.get("volumes").is_none() && old.get("blocked").is_none());
+    assert!(old["classes"][0].get("reclaimed_bytes").is_none());
+    assert!(disk.requests.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_into_and_out_of_the_fixture_are_never_followed() {
+    use std::os::unix::fs::symlink;
+    let mut disk = DiskCleanup::new().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("sentinel"), "original").unwrap();
+    symlink(outside.path(), disk.root().join("tmp/escape")).unwrap();
+    symlink(outside.path(), disk.root().join("home/.cache")).unwrap();
+    fs::create_dir(disk.root().join("tmp/nested")).unwrap();
+    symlink(
+        disk.root().join("home/.ssh"),
+        disk.root().join("tmp/nested/ref"),
+    )
+    .unwrap();
+    let data = reading(json!({"now":2_100_000_000}));
+    disk.check(&data).unwrap();
+    assert!(exists(&disk, "tmp/nested/ref"));
+    assert!(exists(&disk, "tmp/escape"));
+    assert_eq!(
+        fs::read(outside.path().join("sentinel")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn checksum_exceptions_need_matching_bytes_and_never_cover_browser_data() {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(b"sample"));
+    let list = json!({"files":{"auth.json":hash,"Cookies":hash}}).to_string();
+    let mut disk = DiskCleanup::new().unwrap();
+    let data = reading(json!({"files":{
+        "home/.cargo/registry/src/pkg/auth.json":"sample",
+        "home/.cargo/registry/src/pkg/.cargo-checksum.json":list,
+        "home/.cache/uv/pkg/auth.json":"changed",
+        "home/.cache/uv/pkg/.cargo-checksum.json":list,
+        "home/.npm/_cacache/pkg/Cookies":"sample",
+        "home/.npm/_cacache/pkg/.cargo-checksum.json":list
+    }}));
+    disk.check(&data).unwrap();
+    assert!(!exists(&disk, "home/.cargo/registry/src"));
+    assert!(exists(&disk, "home/.cache/uv"));
+    assert!(exists(&disk, "home/.npm/_cacache"));
+}
+
+#[test]
+fn generated_caches_resume_in_batches_after_assignment_loss_or_wake() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let mut data = reading(json!({"free_bytes":50*GIB,"assigned":["bot-old"]}));
+    for n in 0..12 {
+        let project = format!("workspace/bot-old.data/project-{n}");
+        data.published.insert(project.clone().into());
+        for marker in [
+            ".git",
+            "package.json",
+            "package-lock.json",
+            "node_modules/.package-lock.json",
+        ] {
+            data.files
+                .insert(format!("{project}/{marker}").into(), "synthetic".to_owned());
+        }
+    }
+    disk.check(&data).unwrap();
+    assert!(disk.report().is_none());
+    data.assigned = Some(Default::default());
+    disk.check(&data).unwrap();
+    assert_eq!(disk.report().unwrap()["classes"][0]["count"], 10);
+    disk.check(&data).unwrap();
+    assert_eq!(disk.report().unwrap()["classes"][0]["count"], 2);
+    assert_eq!(disk.check(&data).unwrap(), None);
+    disk.woke();
+    assert_eq!(disk.check(&data).unwrap(), Some(Sweep::Generated));
+    assert!(exists(
+        &disk,
+        "workspace/bot-old.data/project-1/package.json"
+    ));
+}
+
+#[test]
+fn maintenance_is_managed_bounded_and_stops_before_idle_sessions_at_headroom() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let data = reading(json!({"files":{
+        "workspace/repos/base/.git/tico-managed":"fake","workspace/repos/busy/.git/tico-managed":"fake",
+        "workspace/repos/manual/.git/HEAD":"fake","workspace/sessions/bot-a/t/work":"x",
+        "workspace/sessions/bot-else/old/work":"x"
+    },"assigned":["bot-a"],"locked":["workspace/repos/busy"],
+    "sessions":[{"bot":"a","task":"t","closed":true,"idle_seconds":1},
+        {"bot":"else","task":"old","closed":false,"idle_seconds":3600}],
+    "published":["workspace/sessions/bot-a/t","workspace/sessions/bot-else/old"],
+    "git_reclaimed":{"workspace/repos/base":1,"workspace/repos/busy":2,"workspace/repos/manual":3},
+    "builder":{"dedicated":true,"elapsed_seconds":5,"reclaimed_bytes":19*GIB}}));
+    disk.check(&data).unwrap();
+    assert_eq!(
+        disk.requests,
+        vec![
+            Request::WorktreePrune("workspace/repos/base".into()),
+            Request::BuilderPrune {
+                unused_seconds: 3600,
+                timeout_seconds: 60
+            }
+        ]
+    );
+    assert_eq!(disk.report().unwrap()["still_low"], false);
+    assert!(exists(&disk, "workspace/sessions/bot-a/t"));
+    assert!(!exists(&disk, "workspace/sessions/bot-else/old"));
+}
+
+#[test]
+fn builder_timeout_falls_through_to_idle_session_cleanup() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let data = reading(json!({"files":{
+        "workspace/sessions/bot-a/t/work":"x","workspace/sessions/bot-a/live/work":"x",
+        "workspace/sessions/bot-a/dirty/work":"x"
+    },"assigned":["bot-a"],"sessions":[{"bot":"a","task":"t","closed":false,"idle_seconds":DAY},
+        {"bot":"a","task":"live","closed":false,"idle_seconds":DAY-1},
+        {"bot":"a","task":"dirty","closed":true,"idle_seconds":1}],
+    "published":["workspace/sessions/bot-a/t","workspace/sessions/bot-a/live"],
+    "builder":{"dedicated":true,"elapsed_seconds":61,"reclaimed_bytes":19*GIB}}));
+    disk.check(&data).unwrap();
+    assert!(exists(&disk, "workspace/sessions/bot-a/live"));
+    assert!(exists(&disk, "workspace/sessions/bot-a/dirty"));
+    assert!(!exists(&disk, "workspace/sessions/bot-a/t"));
+    assert_eq!(
+        disk.report().unwrap()["classes"][0]["kind"],
+        "idle_session_worktree"
+    );
+}

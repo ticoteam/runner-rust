@@ -176,10 +176,14 @@ impl Worker {
                             flight::mark(store, id, "first_text");
                         }
                     }
-                    if kind == "tokens"
-                        && let Some(requests) = event["usage"]["requests"].as_array()
-                    {
-                        flight::model_calls(store, id, requests.len());
+                    if kind == "tokens" {
+                        // Providers can repeat a cumulative observation. Keep
+                        // the latest sample, without billing it twice.
+                        report.tokens_in = event["input"].as_u64().or(report.tokens_in);
+                        report.tokens_out = event["output"].as_u64().or(report.tokens_out);
+                        if let Some(requests) = event["usage"]["requests"].as_array() {
+                            flight::model_calls(store, id, requests.len());
+                        }
                     }
                     match kind {
                         "turn_completed" => {
@@ -229,6 +233,8 @@ impl Worker {
 #[derive(Default)]
 struct Report {
     provider_ended: bool,
+    tokens_in: Option<u64>,
+    tokens_out: Option<u64>,
     output_seen: bool,
     text_seen: bool,
     account: Option<Lease>,
@@ -255,6 +261,12 @@ impl Report {
         }
         let mut body =
             json!({"outcome":self.outcome,"text":text.chars().take(200_000).collect::<String>()});
+        if let Some(n) = self.tokens_in {
+            body["tokens_in"] = json!(n);
+        }
+        if let Some(n) = self.tokens_out {
+            body["tokens_out"] = json!(n);
+        }
         if self.limit {
             body["limited"] = json!(true);
         }
@@ -273,6 +285,7 @@ impl Report {
 #[derive(Clone)]
 pub struct Engine {
     pub diagnostics: crate::perf::Diagnostics,
+    pub notes_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub session_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub snapshot_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub hub: Hub,
@@ -295,6 +308,7 @@ impl Engine {
         slots.set(config.capacity);
         Ok(Self {
             diagnostics: Default::default(),
+            notes_enabled: Default::default(),
             session_enabled: Default::default(),
             snapshot_enabled: Default::default(),
             slots,
@@ -676,6 +690,9 @@ impl Engine {
             ..Default::default()
         };
         let mut session = json!({"kind":"new","why":"first"});
+        let mut notes = None;
+        let mut fallback = None;
+        let mut primary_limited = false;
         let mut first = true;
         let mut acknowledged = false;
         let mut providers = choices(&attempt["config"]);
@@ -778,11 +795,7 @@ impl Engine {
             flight::mark(&self.store, id, "harness_spawned");
             flight::fact(&self.store, id, "warm", json!(reused));
             flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
-            let mut prompt = plan.prompt(attempt);
-            if let Some(goal) = crate::services::task_goal(&self.store.0, &key, attempt)? {
-                prompt.push('\n');
-                prompt.push_str(&goal);
-            }
+            let prompt = plan.prompt(attempt);
             let prepared = tokio::select! {
                 biased;
                 _=control.wait_for(|v| *v!=Control::Run)=>None,
@@ -820,6 +833,7 @@ impl Engine {
                 undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
+            worker.adapter.refresh_after_compaction(plan.restore());
             self.drive(
                 &mut worker,
                 &stream,
@@ -845,7 +859,20 @@ impl Engine {
                 .adapter
                 .thread_id()
                 .filter(|_| worker.adapter.confirmed());
+            if report.outcome == "completed" {
+                let (context, compacted) = worker.adapter.prompt_context();
+                plan.context(context, compacted);
+            }
+            if worker.adapter.restored() {
+                plan.refreshed();
+            }
             plan.stage(thread, report.outcome, &report.error)?;
+            notes = plan.notes();
+            if index == 0 {
+                primary_limited = report.limit;
+            } else {
+                fallback = Some(settings["harness"].clone());
+            }
             session = plan.session(reused);
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
             if report.limit && (report.used_tool || has_text) {
@@ -883,6 +910,29 @@ impl Engine {
             report.outcome = "interrupted";
         }
         let mut body = report.completion();
+        if let Some(parent) = [
+            &attempt["message"]["parent_message_id"],
+            &attempt["conversation"]["parent_message_id"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|v| (1..=200).contains(&v.chars().count()))
+        {
+            body["parent_message_id"] = json!(parent);
+        }
+        if let Some(harness) = fallback {
+            body["fallback"] = harness;
+            if primary_limited {
+                body["primary_limited"] = json!(true);
+            }
+        }
+        if let Some(given) = notes
+            && self
+                .notes_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            body["notes"] = given;
+        }
         if self
             .session_enabled
             .load(std::sync::atomic::Ordering::Relaxed)

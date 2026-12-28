@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod admission;
 pub mod continuity;
 pub mod delivery;
+pub mod disk_cleanup;
 mod drain;
 pub mod harnesses;
 pub mod hub;

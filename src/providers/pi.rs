@@ -319,6 +319,11 @@ impl Adapter {
                         self.turn.error = Some(error);
                     }
                 }
+                if body["role"] == "assistant" {
+                    self.turn.context = body["usage"]["totalTokens"]
+                        .as_u64()
+                        .or_else(|| body["usage"]["total_tokens"].as_u64());
+                }
                 if body["role"] == "assistant" && body["usage"].is_object() && !partial {
                     let fields = usage_fields(&body["usage"], true);
                     if !failed || !gateway || fields["total"] != 0 {
@@ -352,6 +357,11 @@ impl Adapter {
                     }
                 }
                 self.turn.error = Some(error);
+            }
+            "compaction_end"
+                if !self.turn.pi.manual && msg["result"].is_object() && msg["aborted"] != true =>
+            {
+                self.compacted()
             }
             "compaction_end" if self.turn.pi.manual && msg["reason"] == "manual" => {
                 let err = string(&msg["errorMessage"]);

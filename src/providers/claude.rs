@@ -212,6 +212,7 @@ impl Adapter {
         let main = frame["parent_tool_use_id"].is_null();
         let msg = &frame["message"];
         match string(&frame["type"]) {
+            "system" if main && frame["subtype"] == "compact_boundary" => self.compacted(),
             "system" => self.claude_system(frame),
             "stream_event" if main => {
                 let delta = &frame["event"]["delta"];
@@ -232,6 +233,13 @@ impl Adapter {
                     self.claude_tool(block, &frame["parent_tool_use_id"]);
                 }
                 if main {
+                    self.turn.context = msg["usage"]
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .map(|_| {
+                            let [input, cached, output, _] = amounts(&msg["usage"]);
+                            input.saturating_add(cached).saturating_add(output)
+                        });
                     let start = blocks
                         .iter()
                         .rposition(|b| b["type"] == "tool_use")

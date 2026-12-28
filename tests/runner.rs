@@ -635,6 +635,8 @@ async fn idle_deadline_and_quota_fallback_complete_independently() -> Result<()>
     f.run(true).await?;
     let h = f.hub.lock().unwrap();
     assert_eq!(h.saved["complete:limited"]["outcome"], "completed");
+    assert_eq!(h.saved["complete:limited"]["fallback"], "claude");
+    assert_eq!(h.saved["complete:limited"]["primary_limited"], true);
     assert_eq!(h.saved["complete:expired"]["outcome"], "interrupted");
     Ok(())
 }
@@ -845,5 +847,96 @@ async fn a_delayed_importer_poll_does_not_block_claims() -> Result<()> {
         "side poll timed out waiting for the claim"
     );
     assert_eq!(h.saved["complete:work"]["outcome"], "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_or_missing_sessions_never_start_or_upload() -> Result<()> {
+    let f = Fixture::new(vec![
+        attempt("missing", "codex", "close-before-thread"),
+        attempt("long", "codex", "oversized-thread"),
+    ])
+    .await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert!(h.starts.is_empty());
+    for id in ["missing", "long"] {
+        let body = &h.saved[&format!("complete:{id}")];
+        assert_eq!(body["outcome"], "interrupted");
+        assert_eq!(body["last_seq"], 0);
+        assert!(body.get("session").is_none());
+        assert!(body.get("error").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn threaded_replies_and_provider_usage_survive_completion() -> Result<()> {
+    let mut direct = attempt("direct", "codex", "usage");
+    direct["conversation"]["parent_message_id"] = json!("room-parent");
+    let mut nested = direct.clone();
+    nested["id"] = json!("nested");
+    nested["message"]["id"] = json!("nested");
+    nested["message"]["parent_message_id"] = json!("message-parent");
+    let f = Fixture::new(vec![direct, nested]).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    for (id, expected) in [("direct", "room-parent"), ("nested", "message-parent")] {
+        let body = &h.saved[&format!("complete:{id}")];
+        assert_eq!(body["parent_message_id"], expected);
+        assert_eq!(body["tokens_in"], 80);
+        assert_eq!(body["tokens_out"], 10);
+        assert_eq!(body["outcome"], "completed");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_readiness_respects_feature_gates() -> Result<()> {
+    for enabled in [false, true] {
+        let f = Fixture::new(vec![]).await?;
+        let mut config = Config::open(&f.root.path().join("runner.json"))?;
+        config.integrations = json!({"disk":{"total_bytes":100_000_000_000u64,
+            "free_bytes":5_000_000_000u64,"now":1_800_000_000,"held":[],"assigned":[]}});
+        config.save()?;
+        f.hub.lock().unwrap().desired = json!({"features":{
+            "readiness_compute_jobs":enabled,"readiness_disk_cleanup_details":enabled
+        }});
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        let beat = &h.beats[0];
+        let disk = &beat["readiness"]["disk_cleanup"];
+        assert_eq!(disk["still_low"], true);
+        assert_eq!(disk["volumes"].is_array(), enabled);
+        assert_eq!(beat.get("compute_running").is_some(), enabled);
+        assert_eq!(beat["readiness"].get("compute").is_some(), enabled);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_pi_compaction_restores_notes_and_invalidates_the_next_short_prompt() -> Result<()>
+{
+    let rows = ["one", "two", "three"]
+        .into_iter()
+        .map(|id| {
+            let mut row = attempt(id, "pi", "restore-notes");
+            row["lane"] = json!("main");
+            row["config"]["max_run_minutes"] = json!(0.1);
+            row["pipeline_notes"] = json!({"stage":"synthetic stage policy"});
+            row
+        })
+        .collect();
+    let f = Fixture::new(rows).await?;
+    f.hub.lock().unwrap().desired = json!({"features":{"run_notes":true,"run_timings":true}});
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    for id in ["one", "two", "three"] {
+        let result = &h.saved[&format!("complete:{id}")];
+        assert_eq!(result["outcome"], "completed");
+        assert_eq!(result["timings"]["warm"], id != "one");
+        assert_eq!(result["notes"]["stage"], "given");
+        assert!(result.get("session").is_none());
+    }
     Ok(())
 }

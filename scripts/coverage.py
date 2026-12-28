@@ -342,6 +342,139 @@ for current, original in [
     relate("perf", "tests/perf", current, original)
 
 
+# Direct placement checks supplement the runner-level claim and lease tests.
+lanes = "explicit_lanes_session_roots_and_maintenance"
+relate("lanes", "tests/placement", lanes, "task_turns_get_their_own_lane")
+relate("sessions", "tests/placement", lanes,
+       "a_subtask_turn_in_its_parents_lane_keeps_the_subtask_busy",
+       "lanes_and_reads_follow_the_python_runner")
+relate("execute/tests", "tests/placement", "the_reserved_place_accepts_people_and_their_carriers",
+       "routine_cap_keeps_human_slot_and_starts_person_turn_at_the_start_gate")
+relate("execute/tests", "tests/placement", "independent_pressure_thresholds_survive_missing_samples",
+       "linux_psi_at_10_holds_start_below_85_mem_and_clears_below_5")
+relate("execute/tests", "tests/placement", "start_grant_ages_releases_and_reports_real_allocation",
+       "a_kept_start_place_is_not_asked_for_again_until_it_is_given_back_or_old")
+wait_reason = "pressure_releases_a_grant_and_negotiates_older_wait_reasons"
+relate("execute/tests", "tests/placement", wait_reason,
+       "an_older_server_can_still_park_a_local_memory_wait")
+relate("execute/tests", "tests/placement", wait_reason + " independent_pressure_thresholds_survive_missing_samples",
+       "memory_pressure_parks_a_granted_start_until_memory_recovers")
+for module, original, current in [
+    ("runner", "start_places_are_opt_in_and_a_server_rollback_drops_only_that_protocol",
+     "rollback_drops_only_places_after_one_legacy_poll"),
+    ("runner", "draining_replays_a_lost_claim_and_hands_back_the_recovered_lease",
+     "drain_replay_discards_a_grant_and_never_creates_a_new_lease"),
+    ("runner", "a_claim_whose_answer_was_lost_is_sent_again_with_its_key",
+     "drain_replay_discards_a_grant_and_never_creates_a_new_lease"),
+    ("lease", "a_stop_with_a_reason_stops_the_turn_with_that_reason_and_does_not_lose_the_lease",
+     "a_reasoned_stop_survives_a_transient_renewal_failure"),
+    ("lease", "a_definite_refusal_ends_the_renewals_and_marks_the_lease_lost",
+     "a_parked_grant_stops_on_definitive_lease_loss"),
+]:
+    LINKS[(module + ".rs", original)].append(("tests/placement.rs", current))
+
+# The harness fixture advances a synthetic clock and reports versions.
+relate("harness_tools", "tests/harnesses",
+       "assignments_protect_required_tools_and_removal_waits_for_inventory_and_idle",
+       "task_models_require_their_runtime_until_cleared_even_when_switched_off",
+       "gateway_turns_prepare_their_harness_without_installing_other_company_providers")
+managed = "owned_fallback_and_npm_recovery_do_not_replace_a_personal_copy"
+relate("harness_tools", "tests/harnesses", managed,
+       "a_path_only_harness_on_a_machine_tico_owns_gets_a_managed_copy_only_if_wanted",
+       "the_managed_copy_takes_over_between_turns_and_is_then_kept_current",
+       "a_persons_machine_or_docker_box_leaves_a_path_install_alone")
+LINKS[("harness_tools.rs", "a_daily_update_skips_a_known_broken_release_and_says_why")].append(
+    ("tests/harnesses.rs", managed))
+relate("harness_tools", "tests/harnesses",
+       "malformed_probe_keeps_external_fallback_and_install_retries_are_bounded",
+       "a_failed_install_keeps_the_path_copy_working_and_backs_off",
+       "a_failed_install_is_tried_again_in_a_minute_then_backs_off_to_half_an_hour")
+relate("harness_tools", "tests/harnesses",
+       "daily_switch_waits_until_cold_or_two_days_but_never_switches_while_busy",
+       "a_daily_claude_code_update_waits_until_no_session_has_had_a_turn_for_an_hour",
+       "a_daily_update_that_never_finds_cold_sessions_goes_in_after_48_hours_when_no_turn_runs")
+relate("harness_tools", "tests/harnesses",
+       "pin_cancels_daily_update_and_an_owner_update_moves_the_pin",
+       "a_pin_set_while_a_daily_update_waits_drops_that_update",
+       "an_owners_update_does_not_wait_for_cold_sessions")
+relate("harness_tools", "tests/harnesses",
+       "pin_cancels_daily_update_and_an_owner_update_moves_the_pin "
+       "refused_actions_and_a_failed_update_leave_the_existing_version_intact",
+       "state_round_trips_like_python_and_pin_unpin")
+
+
+# These checks use local Git history and simulated registration records.
+relate("placement", "src/jobs/worktrees/turn",
+       "generation_refresh_keeps_changes_and_retries_only_unreachable_sources",
+       "a_returning_bots_old_clone_is_brought_up_once_and_a_diverged_one_is_kept")
+relate("worktrees", "src/jobs/worktrees/turn",
+       "worktree_holds_registration_and_checks_branch_on_every_turn",
+       "a_turn_on_the_removed_task_or_on_a_subtask_of_it_holds_its_removal")
+checkout = "provider_uses_selected_directory_and_rejects_a_bad_registration_before_launch"
+LINKS[("worktrees.rs", "worktree_paths_stay_inside_the_workspace_and_outside_repos")].append(
+    ("tests/checkout_turn.rs", checkout))
+# Invalid registration and checkout timeout share only the interrupted,
+# unstarted outcome with a fallback configured. See docs/crosswalk.md.
+relate("execute/tests", "tests/checkout_turn", checkout,
+       "cold_checkout_serializes_to_one_and_hands_back_on_timeout_unstarted")
+restore = "resume_after_push_and_after_removal_with_no_duplicate_commits"
+relate("worktrees", "tests/git_recovery", restore,
+       "a_closed_tree_with_an_open_pull_request_saves_its_unpushed_commits_to_wip")
+relate("worktrees", "tests/git_recovery",
+       restore + " independent_history_blocks_cleanup_until_a_merge_contains_both_tips",
+       "restore_and_recovery_choose_the_newest_saved_history")
+relate("worktrees", "tests/git_recovery", "only_untouched_conflicts_are_aborted",
+       "a_mid_merge_tree_with_untouched_conflicts_is_saved_and_removed",
+       "a_conflict_resolved_by_hand_keeps_the_merge_and_the_worktree",
+       "a_release_tree_mid_merge_is_kept_and_never_aborted",
+       "a_line_ending_only_edit_to_a_conflicted_file_is_kept")
+relate("worktrees", "tests/git_recovery", "resolving_one_path_to_ours_keeps_the_entire_merge",
+       "a_resolution_staged_beside_a_conflict_is_kept",
+       "a_resolution_taking_our_side_beside_a_conflict_is_kept",
+       "a_resolution_of_a_bracketed_name_beside_a_sibling_is_kept")
+
+relate("jobs", "tests/compute_recovery", "legacy_reruns_in_place_without_a_restart_hold",
+       "a_second_start_finds_the_folder_as_the_first_left_it")
+LINKS[("jobs.rs", "an_end_is_kept_until_the_hub_has_it_and_its_command_never_runs_twice")].append(
+    ("tests/compute_recovery.rs", "lost_start_reply_and_lost_end_reply_have_different_recovery"))
+LINKS[("jobs.rs", "a_command_cut_off_is_reported_and_runs_again_only_as_a_new_assignment")].extend([
+    ("tests/compute_recovery.rs", "killed_worker_loses_its_child_and_replays_the_interrupted_assignment"),
+    ("tests/compute_recovery.rs", "restartable_docker_waits_for_clean_simulated_probe_before_recovery"),
+])
+workers = "three_workers_allow_claims_and_drain_before_once_exits"
+relate("watchers", "tests/watcher_workers", workers,
+       "a_program_past_its_timeout_is_killed_with_its_children")
+LINKS[("watchers.rs", "events_are_checked_capped_and_the_rest_is_the_log")].append(
+    ("tests/watcher_workers.rs", workers))
+LINKS[("watchers.rs", "a_run_reports_events_without_secrets_and_a_refused_report_rolls_the_state_back")].append(
+    ("tests/watcher_workers.rs", "refused_cursor_replays_across_restarts_even_on_nonzero_exit"))
+
+# Activation and rotation compare metadata and revision outcomes only.
+relate("model_subscriptions", "tests/subscription_lifecycle",
+       "activate_only_the_selected_hop_and_release_on_drop "
+       "refuse_rollback_removed_mismatched_stale_or_non_metadata_grants",
+       "automatic_candidates_fetch_only_at_the_hop_and_removed_values_never_start")
+relate("model_subscriptions", "tests/subscription_lifecycle",
+       "rotation_retries_the_same_proposal_without_holding_capacity "
+       "refusal_or_replacement_discards_a_pending_rotation",
+       "a_refresh_the_server_refused_is_never_the_next_turns_login_and_an_unsent_one_is")
+relate("subscription_refresh", "tests/subscription_lifecycle",
+       "weekly_reports_retry_exactly_and_never_read_the_default_login",
+       "weekly_window_is_read_and_checked", "plan_week_reads_the_seven_day_window_of_a_turn")
+relate("profiles", "tests/subscription_lifecycle",
+       "subscription_windows_survive_reopen_without_charging_the_operator",
+       "a_window_names_whose_login_it_is_only_as_the_turn_or_the_read_did")
+identity = "identity_change_fences_late_usage_and_does_not_persist_discovery"
+relate("accounts", "tests/account_state", identity,
+       "a_usage_read_that_started_before_a_sign_in_keeps_nothing")
+LINKS[("accounts.rs", "another_account_on_the_same_login_drops_the_last_ones_windows")].append(
+    ("tests/account_state.rs", identity))
+relate("profiles", "tests/account_state", identity,
+       "turns_keep_the_weekly_and_five_hour_windows_and_the_plan")
+relate("profiles", "tests/account_state", "shared_windows_private_logins_and_bot_rejections_are_independent",
+       "a_spent_window_gives_the_limits_reset")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
