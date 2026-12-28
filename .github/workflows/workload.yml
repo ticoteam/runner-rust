@@ -1,0 +1,28 @@
+name: Synthetic upload workload
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/workload-revision']
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Round ${{ matrix.round }}
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the optimized runner and workload in a fresh checkout
+        env:
+          BUILD_REVISION: ${{ github.sha }}
+        run: cargo build --locked --release --bin tico-runner --example pace
+      - name: Check each row and publish metrics
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/workload.py

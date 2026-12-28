@@ -218,6 +218,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tico-runner"));
         cmd.env_clear()
+            .env("TMPDIR", std::env::temp_dir())
             .current_dir(self.root.path())
             .kill_on_drop(true)
             .stdin(Stdio::null())

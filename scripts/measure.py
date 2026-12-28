@@ -1,0 +1,182 @@
+"""One cold/warm pair on a disposable GitHub-hosted worker."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+@contextmanager
+def stage(row, name):
+    start = time.perf_counter()
+    try:
+        yield
+    except Exception as exc:
+        row["failed"] = name
+        row["error"] = type(exc).__name__
+        if isinstance(exc, subprocess.CalledProcessError):
+            row["exit_code"] = exc.returncode
+        raise
+    finally:
+        row["seconds"][name] = round(time.perf_counter() - start, 6)
+
+
+def run(*args, stdin=None):
+    # Only explicitly selected fields leave the worker. Compiler output, tests
+    # and proof output may contain absolute paths or synthetic identifiers.
+    return subprocess.run(
+        args, input=stdin, capture_output=True, check=True, text=True
+    ).stdout
+
+
+def check_reply(binary, expected):
+    frames = run(binary, "__synthetic", "claude", "normal", stdin='{"type":"user"}\n')
+    last = json.loads(frames.splitlines()[-1])
+    if last.get("type") != "result" or last.get("result") != expected:
+        raise ValueError("unexpected synthetic reply")
+
+
+def edit_and_rebuild(row, debug, release):
+    source = Path("src/synthetic.rs")
+    original = source.read_bytes()
+    stat = source.stat()
+    try:
+        with stage(row, "behavior_edit"):
+            needle = b'let text = "Synthetic reply";'
+            if original.count(needle) != 1:
+                raise ValueError("edit site changed")
+            source.write_bytes(original.replace(needle, b'let text = "Measured reply";'))
+        with stage(row, "rebuild_debug"):
+            run("cargo", "build", "--frozen")
+        with stage(row, "rebuild_release"):
+            run("cargo", "build", "--frozen", "--release")
+        with stage(row, "verify_edit"):
+            for binary in (debug, release):
+                check_reply(binary, "Measured reply")
+    finally:
+        with stage(row, "restore_source"):
+            source.write_bytes(original)
+            os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def measure(row, root):
+    warm = row["cache"] == "warm"
+    cache = root / "cache"
+    snapshot = root / "snapshot.tar.zst"
+    target = cache / "target"
+    debug = target / "debug/tico-runner"
+    release = target / "release/tico-runner"
+    tools = root / row["cache"] / "tools"
+    traces = root / row["cache"] / "traces"
+    traces.mkdir(parents=True)
+    os.environ.update(
+        CARGO_HOME=str(cache / "cargo"),
+        CARGO_TARGET_DIR=str(target),
+        CARGO_TERM_COLOR="never",
+        npm_config_cache=str(cache / "npm"),
+        FV_TRACE_DIR=str(traces),
+    )
+    if warm:
+        with stage(row, "discard"):
+            shutil.rmtree(cache)
+        with stage(row, "restore"):
+            run("tar", "--zstd", "-xf", snapshot, "-C", root)
+            if not (cache / "cargo/registry").is_dir() or not all(
+                binary.is_file() for binary in (debug, release)
+            ):
+                raise ValueError("incomplete snapshot")
+    with stage(row, "compiler_init"):
+        row["rustc"] = run("rustc", "-V").strip()
+        row["cargo"] = run("cargo", "-V").strip()
+    with stage(row, "fetch"):
+        run("cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu",
+            *(["--offline"] if warm else []))
+    with stage(row, "build_debug"):
+        run("cargo", "build", "--frozen")
+    with stage(row, "build_release"):
+        run("cargo", "build", "--frozen", "--release")
+    row["release_bytes"] = release.stat().st_size
+    with stage(row, "verify_original"):
+        for binary in (debug, release):
+            check_reply(binary, "Synthetic reply")
+    with stage(row, "check"):
+        run("cargo", "check", "--frozen", "--all-targets")
+    with stage(row, "noop_check"):
+        run("cargo", "check", "--frozen", "--all-targets")
+    with stage(row, "tests"):
+        tests = run("cargo", "test", "--frozen", "--all-targets", "--no-fail-fast")
+        counts = re.findall(
+            r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", tests, re.M
+        )
+        row["passed"] = sum(int(p) for p, _ in counts)
+        row["ignored"] = sum(int(i) for _, i in counts)
+        if not row["passed"]:
+            raise ValueError("no observed tests")
+    with stage(row, "proof_setup"):
+        run("npm", "install", "--prefix", tools, "--ignore-scripts", "--no-audit",
+            "--no-fund", *(["--offline"] if warm else []), "everystate@0.4.14")
+    with stage(row, "proofs"):
+        os.environ["PATH"] = str(tools / "node_modules/.bin") + ":" + BASE_PATH
+        run("python3", "scripts/proof.py")
+        os.environ["PATH"] = BASE_PATH
+    if not warm:
+        # Snapshot before editing. POSIX tar preserves nanosecond mtimes used
+        # for Cargo freshness. No shared cache service or external archives.
+        with stage(row, "archive"):
+            run("tar", "--format=posix", "--zstd", "-cf", snapshot, "-C", root, "cache")
+            row["archive_bytes"] = snapshot.stat().st_size
+    edit_and_rebuild(row, debug, release)
+
+
+def main():
+    if os.getenv("GITHUB_ACTIONS") != "true" or platform.machine() != "x86_64":
+        raise SystemExit("GitHub Actions x64 only")
+    pair = {
+        "round": int(os.environ["ROUND"]),
+        "revision": os.environ["GITHUB_SHA"],
+        "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        "arch": platform.machine(),
+        "cores": len(os.sched_getaffinity(0)),
+        "memory_kib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]),
+        "image": os.environ.get("ImageVersion", "unknown"),
+        "flags": {
+            "build": ["--frozen"],
+            "optimized": ["--frozen", "--release"],
+            "check": ["--frozen", "--all-targets"],
+            "test": ["--frozen", "--all-targets", "--no-fail-fast"],
+        },
+        "rows": [],
+    }
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+        for cache in ("cold", "warm"):
+            row = {"cache": cache, "started": utc(), "seconds": {}}
+            pair["rows"].append(row)
+            try:
+                measure(row, Path(tmp))
+            except Exception as exc:
+                row.setdefault("failed", "setup")
+                row.setdefault("error", type(exc).__name__)
+            row["ended"] = utc()
+            if "failed" in row:
+                break
+    data = json.dumps(pair, separators=(",", ":"))
+    print("MEASURE_JSON", data, flush=True)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"pair{pair['round']}={data}", file=output)
+    if "failed" in row:
+        raise SystemExit(f"{row['cache']} failed at {row['failed']}")
+
+
+if __name__ == "__main__":
+    BASE_PATH = os.environ["PATH"]
+    main()

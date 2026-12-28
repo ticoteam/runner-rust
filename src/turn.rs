@@ -408,10 +408,15 @@ impl Engine {
         places: bool,
     ) -> Result<()> {
         let mut control = signal.subscribe();
-        let _permit = tokio::select! {
+        let slot = tokio::select! {
             biased;
-            _=control.wait_for(|v| *v!=Control::Run)=>return self.complete(id,&json!({"outcome":"interrupted","text":"","last_seq":0})).await,
-            permit=self.slots.acquire(!attempt["routine"].is_null())=>permit
+            _=control.wait_for(|v| *v!=Control::Run)=>None,
+            permit=self.slots.acquire(!attempt["routine"].is_null())=>Some(permit)
+        };
+        let Some(_permit) = slot else {
+            return self
+                .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
+                .await;
         };
         if places && attempt["start_reserved"] != true {
             loop {
