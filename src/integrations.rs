@@ -1,6 +1,7 @@
 //! Optional integration fixtures. Only explicit synthetic assignments can start
 //! a turn relay. Every upstream request is addressed to the existing test hub.
 
+mod browser;
 mod files;
 pub mod mcp;
 mod relay;

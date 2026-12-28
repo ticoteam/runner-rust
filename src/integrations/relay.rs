@@ -1,4 +1,4 @@
-use super::{Integrations, session::Browser};
+use super::{Integrations, browser::Browser};
 use crate::hub::segment;
 use anyhow::{Result, bail, ensure};
 use axum::body::Body;
@@ -9,8 +9,8 @@ use axum::{Json, Router, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -38,7 +38,7 @@ struct Turn {
     bearer: String,
     stopped: AtomicBool,
     display: Option<u16>,
-    page: Mutex<Browser>,
+    page: Browser,
     voice: Arc<Notify>,
     concurrency: Semaphore,
 }
@@ -195,7 +195,7 @@ impl Integrations {
             bearer: format!("Bearer {token}"),
             stopped: AtomicBool::new(false),
             display,
-            page: Mutex::default(),
+            page: Browser::default(),
             voice: wake,
             concurrency: Semaphore::new(8),
         });
@@ -257,7 +257,26 @@ impl Turn {
                 let display = self.display.unwrap();
                 self.integrations.screen_session(id, display, input)?;
                 if input {
-                    self.page.lock().unwrap().command(&body["action"])?
+                    ensure!(
+                        options.browser
+                            && matches!(
+                                body["action"]["verb"].as_str(),
+                                Some(
+                                    "read"
+                                        | "click"
+                                        | "fill"
+                                        | "type"
+                                        | "press"
+                                        | "scroll"
+                                        | "input_click"
+                                        | "input_key"
+                                        | "input_type"
+                                        | "input_scroll"
+                                )
+                            ),
+                        "screen input unavailable"
+                    );
+                    self.browser(&body["action"]).await?
                 } else {
                     json!({"display":format!(":{display}"),"available":true})
                 }
@@ -359,42 +378,7 @@ impl Turn {
     }
 
     async fn browser(&self, body: &Value) -> Result<Value> {
-        if body["verb"] != "open" {
-            return self.page.lock().unwrap().command(body);
-        }
         let bot = self.options.bot.as_deref().unwrap_or(&self.id);
-        {
-            let state = self.integrations.0.state.lock().unwrap();
-            ensure!(
-                state.browser != Some(false)
-                    && state
-                        .bots
-                        .as_ref()
-                        .is_none_or(|bots| bots.iter().any(|b| b == bot)),
-                "exit disabled"
-            );
-        }
-        let url = reqwest::Url::parse(body["url"].as_str().unwrap_or_default())?;
-        let host = url.host_str().unwrap_or_default();
-        let port = url.port_or_known_default().unwrap_or_default();
-        ensure!(
-            host.ends_with(".invalid")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && matches!((url.scheme(), port), ("http", 80) | ("https", 443)),
-            "bad fixture site"
-        );
-        let mut grant = self
-            .integrations
-            .0
-            .hub
-            .post(
-                "runners/me/browser-exit/tunnels",
-                &json!({"host":host,"port":port,"bot":bot}),
-                "",
-            )
-            .await?;
-        self.page.lock().unwrap().navigate(grant["page"].take())?;
-        Ok(json!({"opened":true}))
+        self.page.command(&self.integrations, bot, body).await
     }
 }

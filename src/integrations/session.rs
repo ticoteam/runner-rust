@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub fn screen_enabled(setting: Option<&Value>, override_value: Option<&str>, cloud: bool) -> bool {
@@ -78,65 +78,5 @@ impl Voice {
     pub fn close(&mut self) {
         self.interrupt();
         self.closed = true;
-    }
-}
-
-/// A page model supplied by a synthetic exit. It never launches a real browser
-/// or fetches a URL. References expire after a read or navigation.
-#[derive(Default)]
-pub(super) struct Browser {
-    generation: u64,
-    page: Value,
-    refs: Vec<(String, usize)>,
-}
-
-impl Browser {
-    pub fn navigate(&mut self, page: Value) -> Result<()> {
-        ensure!(
-            page["elements"].as_array().is_some_and(|a| a.len() <= 500),
-            "invalid page"
-        );
-        self.page = page;
-        self.refs.clear();
-        Ok(())
-    }
-
-    pub fn command(&mut self, input: &Value) -> Result<Value> {
-        ensure!(!self.page.is_null(), "no open page");
-        let verb = input["verb"].as_str().unwrap_or_default();
-        if verb == "read" {
-            self.generation += 1;
-            self.refs.clear();
-            let mut outline = vec![];
-            for (i, node) in self.page["elements"].as_array().unwrap().iter().enumerate() {
-                let id = format!("e{}-{}", self.generation, i + 1);
-                let mut item = json!({"ref":id,"role":node["role"],"label":node["label"]});
-                if node["type"] != "password" {
-                    item["value"] = node["value"].clone();
-                }
-                self.refs.push((id, i));
-                outline.push(item);
-            }
-            return Ok(json!({"title":self.page["title"],"elements":outline}));
-        }
-        let (_, i) = self
-            .refs
-            .iter()
-            .find(|(id, _)| input["ref"].as_str() == Some(id.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("stale element"))?;
-        let node = &mut self.page["elements"][*i];
-        ensure!(node["disabled"] != true, "element disabled");
-        match verb {
-            "click" if node["role"] == "button" => node["clicked"] = json!(true),
-            "fill" if node["role"] == "textbox" && node["type"] != "password" => {
-                ensure!(
-                    input["value"].as_str().is_some_and(|s| s.len() <= 4096),
-                    "invalid text"
-                );
-                node["value"] = input["value"].clone();
-            }
-            _ => anyhow::bail!("unsupported page action"),
-        }
-        Ok(json!({"ok":true,"ref":input["ref"]}))
     }
 }
