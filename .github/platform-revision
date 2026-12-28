@@ -1,1 +1,1 @@
-Verify watcher children, compute receipt replay, heartbeat rollback and diagnostic reports.
+Verify due heartbeats precede claims while instruction files are pending.

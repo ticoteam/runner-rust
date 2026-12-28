@@ -488,7 +488,7 @@ impl Supervisor {
             if self.closing && !busy && self.pending.is_none() {
                 break;
             }
-            if once && (idle || self.limit == 0) && !busy && self.pending.is_none() {
+            if once && !self.send_more && (idle || self.limit == 0) && !busy && self.pending.is_none() {
                 break;
             }
             let allow = !self.closing && self.update.allow_claim(busy || self.pending.is_some());
@@ -538,7 +538,7 @@ impl Supervisor {
                         if once { failure.get_or_insert(error); }
                     }
                 },
-                _=sleep_until(heartbeat),if !self.closing=>{
+                _=async {if heartbeat > now {sleep_until(heartbeat).await}},if !self.closing=>{
                     let result=self.maintain().await;
                     if let Err(e)=result {
                         if once || !e.downcast_ref::<Refusal>().is_some_and(Refusal::retry){return Err(e)}
