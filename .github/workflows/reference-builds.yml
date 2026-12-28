@@ -38,6 +38,7 @@ jobs:
           root=$(mktemp -d)
           export CARGO_HOME="$root/cache/cargo" CARGO_TARGET_DIR="$root/cache/target"
           cp -p src/main.rs "$root/main.original"
+          touch -r src "$root/src.mtime"
           trap 'cp -p "$root/main.original" src/main.rs' EXIT
           measure() {
             local phase=$1
@@ -57,10 +58,15 @@ jobs:
               measure discard rm -rf "$root/cache"
               measure restore tar --zstd -xf "$root/cache.tar.zst" -C "$root"
               test -x "$CARGO_TARGET_DIR/release/tico-runner"
+              cmp src/main.rs "$root/main.original"
+              test "$(stat -c %y src)" = "$(stat -c %y "$root/src.mtime")"
+              test "$(stat -c %y src/main.rs)" = "$(stat -c %y "$root/main.original")"
+              export CARGO_LOG=cargo::core::compiler::fingerprint=info
               measure fetch cargo fetch --locked --quiet --offline --target x86_64-unknown-linux-gnu
             fi
             measure debug cargo build --quiet --frozen
             measure release cargo build --quiet --frozen --release
+            unset CARGO_LOG
             stat -c 'release_bytes=%s' "$CARGO_TARGET_DIR/release/tico-runner"
             verify "Tico bots: the Rust runner"
             measure check cargo check --quiet --frozen --all-targets
@@ -74,7 +80,9 @@ jobs:
               measure archive tar --format=posix --zstd -cf "$root/cache.tar.zst" -C "$root" cache
               stat -c 'archive_bytes=%s' "$root/cache.tar.zst"
             fi
-            sed -i 's/Tico bots: the Rust runner/Tico bots: reference measurement/' src/main.rs
+            # build.rs tracks the src directory. Edit the file without renaming
+            # it so that the directory timestamp survives across the two passes.
+            python3 -c 'from pathlib import Path; p=Path("src/main.rs"); p.write_bytes(p.read_bytes().replace(b"Tico bots: the Rust runner", b"Tico bots: reference measurement"))'
             measure edit_debug cargo build --quiet --frozen
             measure edit_release cargo build --quiet --frozen --release
             verify "Tico bots: reference measurement"
