@@ -41,13 +41,9 @@ this rewrite refuses changed repository configuration.
   permit, as in the pin. Memory passes make a private clone and use it.
 - A new checkout has 60 seconds, as in the pin. The synthetic claim field
   `checkout_timeout_ms` can shorten that, like the existing `session_cap`.
-- After a timeout Git's process group is killed. Then the new folder, its
-  registration and its new branch are removed while the locks are still
-  held. Only that registration is named, so other sessions are untouched.
-- A folder that existed before the call is never removed. The existing
-  recovery checks still decide what happens to it.
-- If something cannot be cleared, the turn's message says so and the record
-  stays `initializing`.
+- On timeout the runner stops the Git process group and marks the session `needs_recovery`. While holding the placement locks it checks both Git pointers, the initializing lock and branch tip. A draft, a tracked path, an unexpected lock or a moved tip leaves the checkout and registration in place. A later turn refuses to reuse them.
+- If only the Git pointer is present, the runner parks that directory and its registration in a fresh `interrupted-checkout-*` directory under the fixture workspace. This frees the active path and keeps any writes through open handles recoverable. Git no longer lists the parked registration. Only an unchanged new branch with no active worktree can be removed. An existing private branch survives.
+- Parking has two rename steps. Failure between them may split the copy and registration. Recovery then requires inspecting both locations. Parked metadata consumes disk until the disposable workspace is discarded. No automatic reclamation is claimed.
 
 ## Limitations
 

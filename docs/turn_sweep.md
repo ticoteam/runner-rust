@@ -74,9 +74,7 @@ The driver calls `leftovers`, signals each result, and calls `signaled` for each
 
 ## Managed integration
 
-The managed driver holds handles for two kinds of process: the provider fixture, which leads its own group on Linux, and the fake background command, which stays in the runner's group. `Fixture` already stops its whole group before the leader is reaped, so the sweep must not signal that group a second time.
-
-The first connection should therefore cover only the background command. If a turn ends without handing that command to `Shells::keep`, the driver currently drops the handle, which kills it without a report. The driver can build a snapshot from its own handles, stop the command through the handle and append the resulting diagnostic. This needs no process table.
+The driver stops the unretained synthetic companion by its child handle and issues one diagnostic when it confirms the stop. The [hosted case](https://github.com/ticoteam/runner-rust/actions/runs/52372096444) exercises that path. The tests with invented process tables cover selection decisions separately. Arbitrary descendant discovery and Docker remain open.
 
 ## Limitations
 

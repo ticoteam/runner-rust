@@ -41,38 +41,9 @@ The tests through the executable are in [tests/codex_reaper.rs](../tests/codex_r
 - `pending` stops the child but starts waiting for it one second after the deadline.
 - `interrupted` stops and reaps the child, then reports the wait as failed.
 
-## Integration
+## Managed use
 
-All changes are in `src/turn.rs`. Until they are made, `retire`, `from_setting` and the code only they use produce dead code warnings, and the two tests that expect a report fail.
-
-Add a field to `Engine` after `synthetic_faults: bool,`:
-
-```rust
-    codex_reaper: process::ReaperControl,
-```
-
-Set it in `Engine::new` after `synthetic_faults: config.integrations["faults"]["synthetic"] == true,`:
-
-```rust
-            codex_reaper: process::ReaperControl::from_setting(&config.integrations["faults"])?,
-```
-
-In the attempt loop, add an `else if` to the block that parks the worker. `codex` and `lost` are already in scope there.
-
-```rust
-                worker.capture = None;
-                worker.last_attempt = id.to_owned();
-                parked = Some((key, worker));
-            } else if codex {
-                // The process must be gone before a fallback or completion.
-                let row = worker.retire(self.codex_reaper).await;
-                if !lost && let Some(row) = row {
-                    stream.append("diagnostic", row).await?;
-                }
-            }
-```
-
-No change to `sweep.rs`, `synthetic.rs`, `Cargo.toml` or the workflows is needed for the code itself.
+The engine loads a synthetic control at startup. When a Codex child cannot be kept, the attempt waits for the cleanup watch and appends a diagnostic if the wait fails or expires. The detached task still owns the child. [Hosted x64 at 89fa2a0](https://github.com/ticoteam/runner-rust/actions/runs/52372096444) passed the executable controls and the unit check for eventual reaping.
 
 ## Limits
 

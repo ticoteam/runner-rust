@@ -53,10 +53,21 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 186 | [Claude echoes](claude_echo.md) | 19:23:04 | 19:27:49 | 285 |
 | 187 | [Account windows](account_windows.md) | 19:23:04 | 19:27:45 | 282 |
 | 188 | [Interrupt receipts](interrupt_receipt.md) | 19:23:04 | 19:28:17 | 313 |
+| 189 | [Codex cleanup](codex_reaper.md) | 19:38:05 | 19:42:36 | 271 |
+| 190 | [Scratch cleanup](cleanup_scratch.md) | 19:38:05 | 19:43:12 | 308 |
+| 191 | [Claude transcripts](claude_transcript.md) | 19:38:05 | 19:43:32 | 328 |
+| 192 | [Profile probes](profile_probes.md) | 19:38:05 | 19:43:17 | 312 |
+| 193 | Moved branch review | 19:48:05 | unknown | unknown |
+| 194 | Reaper review | 19:48:05 | unknown | unknown |
+| 195 | First identity review | 19:48:05 | unknown | unknown |
+| 196 | Release profiles | 19:48:42 | unknown | unknown |
+| 197 | Amended branch | 19:53:44 | 19:54:22 | 39 |
+| 198 | Refused saves | 19:53:44 | 19:54:27 | 44 |
+| 199 | ARM package cache | 19:53:44 | 19:54:22 | 38 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these forty-nine yields 15,786 worker seconds (about 4.39 worker hours) across 7,275 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 199 there were 60 Opus assignments. The 56 with both timestamps sum to 17,126 worker seconds (about 4.76 worker hours) across 8,831 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
-The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Handoff means code was written. Testing is centralized and reported separately.
+The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Assignments 193–196 returned inline reviews without a separate completion receipt. I could retrieve only the opening portion of each response. From 197 on I supplied excerpts and allowed the handoff alone. I integrated the resulting changes myself. Testing is centralized and reported separately.
 
 ## Accounting boundary
 

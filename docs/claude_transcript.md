@@ -29,82 +29,9 @@ The pin follows links and takes the first matching file. The rewrite is stricter
 
 The echo rules, usage accounting and strict replay adapter output are unchanged. The per-process state in `claude.rs` now holds the UUID list beside the spend reading.
 
-## Required hooks
+## Managed use
 
-These files belong to other assignments and have not been changed here. Until the first two hooks are applied, the runner does not use the check. The third must land with them. Without it the synthetic child has no transcript, so every kept synthetic Claude would be replaced.
-
-### `src/turn.rs`: the check
-
-Add to `impl Worker`:
-
-```rust
-/// Whether someone else may have gone on in this process's session.
-fn transcript_missed(
-    &self,
-    home: &std::path::Path,
-) -> impl Future<Output = bool> + Send + use<> {
-    let check = self.adapter.claude_transcript(home);
-    async move {
-        match check {
-            Some(check) => tokio::task::spawn_blocking(move || check.missed())
-                .await
-                .unwrap_or(true),
-            None => false,
-        }
-    }
-}
-```
-
-### `src/turn.rs`: reuse and keep
-
-Insert after the `let mut warm = ...;` statement and before `let mut reused = false;`:
-
-```rust
-if let Some(previous) = &mut warm
-    && previous.transcript_missed(&paths.home).await
-{
-    // The old writer must be gone before the session is opened again.
-    if previous.child.try_wait()?.is_none() {
-        previous.child.kill().await?;
-    }
-    warm = None;
-}
-```
-
-In the condition that sets `parked`, add this after `worker.child.try_wait()?.is_none()`:
-
-```rust
-&& !worker.transcript_missed(&paths.home).await
-```
-
-Do not call the check from `KeptSession::alive`. That runs under the keeper mutex and on each heartbeat, and the check can read 34 MiB.
-
-### `src/synthetic.rs`: a transcript for the child
-
-Add this function, and update the module comment to say that the Claude child appends its own synthetic transcript:
-
-```rust
-/// Record a prompt as Claude does. A kept process is checked against this.
-fn transcribe(session: &str, frame: &Value) -> Result<()> {
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("missing HOME"))?;
-    let folder = std::path::Path::new(&home).join(".claude/projects/synthetic");
-    std::fs::create_dir_all(&folder)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(folder.join(format!("{session}.jsonl")))?;
-    writeln!(file, "{frame}")?;
-    Ok(())
-}
-```
-
-Call it in the `("claude" | "claude-code", "user")` arm, immediately before each of the three prompt echoes:
-
-| Echo | Call |
-| --- | --- |
-| `send(echo)?;` in the `claude-echo` case | `transcribe(&thread, &echo)?;` |
-| `send(frame.clone())?;` in the `claude-missing-session` case | `transcribe(&thread, &frame)?;` |
-| `send(frame.clone())?;` on the default path | `transcribe(&thread, &frame)?;` |
+At 89fa2a0 the driver checks the last assistant message before keeping or reusing a worker. The synthetic process writes a placeholder and message identifier inside its disposable home. It checks the directory layout, refuses linked files and checks hard link counts. The managed replacement and stop-row controls passed on [hosted x64](https://github.com/ticoteam/runner-rust/actions/runs/52372096444).
 
 ## Tests
 

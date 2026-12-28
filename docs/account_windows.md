@@ -45,7 +45,7 @@ The sign-out part of the pinned quota test is checked by `signing_out_the_comput
 
 ## Remaining gaps
 
-- No production code calls `start_reading` yet. A managed probe or usage refresh must start the read before asking the provider and call `finish` with the answer. Until then only turns and the managed login flow change account state.
+- Managed [synthetic profile probes](profile_probes.md) now record the login before asking the loopback provider. A real provider refresh remains unexercised.
 - `heartbeat::profiles` sends windows only for a named profile known to be signed in. The pin sends its kept windows whatever the sign-in state, and the account unless the login is known to be signed out. Matching it needs changes in `src/supervisor/heartbeat.rs` and in how `src/accounts/readiness.rs` filters rows.
 - Minute-long caching of profile rows has no equivalent here, so `rows_probed_while_a_sign_in_finished_are_not_kept` is unmatched.
 - If the account configuration changes during a read, `finish` returns an error instead of false. Callers should treat both as not kept.

@@ -2845,6 +2845,71 @@ relate("drive", "tests/interrupt_receipt", "a_failed_state_write_keeps_only_the_
 supplement("drive", "tests/interrupt_receipt", "a_joined_text_row_precedes_the_provider_interruption_receipt",
            "an_acknowledged_interruption_is_stored_after_the_rows_drained_before_it")
 
+relate("hosts/codex", "src/turn/process/reaper", "a_pending_reaper_is_reported_at_six_seconds_and_still_finishes",
+       "a_reaper_that_never_finishes_cannot_hold_the_attempt_open")
+relate("hosts/codex", "src/turn/process/reaper", "a_failed_wait_is_incomplete_at_once_and_has_no_count",
+       "a_failed_wait_reports_incomplete_cleanup")
+supplement("hosts/codex", "tests/codex_reaper", "a_pending_reaper_holds_the_attempt_for_only_six_seconds",
+       "a_reaper_that_never_finishes_cannot_hold_the_attempt_open")
+supplement("hosts/codex", "tests/codex_reaper", "an_interrupted_wait_is_reported_without_a_count_or_a_delay",
+       "a_failed_wait_reports_incomplete_cleanup")
+relate("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "low_disk_removes_old_tico_checkouts_with_credential_source")
+relate("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "an_untracked_credentials_json_keeps_a_tico_checkout")
+relate("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "a_bare_credentials_file_keeps_a_tico_checkout")
+relate("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "a_dot_credentials_json_keeps_a_tico_checkout")
+relate("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "an_auth_json_keeps_a_tico_checkout")
+relate("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "untracked_key_or_other_data_inside_source_credentials_keeps_the_checkout")
+supplement("disk_clean", "tests/cleanup_scratch", "sign_ins_in_a_scratch_clone_keep_it_and_credential_source_does_not",
+       "package_shaped_directories_do_not_exempt_auth_json")
+relate("disk_clean", "tests/cleanup_scratch", "links_named_like_credential_source_keep_a_scratch_clone",
+       "a_scratch_clone_holding_a_sign_in_or_a_link_into_a_denied_folder_stays")
+relate("disk_clean", "tests/cleanup_scratch", "a_scratch_clone_goes_once_no_worktree_or_process_needs_it",
+       "a_fresh_held_or_still_linked_scratch_clone_stays")
+relate("disk_clean", "tests/cleanup_scratch", "edits_after_the_verdict_keep_a_finished_checkouts_cache",
+       "a_checkout_holding_unsaved_work_keeps_even_its_caches")
+supplement("disk_clean", "tests/cleanup_scratch", "a_cache_git_would_still_show_stays",
+       "a_checkout_holding_unsaved_work_keeps_even_its_caches")
+relate("disk_clean", "tests/cleanup_scratch", "a_base_clone_being_fetched_is_not_pruned_until_the_fetch_ends",
+       "a_base_clone_whose_fetch_holds_its_lock_is_left")
+relate("hosts/claude", "tests/claude_transcript", "only_a_message_after_the_processs_own_shows_someone_went_on",
+       "only_messages_after_the_processs_own_that_are_not_stops_mean_someone_else_went_on")
+supplement("hosts/claude", "tests/claude_transcript", "rows_a_stop_leaves_do_not_show_that_someone_went_on",
+       "only_messages_after_the_processs_own_that_are_not_stops_mean_someone_else_went_on")
+supplement("hosts/claude", "tests/claude_transcript", "a_managed_claude_goes_on_after_a_stop_row",
+       "only_messages_after_the_processs_own_that_are_not_stops_mean_someone_else_went_on")
+relate("hosts/claude", "tests/claude_transcript", "a_managed_claude_resumed_elsewhere_is_replaced",
+       "a_kept_claude_whose_session_was_resumed_elsewhere_is_replaced")
+relate("hosts/claude", "tests/claude_transcript", "a_transcript_that_cannot_be_checked_counts_as_changed",
+       "a_kept_claude_whose_transcript_cannot_be_checked_is_replaced")
+supplement("hosts/claude", "tests/claude_transcript", "a_managed_claude_whose_transcript_cannot_be_checked_is_replaced",
+       "a_kept_claude_whose_transcript_cannot_be_checked_is_replaced")
+relate("hosts/claude", "src/providers/claude/transcript", "a_tail_skips_a_cut_first_line_and_an_unfinished_last_line",
+       "a_transcript_tail_drops_the_line_it_starts_in_and_the_one_still_written")
+supplement("hosts/claude", "tests/claude_transcript", "a_partial_last_line_counts_only_once_it_is_complete",
+       "a_transcript_tail_drops_the_line_it_starts_in_and_the_one_still_written")
+supplement("accounts", "tests/profile_probes", "a_managed_read_answered_before_the_accounts_reopen_is_not_kept",
+       "a_usage_read_that_started_before_a_sign_in_keeps_nothing")
+supplement("accounts", "tests/profile_probes", "a_managed_read_answered_after_the_accounts_reopen_is_not_kept",
+       "a_usage_read_that_started_before_a_sign_in_keeps_nothing")
+relate("profiles", "tests/profile_probes", "a_managed_read_answered_after_the_accounts_reopen_is_not_kept",
+       "rows_probed_while_a_sign_in_finished_are_not_kept")
+supplement("accounts", "tests/profile_probes", "a_managed_signed_out_answer_leaves_the_newer_sign_in",
+       "a_signed_out_read_that_started_before_a_sign_in_leaves_the_new_account")
+supplement("subscription_refresh", "tests/profile_probes", "a_refresh_reports_only_the_week_its_own_read_found",
+           "weekly_window_is_read_and_checked")
+relate("gittests", "tests/backup_parity", "removal_saves_an_amended_commit_its_topic_refuses",
+       "a_left_behind_checkouts_commits_the_branch_refuses_go_to_the_wip_copy")
+relate("gittests", "tests/backup_parity", "refused_save_keeps_left_behind_drafts_and_ignored_files",
+       "a_left_behind_checkout_that_cannot_be_saved_keeps_its_ignored_files")
+supplement("gittests", "tests/backup_parity", "closed_task_on_its_own_machine_refuses_ignored_files",
+           "a_finished_checkout_on_its_bots_own_computer_still_keeps_ignored_files")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
