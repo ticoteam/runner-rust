@@ -2,7 +2,7 @@
 
 This extends the [integration fixtures](integrations.md) and [relay lifetime tests](relay_lifecycle.md). The original fixture exported a JSON map in `SYNTHETIC_MCP_SERVERS`. No provider used that variable in its native launch protocol. The new launch step consumes the map from the relay lease and removes it from the child environment. Only explicitly granted synthetic services have a route. A turn cannot supply a provider configuration directly.
 
-The comparison uses [the MCP planner at the pin](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/mcp.rs) and the four host implementations linked below. All new cases are in [tests/mcp_launch.rs](../tests/mcp_launch.rs). They inspect launch data before spawning a process. Each case awaits hosted verification.
+The comparison uses [the MCP planner at the pin](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/mcp.rs) and the four host implementations linked below. All new cases are in [tests/mcp_launch.rs](../tests/mcp_launch.rs). They inspect launch data before spawning a process. All four cases passed on [x64](https://github.com/ticoteam/runner-rust/actions/runs/52309081236) and [both ARM platforms](https://github.com/ticoteam/runner-rust/actions/runs/52309081305) at de4b953.
 
 | Host | Observable launch behavior | Test |
 | --- | --- | --- |
@@ -21,4 +21,4 @@ These cases cover configuration shapes and one HTTP route. They do not demonstra
 
 ## Work record
 
-One delegated contributor examined the pinned behavior on 2026-12-28, with the first recorded clock reading at 13:47 UTC. Launch rendering was in place by 13:49 UTC, followed by the four test cases at 13:50 UTC and documentation at 13:51 UTC. The coordinator handles caller wiring and hosted checks, including `cargo test --locked --test mcp_launch` as part of the full suite. No build, test, formatter or lint command ran locally. First compile, test outcomes, any retries and finish are pending the coordinated run. Exact start, elapsed model time, cache reads and writes, uncached input, output and cost are unknown.
+One delegated contributor examined the pinned behavior on 2026-12-28, with the first recorded clock reading at 13:47 UTC. Launch rendering was in place by 13:49 UTC, followed by the four test cases at 13:50 UTC and documentation at 13:51 UTC. The coordinator handles caller wiring and hosted checks, including `cargo test --locked --test mcp_launch` as part of the full suite. No build, test, formatter or lint command ran locally. The first coordinated build and test run passed. Exact start, elapsed model time, cache reads and writes, uncached input, output and cost are unknown.

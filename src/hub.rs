@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub struct Hub {
     base: Url,
     client: Client,
+    events_client: Client,
 }
 
 #[derive(Debug)]
@@ -74,14 +75,22 @@ impl Hub {
             "expected a loopback HTTP test hub with an explicit unprivileged port"
         );
         base.set_path("/api/v2/");
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Tico-Client/0.2.1")
-            .connect_timeout(Duration::from_secs(2))
-            .read_timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(Self { base, client })
+        // Event streams can be silent for a full keepalive interval. Keep
+        // their socket budget independent from ordinary requests and relays.
+        let client = |read_seconds| {
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("Tico-Client/0.2.1")
+                .connect_timeout(Duration::from_secs(2))
+                .read_timeout(Duration::from_secs(read_seconds))
+                .build()
+        };
+        Ok(Self {
+            base,
+            client: client(10)?,
+            events_client: client(90)?,
+        })
     }
 
     pub(crate) fn request(
@@ -91,6 +100,7 @@ impl Hub {
     ) -> Result<reqwest::RequestBuilder> {
         let url = self.endpoint(path)?;
         let req = match post {
+            None if path == "runners/me/events" => self.events_client.get(url),
             None => self.client.get(url),
             Some((body, key)) => self
                 .client
@@ -275,6 +285,52 @@ mod tests {
             assert!(hub.request(p, None).is_err());
         }
     }
+    #[tokio::test]
+    async fn event_reads_survive_quiet_keepalives_but_expire_after_ninety_seconds() -> Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::{advance, pause, resume, timeout},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hub = Hub::new(&format!("http://{}", listener.local_addr()?))?;
+        let request = tokio::spawn(async move { hub.events(None).await });
+        let (mut peer, _) = listener.accept().await?;
+        let mut request_lines = BufReader::new(&mut peer).lines();
+        while request_lines
+            .next_line()
+            .await?
+            .is_some_and(|s| !s.is_empty())
+        {}
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n:\n\n\r\n").await?;
+        let mut response = request.await??;
+        assert_eq!(response.chunk().await?.unwrap().as_ref(), b":\n\n");
+        for _ in 0..2 {
+            pause();
+            let pending = response.chunk();
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("stream closed during a quiet interval"),
+                _ = advance(Duration::from_secs(50)) => {}
+            }
+            resume();
+            peer.write_all(b"3\r\n:\n\n\r\n").await?;
+            let bytes = timeout(Duration::from_secs(2), pending).await??.unwrap();
+            assert_eq!(bytes.as_ref(), b":\n\n");
+        }
+        pause();
+        let expired = response.chunk();
+        tokio::pin!(expired);
+        tokio::select! {
+            biased;
+            _ = &mut expired => panic!("stream did not reset the inactivity timer"),
+            _ = advance(Duration::from_secs(91)) => {}
+        }
+        assert!(expired.await.unwrap_err().is_timeout());
+        Ok(())
+    }
+
     #[test]
     fn rejects_malformed() {
         assert!(serde_json::from_value::<Claim>(json!({"attempt":false})).is_err());

@@ -56,3 +56,34 @@ At 30 children the supervisor's post-prompt RSS differed by just 48 KiB but its 
 | Python | 30 | 437.15 | 0.4909 | 0.7389 | 0.2920 | 2.2351 | 21,196 | 0.1483 | 22,676 |
 
 The [Linux fixture check](../tests/runner.rs) ran two successful prompts through one warm interpreter in [verification](https://github.com/ticoteam/runner-rust/actions/runs/52304313664). The benchmark uses independent fresh processes. The interpreter opens no network connection and never runs a tool or evaluates prompt data.
+
+## Recheck after lease and process changes
+
+[Run 52309081315](https://github.com/ticoteam/runner-rust/actions/runs/52309081315) at de4b953 passed five rounds of all 15 cases on 2026-12-28 UTC. The [records](results/lease-barrier.json) contain 75 verified samples and five measured release builds. All cases reported zero remaining children and zero temporary scripts. Worker images, fixture code, per-turn setup, stream handling and renewal execution can all affect results. These are whole-revision measurements.
+
+The held observation uses a separate Python hub, a Rust runner and either native Rust or independent Python Pi RPC children. It follows the first delta from every child and precedes their release. Memory is KiB, summed across children before taking medians. Read duration includes the three roles.
+
+| Runtime | Children | All prompted ms | Read ms | Runner RSS / PSS | Providers RSS / PSS | Hub RSS / PSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust | 1 | 28.26 | 1.20 | 15,348 / 11,246 | 5,996 / 2,476 | 21,332 / 12,118 |
+| Python | 1 | 37.76 | 1.36 | 15,276 / 12,991 | 11,072 / 5,425 | 21,376 / 11,977 |
+| Rust | 10 | 78.07 | 3.06 | 16,880 / 11,194 | 58,676 / 10,043 | 21,772 / 12,517 |
+| Python | 10 | 126.27 | 3.94 | 16,744 / 14,341 | 110,628 / 49,595 | 21,740 / 11,989 |
+| Rust | 30 | 188.99 | 6.69 | 18,952 / 12,782 | 176,788 / 22,775 | 22,660 / 13,437 |
+| Python | 30 | 326.36 | 9.26 | 18,812 / 16,451 | 331,968 / 143,311 | 22,736 / 12,762 |
+
+Unheld samples include the pre-prompt barrier, startup and shutdown. CPU seconds include waited children. Peak RSS is the maximum for an individual process reported by wait4. Hub costs are separate.
+
+| Runtime | Load | Last completion ms | Wall s | User s | System s | Avg cores | Peak KiB | Hub cores | Hub peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed | 1 | 33.89 | 0.0394 | 0.0087 | 0.0183 | 0.6601 | 21,088 | 0.1432 | 21,092 |
+| Rust Pi | 1 | 34.08 | 0.0413 | 0.0066 | 0.0177 | 0.5997 | 21,084 | 0.1378 | 21,084 |
+| Python Pi | 1 | 48.19 | 0.0595 | 0.0253 | 0.0217 | 0.8223 | 21,076 | 0.1157 | 21,076 |
+| Mixed | 10 | 134.16 | 0.1528 | 0.0446 | 0.0902 | 1.0302 | 21,096 | 0.1891 | 21,484 |
+| Rust Pi | 10 | 130.95 | 0.1408 | 0.0399 | 0.0974 | 1.0156 | 21,096 | 0.1767 | 21,552 |
+| Python Pi | 10 | 189.20 | 0.2169 | 0.2375 | 0.1566 | 1.9747 | 21,112 | 0.1383 | 21,576 |
+| Mixed | 30 | 347.08 | 0.3598 | 0.1309 | 0.2685 | 1.2283 | 21,084 | 0.2182 | 22,492 |
+| Rust Pi | 30 | 330.14 | 0.3426 | 0.1214 | 0.2928 | 1.2632 | 21,092 | 0.2147 | 22,628 |
+| Python Pi | 30 | 463.22 | 0.5205 | 0.7510 | 0.4394 | 2.5238 | 21,084 | 0.1592 | 22,512 |
+
+With 30 Python children, median unheld wall time rose from 0.4909 to 0.5205 s relative to d209234. Median runner PSS in the held sample rose by 833 KiB. The tests used the same workloads. These were different hosted workers and multiple functional changes intervened.

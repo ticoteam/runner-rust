@@ -18,7 +18,7 @@ The disposable workspace is both `HUB_WORKSPACE` and `TICO_PROJECTS_DIR`. The tu
 
 ## Evidence
 
-All cases below await centrally coordinated hosted verification. None was run locally.
+These cases passed on [x64](https://github.com/ticoteam/runner-rust/actions/runs/52307955519) and [both ARM platforms](https://github.com/ticoteam/runner-rust/actions/runs/52307955539) at cb616bd. None ran locally.
 
 | Regression | Observation required |
 | --- | --- |

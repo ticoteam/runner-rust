@@ -22,7 +22,7 @@ fn digest(v: Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string()))
 }
 
-fn valid_thread(id: &str) -> bool {
+pub(crate) fn valid_thread(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
         && !id.starts_with('-')
@@ -354,6 +354,13 @@ impl Plan {
         }
         fields.insert("reasoning_effort".into(), json!(effort));
         let chat_side = side && !scope.task;
+        // A size failure belongs to the conversation. A later fallback hop
+        // cannot tell which transcript overflowed. Keep its workspace, but
+        // start from the checkpoint and replay until a new thread is accepted.
+        let restart_hop = secondary
+            && scope.task
+            && required.is_empty()
+            && attempt["config"]["compact_first"] == true;
         let slot_for = |account: String| {
             digest(json!([
                 account,
@@ -403,9 +410,11 @@ impl Plan {
             ).optional()?;
             if let Some((nonce, record, owner)) = existing {
                 ensure!(owner.is_none(), "session is still in use");
-                if !side || scope.task || !required.is_empty() {
+                if !chat_side || !required.is_empty() {
                     key = nonce;
-                    old = record;
+                    if !restart_hop {
+                        old = record;
+                    }
                     if old.thread.is_some() && old.refusal.is_none() {
                         let saved: Option<String> = tx
                             .query_row(

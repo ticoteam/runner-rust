@@ -796,6 +796,18 @@ relate("sessions", "tests/disk_cleanup", idle_sessions,
        "a_low_disk_retries_finished_sessions_before_open_sessions_idle_a_day")
 
 
+relate("idle_load", "src/supervisor/idle", "bounded_names_and_mixed_units",
+       "names_are_base_names_without_odd_characters", "a_process_that_only_just_started_is_not_busy",
+       "docker_rows_give_name_cpu_and_used_memory_in_mb")
+relate("idle_load", "src/supervisor/idle", "tracks_all_busy_names_before_limiting_the_report",
+       "at_most_fifty_findings_and_the_highest_cpu_first", "a_name_must_be_busy_in_two_samples_in_a_row")
+relate("idle_load", "tests/idle_transport", "hourly_even_when_empty_or_refused",
+       "busy_is_at_or_above_either_threshold", "ps_output_keeps_the_busiest_reading_per_name_and_skips_turns",
+       "the_post_names_the_sample_time_and_each_finding")
+relate("runner", "src/supervisor/polling", "grace_ends_at_the_fallback_deadline_and_replay_is_independent",
+       "idle_claims_back_off_to_two_seconds")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

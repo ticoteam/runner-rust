@@ -1,5 +1,7 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
 mod heartbeat;
+mod idle;
+mod polling;
 mod side;
 use crate::{
     delivery::notices::{self, Notice, Notices},
@@ -26,33 +28,71 @@ use tokio::{
 };
 use uuid::Uuid;
 
-async fn listen(hub: Hub, send: mpsc::Sender<Notice>) {
+enum Signal {
+    Frame(Notice),
+    Dropped,
+}
+
+fn jitter() -> f64 {
+    f64::from(Uuid::new_v4().as_bytes()[0]) / 255.
+}
+
+async fn listen(hub: Hub, send: mpsc::Sender<Signal>) {
     let mut decoder = Notices::default();
     let mut failures = 0;
+    let mut dropped = None;
     loop {
         let start = Instant::now();
-        if let Ok(mut response) = hub.events(decoder.cursor()).await {
-            while let Ok(Some(chunk)) = response.chunk().await {
+        let mut rollover = false;
+        let mut unreachable = false;
+        match hub.events(decoder.cursor()).await {
+            Ok(mut response) => 'stream: loop {
+                let chunk = match response.chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
+                        rollover = decoder.live() && start.elapsed() >= Duration::from_secs(240);
+                        break;
+                    }
+                    Err(_) => break,
+                };
                 let Ok(messages) = decoder.feed(&chunk) else {
                     break;
                 };
                 for m in messages {
-                    if send.send(m).await.is_err() {
+                    if m.kind == "expired" {
+                        break 'stream;
+                    }
+                    if send.send(Signal::Frame(m)).await.is_err() {
                         return;
                     }
                 }
+            },
+            Err(error) => {
+                unreachable = error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                    e.status()
+                        .is_none_or(|code| matches!(code.as_u16(), 502..=504))
+                });
             }
         }
+        if rollover {
+            decoder.disconnect();
+            failures = 0;
+            dropped = None;
+            continue;
+        }
+        if decoder.live() {
+            dropped = Some(Instant::now());
+        }
+        if send.send(Signal::Dropped).await.is_err() {
+            return;
+        }
         decoder.disconnect();
-        if start.elapsed() >= Duration::from_secs(30) {
+        let lived = start.elapsed().min(Duration::from_secs(239));
+        if lived >= Duration::from_secs(30) {
             failures = 0;
         }
-        let delay = notices::reconnect(
-            failures,
-            start.elapsed(),
-            None,
-            f64::from(Uuid::new_v4().as_bytes()[0]) / 255.,
-        );
+        let outage = dropped.filter(|_| unreachable).map(|at| at.elapsed());
+        let delay = notices::reconnect(failures, lived, outage, jitter());
         failures = failures.saturating_add(1);
         tokio::select! {_=send.closed()=>return,_=sleep(delay)=>()}
     }
@@ -175,10 +215,16 @@ async fn compute(
 }
 
 impl Supervisor {
-    async fn maintain(&mut self) -> Result<()> {
+    async fn maintain(
+        &mut self,
+        polls: &mut polling::Polling,
+        full: bool,
+        forced: bool,
+    ) -> Result<()> {
         let hub = &self.engine.hub;
         if let Some(answer) = self.update.poll(hub).await? {
             let features = &answer["features"];
+            self.engine.thread_features(features);
             *self.engine.usage_features.lock().unwrap() = crate::meter::Features {
                 usage_requests: features["usage_requests"] == true,
                 usage_request_main: features["usage_request_main"] == true,
@@ -224,7 +270,8 @@ impl Supervisor {
             mem_pct: pressure["mem_pct"].as_f64(),
             psi_some10: pressure["psi_some10"].as_f64(),
         });
-        let refreshed = if let Ok(rows) = hub.get("runners/assignments").await {
+        let refreshed = if full && let Ok(rows) = hub.get("runners/assignments").await {
+            polls.synced(Instant::now());
             self.assignments = rows;
             true
         } else {
@@ -326,7 +373,7 @@ impl Supervisor {
             "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
             "profiles":profiles,
             "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
-                "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","harness_allocation_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
+                "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","harness_allocation_v1","threads_v1","fresh_session_v1","push_hints_v1","relay_hints_v1"]});
         if logins_enabled {
             body["capabilities"].as_array_mut().unwrap().extend([
                 json!("model_sign_out_v1"),
@@ -344,75 +391,14 @@ impl Supervisor {
         if !kept.is_empty() {
             body["kept_sessions"] = json!(kept);
         }
-        self.negotiation.prepare(&mut body);
-        let offered = body["agent_instructions"]
-            .as_object()
-            .map_or(0, |m| m.len());
-        let started = Instant::now();
-        let mut tries = 0;
-        let heartbeat: Heartbeat = loop {
-            tries += 1;
-            match hub.post("runners/heartbeat", &body, "").await {
-                Ok(value) => break serde_json::from_value(value)?,
-                Err(e) => {
-                    let Some(r) = e.downcast_ref::<Refusal>() else {
-                        return Err(e);
-                    };
-                    if tries < 20 && self.negotiation.adapt(&mut body, r) {
-                        continue;
-                    }
-                    self.engine.store.flight("runner.heartbeat",json!({"ok":false,"tries":tries,"ms":started.elapsed().as_millis(),"status":r.status,"code":r.code}))?;
-                    return Err(e);
-                }
-            }
+        let actions = if polls.should_post(Instant::now(), full || forced, &body) {
+            let actions = self.check_in(body.clone(), updates["more"] == true).await?;
+            polls.posted(Instant::now(), body);
+            actions
+        } else {
+            Vec::new()
         };
-        self.negotiation.accepted(&heartbeat);
-        let sent = body["agent_instructions"]
-            .as_object()
-            .map_or(0, |m| m.len());
-        self.send_more = sent > 0 && (sent < offered || updates["more"] == true);
-        self.services
-            .acknowledge_instructions(&body["agent_instructions"])?;
-        self.engine.store.flight(
-            "runner.heartbeat",
-            json!({"ok":true,"tries":tries,"ms":started.elapsed().as_millis()}),
-        )?;
-        self.engine
-            .diagnostics
-            .set_enabled(heartbeat.performance == Some(true));
-        self.engine.integrations.heartbeat(&heartbeat);
-        self.send_more |= self
-            .engine
-            .reap(heartbeat.end_kept.as_deref().unwrap_or_default())
-            > 0;
-        self.limit = heartbeat
-            .turns_at_once
-            .unwrap_or(self.config.capacity)
-            .min(256);
-        self.engine.slots.set(self.limit);
-        self.claims.advertise(heartbeat.start_places);
-        if heartbeat.restart == Some(true) {
-            self.clock.update(Instant::now());
-            self.closing = true;
-        }
-        if let Some(grant) = heartbeat.burst_lease {
-            self.clock.confirm(started, grant);
-            self.closing |= self.clock.burst_closed(Instant::now());
-        }
-        if let Some(list) = heartbeat.compute_jobs {
-            self.jobs.reconcile(&json!(list))?;
-            for row in list {
-                if self.closing || self.update.draining() || !self.assigned.insert(row.id.clone()) {
-                    continue;
-                }
-                let jobs = self.jobs.clone();
-                let client = hub.clone();
-                let shutdown = self.report_shutdown.subscribe();
-                self.background.spawn(async move {
-                    (row.id.clone(), compute(jobs, client, row, shutdown).await)
-                });
-            }
-        }
+        let hub = &self.engine.hub;
         for mut progress in self.jobs.progress() {
             let raw = progress
                 .as_object_mut()
@@ -437,7 +423,7 @@ impl Supervisor {
                 _ => (),
             }
         }
-        for row in heartbeat.worktree_actions.unwrap_or_default() {
+        for row in actions {
             if self.closing || self.update.draining() {
                 break;
             }
@@ -496,6 +482,80 @@ impl Supervisor {
             );
         }
         Ok(())
+    }
+
+    async fn check_in(&mut self, mut body: Value, more: bool) -> Result<Vec<Value>> {
+        let hub = &self.engine.hub;
+        self.negotiation.prepare(&mut body);
+        let offered = body["agent_instructions"]
+            .as_object()
+            .map_or(0, |m| m.len());
+        let started = Instant::now();
+        let mut tries = 0;
+        let heartbeat: Heartbeat = loop {
+            tries += 1;
+            match hub.post("runners/heartbeat", &body, "").await {
+                Ok(value) => break serde_json::from_value(value)?,
+                Err(e) => {
+                    let Some(r) = e.downcast_ref::<Refusal>() else {
+                        return Err(e);
+                    };
+                    if tries < 20 && self.negotiation.adapt(&mut body, r) {
+                        continue;
+                    }
+                    self.engine.store.flight("runner.heartbeat",json!({"ok":false,"tries":tries,"ms":started.elapsed().as_millis(),"status":r.status,"code":r.code}))?;
+                    return Err(e);
+                }
+            }
+        };
+        self.negotiation.accepted(&heartbeat);
+        let sent = body["agent_instructions"]
+            .as_object()
+            .map_or(0, |m| m.len());
+        self.send_more = sent > 0 && (sent < offered || more);
+        self.services
+            .acknowledge_instructions(&body["agent_instructions"])?;
+        self.engine.store.flight(
+            "runner.heartbeat",
+            json!({"ok":true,"tries":tries,"ms":started.elapsed().as_millis()}),
+        )?;
+        self.engine
+            .diagnostics
+            .set_enabled(heartbeat.performance == Some(true));
+        self.engine.integrations.heartbeat(&heartbeat);
+        self.send_more |= self
+            .engine
+            .reap(heartbeat.end_kept.as_deref().unwrap_or_default())
+            > 0;
+        self.limit = heartbeat
+            .turns_at_once
+            .unwrap_or(self.config.capacity)
+            .min(256);
+        self.engine.slots.set(self.limit);
+        self.claims.advertise(heartbeat.start_places);
+        if heartbeat.restart == Some(true) {
+            self.clock.update(Instant::now());
+            self.closing = true;
+        }
+        if let Some(grant) = heartbeat.burst_lease {
+            self.clock.confirm(started, grant);
+            self.closing |= self.clock.burst_closed(Instant::now());
+        }
+        if let Some(list) = heartbeat.compute_jobs {
+            self.jobs.reconcile(&json!(list))?;
+            for row in list {
+                if self.closing || self.update.draining() || !self.assigned.insert(row.id.clone()) {
+                    continue;
+                }
+                let jobs = self.jobs.clone();
+                let client = hub.clone();
+                let shutdown = self.report_shutdown.subscribe();
+                self.background.spawn(async move {
+                    (row.id.clone(), compute(jobs, client, row, shutdown).await)
+                });
+            }
+        }
+        Ok(heartbeat.worktree_actions.unwrap_or_default())
     }
 
     fn sync_drain(&mut self, now: Instant) {
@@ -582,11 +642,18 @@ impl Supervisor {
                 .clone()
                 .run(self.engine.hub.clone(), self.report_shutdown.subscribe()),
         );
+        listeners.spawn(idle::monitor(
+            self.engine.hub.clone(),
+            self.config.path.clone(),
+            self.report_shutdown.subscribe(),
+        ));
         tokio::pin!(shutdown);
         let mut heartbeat = Instant::now();
         let mut prune = heartbeat;
-        let mut next = heartbeat;
-        let mut backoff = Duration::from_millis(250);
+        let mut polls = polling::Polling::new(heartbeat);
+        let mut retry_after = heartbeat;
+        let mut force = false;
+        let mut sync = false;
         let mut idle = false;
         let mut failure = None;
         loop {
@@ -645,6 +712,7 @@ impl Supervisor {
             self.sync_drain(Instant::now());
             let capacity = self.claims.available(self.active.len(), self.limit);
             let ask = (allow && capacity && !idle) || self.claims.pending();
+            let next = polls.next(self.claims.pending()).max(retry_after);
             tokio::select! {
                 biased;
                 _=async{if let Some(at)=deadline {sleep_until(at).await}},if deadline.is_some()=>(),
@@ -661,7 +729,7 @@ impl Supervisor {
                         failure.get_or_insert(error);
                         self.closing = true;
                     }
-                    next=Instant::now();
+                    polls.wake(Instant::now());
                     idle=false;
                 },
                 _=self.services.watcher_finished(),if self.services.watchers_busy()=>(),
@@ -674,10 +742,10 @@ impl Supervisor {
                     // Status refresh is advisory. Keep the next periodic retry
                     // available when an old hub lacks the endpoint.
                     let _=result?;
-                    if self.refresh_due {heartbeat=Instant::now();idle=false;}
+                    if self.refresh_due {heartbeat=Instant::now();force=true;idle=false;}
                 },
                 result=self.side.finished(),if self.side.busy()=>{
-                    if result? {heartbeat=Instant::now();idle=false;}
+                    if result? {heartbeat=Instant::now();force=true;idle=false;}
                 },
                 Some(done)=self.background.join_next()=>{
                     let (id,result)=done?;
@@ -690,32 +758,43 @@ impl Supervisor {
                     }
                 },
                 _=async {if heartbeat > now {sleep_until(heartbeat).await}},if !self.closing=>{
-                    let result=self.maintain().await;
+                    let full = sync || polls.sync_due(Instant::now());
+                    let result = self.maintain(&mut polls, full, force || self.send_more).await;
                     if let Err(e)=result {
                         if once || !e.downcast_ref::<Refusal>().is_some_and(Refusal::retry){return Err(e)}
                         heartbeat=Instant::now()+Duration::from_secs(2);
-                        next=heartbeat;
-                    }else if self.send_more {heartbeat=Instant::now();}
-                    else{heartbeat=Instant::now()+Duration::from_secs(15);}
-                },
-                _=sleep_until(next),if ask=>{
-                    if self.claim().await?{
-                        backoff=Duration::from_millis(250);
-                        next=Instant::now();
+                        retry_after=heartbeat;
+                        force=true;
                     }else{
-                        idle=once && !self.claims.pending();
-                        next=Instant::now()+backoff;
-                        backoff=(backoff*2).min(Duration::from_secs(2));
+                        force=false;
+                        sync=false;
+                        heartbeat=Instant::now();
+                        if !self.send_more {heartbeat+=polling::MAINTENANCE;}
                     }
                 },
-                Some(hint)=hints.recv()=>{
+                _=async {if next > now {sleep_until(next).await}},if ask=>{
+                    let got = self.claim().await?;
+                    polls.answered(Instant::now(), got);
+                    idle = !got && once && !self.claims.pending();
+                },
+                Some(signal)=hints.recv()=>{
+                    let Signal::Frame(hint) = signal else {
+                        polls.dropped(Instant::now(), jitter());
+                        continue;
+                    };
+                    if hint.kind == "ready" { polls.ready(); }
+                    if hint.kind == "pushed" && let Some(bots) = hint.data["bots"].as_array() {
+                        self.engine.pushed(bots);
+                    }
                     self.engine.integrations.notice(&hint).await?;
                     if hint.channels.contains(&"refresh") {self.refresh_due=true;}
                     if hint.channels.contains(&"importers") {self.side.hint();}
                     if hint.channels.contains(&"claim"){
                         crate::state::flight::mark(&self.engine.store, "-", "heard");
-                        next=Instant::now();idle=false;
+                        polls.hinted(Instant::now());idle=false;
                     }
+                    sync |= hint.channels.contains(&"sync");
+                    force |= hint.channels.contains(&"heartbeat");
                     if hint.channels.iter().any(|c|*c!="claim"){heartbeat=Instant::now();}
                     if let Some(release)=hint.data["release"].as_str(){self.update.hint(release)?;}
                     for active in self.active.values(){if hint.wakes_turn(&active.lane.bot){active.wake.notify_one();}}

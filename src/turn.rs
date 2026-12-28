@@ -1,3 +1,4 @@
+mod handoff;
 mod leases;
 mod process;
 mod voice;
@@ -284,7 +285,13 @@ impl Worker {
                             report.error = event["error"].clone();
                             continue;
                         }
-                        "thread_confirmed" | "rate_limits" => continue,
+                        "thread_confirmed" => {
+                            if let Some(handoff) = &mut report.handoff {
+                                handoff.confirm(&self.adapter).await?;
+                            }
+                            continue;
+                        }
+                        "rate_limits" => continue,
                         "message" => {
                             if let Some(text) = event["text"].as_str() {
                                 report.text = text.into();
@@ -315,6 +322,7 @@ impl Worker {
 
 #[derive(Default)]
 struct Report {
+    handoff: Option<handoff::Handoff>,
     meter: crate::meter::Meter,
     provider_ended: bool,
     tokens_in: Option<u64>,
@@ -381,6 +389,7 @@ pub struct Engine {
     pub slots: crate::admission::Slots,
     pub pressure: Arc<Pressure>,
     leases: Arc<leases::Leases>,
+    threads: Arc<Mutex<handoff::Features>>,
     goals: crate::providers::native_goals::GoalCounts,
     python_pi: bool,
     bot_workspaces: bool,
@@ -405,6 +414,7 @@ impl Engine {
             slots,
             pressure: Arc::default(),
             leases: Arc::new(leases::Leases::new(&config.url)?),
+            threads: Default::default(),
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
             bot_workspaces: config.integrations["bot_workspaces"] == true,
@@ -418,6 +428,17 @@ impl Engine {
             keeper: Arc::new(Mutex::new(Keeper::with_capacity(config.capacity))),
         })
     }
+    pub(crate) fn thread_features(&self, flags: &Value) {
+        *self.threads.lock().unwrap() = handoff::Features {
+            thread: flags["attempt_thread"] == true,
+            source: flags["source_continue"] == true,
+        };
+    }
+
+    pub(crate) fn pushed(&self, bots: &[Value]) {
+        self.checkouts.pushed(&self.store.0, bots);
+    }
+
     pub fn checkout_warning(&self, bot: &str) -> Option<String> {
         self.checkouts.warning(bot)
     }
@@ -803,6 +824,7 @@ impl Engine {
         })?;
         let mut parked = None;
         let mut source_continuation = None;
+        let features = *self.threads.lock().unwrap();
         let mut report = Report {
             outcome: "failed",
             error: json!("no available provider"),
@@ -1054,6 +1076,29 @@ impl Engine {
                 undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
+            match handoff::Handoff::begin(
+                &self.hub,
+                features,
+                id,
+                &worker.adapter,
+                &plan,
+                index > 0,
+            )
+            .await
+            {
+                Ok(started) => report.handoff = started,
+                Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
+                    return Err(error);
+                }
+                Err(_) => {
+                    if let Some(account) = report.account.take() {
+                        account.finish(&self.hub, id).await?;
+                    }
+                    report.outcome = "failed";
+                    report.error = json!("Fallback session could not be reserved");
+                    break;
+                }
+            }
             if let Some(call) = call {
                 call.run(
                     self,
@@ -1085,6 +1130,9 @@ impl Engine {
                     &mut report,
                 )
                 .await?;
+            }
+            if let Some(handoff) = report.handoff.take() {
+                handoff.finish(&worker.adapter).await?;
             }
             if report.outcome == "completed"
                 && !space.disposable()
@@ -1122,7 +1170,7 @@ impl Engine {
                 session["why"] = json!("compacted");
             }
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
-            if report.limit && (report.used_tool || has_text) {
+            if features.source && report.limit && (report.used_tool || has_text) {
                 source_continuation = plan.source(thread);
             }
             let ended_interrupt = settings["runtime"] == "codex"

@@ -12,7 +12,7 @@ The [worker](../src/turn.rs) still launches only the synthetic executable or the
 
 ## Evidence to collect
 
-Run the trusted GitHub-hosted Verify workflow. The unit tests are selected by `cargo test --locked --lib turn::process::tests`. The binary exercises are selected by `cargo test --locked --test process_io`. The first five checks passed in [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52306459589) at 1d49b24. The Linux group change and its new regression await hosted verification.
+Run the trusted GitHub-hosted Verify workflow. The unit tests are selected by `cargo test --locked --lib turn::process::tests`. The binary exercises are selected by `cargo test --locked --test process_io`. The first five checks passed in [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52306459589) at 1d49b24. The Linux group change and its new regression passed in [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52309081236) at de4b953.
 
 | Test | Required observation |
 | --- | --- |

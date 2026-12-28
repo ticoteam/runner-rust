@@ -57,6 +57,7 @@ struct Data {
     serial: bool,
     burst: bool,
     start_keys: Vec<String>,
+    thread_posts: Vec<(String, Value)>,
     compute: bool,
     stop_compute: bool,
     refuse_end: Option<StatusCode>,
@@ -218,6 +219,18 @@ async fn route(
             }
             hub.starts.push(id.to_string());
             json!({"started":true})
+        }
+        ["attempts", id, "thread"] => {
+            assert!(hub.starts.iter().any(|s| s == id));
+            assert!(!hub.completed.iter().any(|s| s == id));
+            hub.thread_posts.push((k, body.clone()));
+            if *id == "declined" && body["source_pending"] == true {
+                return bad(StatusCode::CONFLICT, "pending_refused");
+            }
+            if *id == "handoff" && hub.thread_posts.len() == 2 {
+                return bad(StatusCode::BAD_GATEWAY, "lost_confirmation");
+            }
+            json!({"accepted":true})
         }
         ["attempts", id, "events"] => {
             if *id == "lost_upload" {
@@ -1283,5 +1296,81 @@ async fn retained_interpreter_changes_pi_thinking_before_the_next_prompt() -> Re
             hub.start_bodies[0]["thread_id"]
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn negotiated_source_identity_precedes_work_and_retries_without_a_second_prompt() -> Result<()>
+{
+    for id in ["handoff", "declined", "older"] {
+        let mut row = attempt(id, "codex", "limit");
+        row["job_id"] = json!("fixture-job");
+        row["config"]["fallback"] =
+            json!({"runtime":"claude","model":"fixture","reasoning_effort":"high"});
+        let f = Fixture::new(vec![row]).await?;
+        {
+            let mut hub = f.hub.lock().unwrap();
+            hub.desired["features"]["attempt_thread"] = json!(id != "older");
+            hub.desired["features"]["source_continue"] = json!(true);
+        }
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        assert_eq!(hub.completed, [id]);
+        let result = &hub.saved[&format!("complete:{id}")];
+        let posts = &hub.thread_posts;
+        if id == "older" {
+            assert!(posts.is_empty());
+            assert_eq!(result["text"], "Synthetic reply");
+            continue;
+        }
+        assert_eq!(posts[0].0, format!("source-pending:{id}:claude"));
+        assert_eq!(posts[0].1["source_pending"], true);
+        assert_ne!(posts[0].1["thread_id"], hub.start_bodies[0]["thread_id"]);
+        if id == "declined" {
+            assert_eq!(posts.len(), 1);
+            assert_eq!(result["outcome"], "failed");
+            assert_eq!(result["text"], "Fallback session could not be reserved");
+            assert!(
+                !hub.events[id]
+                    .iter()
+                    .any(|event| event["kind"] == "message")
+            );
+            continue;
+        }
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts[1], posts[2]);
+        assert_eq!(posts[1].0, "source-thread:handoff:claude");
+        let saved = &posts[1].1["source_continuation"];
+        assert_eq!(saved["thread_id"], posts[1].1["thread_id"]);
+        assert!(saved["thread_id"].is_string());
+        assert_eq!(saved["runtime"], "claude");
+        assert_eq!(saved["harness"], "claude");
+        assert_eq!(saved["reasoning_effort"], "high");
+        assert_eq!(saved["model"], "fixture");
+        assert_eq!(result["outcome"], "completed");
+        assert_eq!(result["text"], "Synthetic reply");
+        assert_eq!(
+            hub.events[id]
+                .iter()
+                .filter(|event| event["kind"] == "message")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_primary_session_updates_only_a_negotiated_hub() -> Result<()> {
+    let f = Fixture::new(vec![attempt("primary", "claude", "ok")]).await?;
+    f.hub.lock().unwrap().desired["features"]["attempt_thread"] = json!(true);
+    f.run(true).await?;
+    let hub = f.hub.lock().unwrap();
+    assert_eq!(hub.thread_posts.len(), 1);
+    let (key, body) = &hub.thread_posts[0];
+    assert_eq!(key, "thread:primary");
+    assert_eq!(body.as_object().unwrap().len(), 1);
+    assert_ne!(body["thread_id"], hub.start_bodies[0]["thread_id"]);
+    assert_eq!(hub.saved["complete:primary"]["outcome"], "completed");
     Ok(())
 }

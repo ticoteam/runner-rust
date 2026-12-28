@@ -47,7 +47,7 @@ original spelling to locate it. The migration never merges two histories.
 ## Evidence and limits
 
 At 13:47 UTC the following synthetic checks were prepared for the central
-GitHub-hosted workflow. Execution and outcomes were pending at handoff.
+GitHub-hosted workflow. They passed at 5b2db91 in [verification](https://github.com/ticoteam/runner-rust/actions/runs/52308483032) along with the Linux Python check in `tests/runner.rs`.
 No local builds or tests ran. The targeted command on a trusted hosted
 revision is `cargo test --locked --test pi_effort`.
 

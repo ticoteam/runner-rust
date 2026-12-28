@@ -59,18 +59,21 @@ pub fn choices(config: &Value) -> Vec<Value> {
         if key == "tico-gateway" && string(&config["gateway_fallback"]).starts_with("tico-") {
             next["model"] = config["gateway_fallback"].clone();
         }
-        for field in ["reasoning_effort", "compact_at"] {
-            if let Some(v) = row
-                .get(field)
-                .or_else(|| {
-                    (field == "reasoning_effort")
-                        .then(|| row.get("effort"))
-                        .flatten()
-                })
-                .or_else(|| config.get(field))
-            {
-                next[field] = v.clone();
-            }
+        if let Some(effort) = row
+            .get("reasoning_effort")
+            .or_else(|| row.get("effort"))
+            .or_else(|| config.get("reasoning_effort"))
+        {
+            next["reasoning_effort"] = effort.clone();
+        }
+        // Only the configured fallback has its own compaction window.
+        // A gateway substitution can change the model after selection.
+        if let Some(window) = row
+            .get("compact_at")
+            .filter(|v| i == 0 && next["model"] == row["model"] && !v.is_null())
+            .or_else(|| config.get("compact_at"))
+        {
+            next["compact_at"] = window.clone();
         }
         answer.push(next);
         if i == 0 {

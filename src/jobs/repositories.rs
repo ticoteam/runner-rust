@@ -13,6 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod refresh;
+pub(super) use refresh::Fetch;
+
 fn shorthand(value: &str) -> bool {
     let Some((owner, name)) = value.split_once('/') else {
         return false;
@@ -104,6 +107,7 @@ pub fn folder(value: &str) -> Result<String> {
     ))
 }
 
+#[derive(Clone)]
 pub(super) struct Repository {
     pub name: String,
     pub source: PathBuf,
@@ -267,13 +271,7 @@ impl Repository {
                 .context("could not initialize local checkout")?;
             return Ok(CatchUp::Current);
         }
-        self.verify_base()?;
-        let (status, branch) = git_status(&self.base, &["symbolic-ref", "-q", "HEAD"]).await?;
-        ensure!(
-            matches!(status.code(), Some(0 | 1)),
-            "cannot inspect checkout branch"
-        );
-        if branch != "refs/heads/main" {
+        if !self.on_main().await? {
             return Ok(CatchUp::Current);
         }
         if !self.source.try_exists()? {
@@ -288,7 +286,10 @@ impl Repository {
         {
             return Ok(CatchUp::Retry);
         }
-        let upstream = "refs/remotes/origin/main";
+        self.fast_forward("refs/remotes/origin/main").await
+    }
+
+    async fn fast_forward(&self, upstream: &str) -> Result<CatchUp> {
         if self.ancestor(upstream, "HEAD").await? {
             return Ok(CatchUp::Current);
         }

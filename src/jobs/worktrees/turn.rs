@@ -1,15 +1,25 @@
 //! Turn placement is limited to the same private fixtures as maintenance.
 use super::{Jobs, Repository, Tree, digest, git, lock, text};
-use crate::jobs::{repositories::CatchUp, storage::ResourceLock};
+use crate::jobs::{
+    repositories::{CatchUp, Fetch},
+    storage::ResourceLock,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+use tokio::time::Instant;
+
+mod freshness;
+use freshness::{History, chat, shared};
 
 struct Placement {
+    repo: String,
+    shared: bool,
+    history: Arc<Mutex<History>>,
     base: String,
     generation: Value,
     retry: bool,
@@ -24,7 +34,7 @@ pub(crate) struct Checkout {
     pub binding: Value,
     pub warning: Option<String>,
     // Hold maintenance off until the last provider and any fallback are done.
-    _guards: Vec<ResourceLock>,
+    _guards: Vec<Arc<ResourceLock>>,
 }
 
 impl Checkout {
@@ -58,35 +68,75 @@ impl Checkouts {
     async fn refresh(
         &self,
         bot: &str,
-        generation: &Value,
+        attempt: &Value,
         repo: &Repository,
+        guard: &Arc<ResourceLock>,
     ) -> Result<Option<String>> {
-        if repo.base.try_exists()? {
+        let generation = &attempt["generation"];
+        let id = attempt["id"].as_str().unwrap_or_default();
+        let shared = shared(&attempt["config"]);
+        let (history, placed) = if repo.base.try_exists()? {
             repo.verify_base()?;
-            let base = identity(&repo.base)?;
-            if let Some(previous) = self.0.lock().unwrap().get(bot)
-                && previous.base == base
-                && &previous.generation == generation
-                && !previous.retry
+            let base = identity(&repo.base.join(".git"))?;
+            let placements = self.0.lock().unwrap();
+            let current = placements.get(bot).filter(|p| {
+                p.base == base && &p.generation == generation && !p.retry && p.shared == shared
+            });
+            // Placement-only probes have no turn to refresh.
+            if id.is_empty()
+                && let Some(previous) = current
             {
                 return Ok(previous.warning.clone());
             }
-        }
-        let (notice, retry) = match repo.catch_up().await? {
+            let history = placements
+                .values()
+                .find(|p| p.base == base)
+                .map(|p| p.history.clone())
+                .unwrap_or_default();
+            (history, current.is_some())
+        } else {
+            (Arc::default(), false)
+        };
+        let (plan, version) = history
+            .lock()
+            .unwrap()
+            .plan(placed, id, !shared && chat(attempt));
+        let began = Instant::now();
+        let (outcome, used) = if id.is_empty() {
+            (repo.catch_up().await?, None)
+        } else {
+            repo.pull(shared, plan).await?
+        };
+        let (notice, retry) = match outcome {
             CatchUp::Current => (None, false),
             CatchUp::Kept(reason) => (Some(reason), false),
             CatchUp::Retry => (Some("the local source was unavailable"), true),
         };
         let warning = notice.map(|why| format!("Kept the local checkout because {why}."));
+        {
+            let mut record = history.lock().unwrap();
+            record.active = Arc::downgrade(guard);
+            if used == Some(Fetch::Foreground) && record.version == version {
+                record.record(id, began);
+            } else if used.is_none() {
+                record.invalidate();
+            }
+        }
         self.0.lock().unwrap().insert(
             bot.to_owned(),
             Placement {
-                base: identity(&repo.base)?,
+                repo: repo.name.clone(),
+                shared,
+                history: history.clone(),
+                base: identity(&repo.base.join(".git"))?,
                 generation: generation.clone(),
                 retry,
                 warning: warning.clone(),
             },
         );
+        if used == Some(Fetch::Chat) {
+            freshness::schedule(repo.clone(), history, guard.clone());
+        }
         Ok(warning)
     }
 
@@ -147,7 +197,8 @@ impl Checkouts {
         let repo = Repository::new(&jobs.root, name)?;
         let repository = lock(&jobs.root, &format!("repository:{}", repo.name))?;
         let (directory, warning, guards) = if row.is_null() {
-            let warning = self.refresh(bot, &attempt["generation"], &repo).await?;
+            let repository = Arc::new(repository);
+            let warning = self.refresh(bot, attempt, &repo, &repository).await?;
             git(&repo.base, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
             (repo.base, warning, vec![repository])
         } else {
@@ -177,7 +228,11 @@ impl Checkouts {
                 .await
                 .context("worktree registration or branch changed")?;
             // Other registered worktrees can run concurrently.
-            (tree.dir, None, vec![registration, checkout])
+            (
+                tree.dir,
+                None,
+                vec![Arc::new(registration), Arc::new(checkout)],
+            )
         };
         Ok(Some(Checkout {
             binding: json!([row, identity(&directory)?]),
