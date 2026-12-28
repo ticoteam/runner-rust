@@ -855,7 +855,6 @@ impl Engine {
                 flight::mark(&self.store, id, "claude_spawned");
             }
             flight::mark(&self.store, id, "harness_spawned");
-            flight::fact(&self.store, id, "warm", json!(reused));
             flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
             let call = voice::Call::from_attempt(attempt);
             report.meter.begin(&settings);
@@ -892,7 +891,6 @@ impl Engine {
                         settings.as_object_mut().unwrap().remove("thread_id");
                         worker = Worker::launch(&home, folder, &settings, &relay)?;
                         reused = false;
-                        flight::fact(&self.store, id, "warm", json!(false));
                     }
                 }
                 if first && !admission.start.acquire(self, id, &mut control).await? {
@@ -900,6 +898,9 @@ impl Engine {
                     return self.unstarted(id, &control).await;
                 }
             }
+            // Flight facts retain the first observation. Only the child
+            // which will receive this prompt determines the warm result.
+            flight::fact(&self.store, id, "warm", json!(reused));
             let prompt = call
                 .as_ref()
                 .map_or_else(|| plan.prompt(attempt), |c| c.primer(worker.claude));

@@ -1,1 +1,1 @@
-Recheck cancellation across Tokio select, usage, CLI and voice rendering.
+Verify the recorded host after a refused compaction forces a cold replacement.
