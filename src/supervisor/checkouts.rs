@@ -1,10 +1,16 @@
 //! Heartbeats carry worktree intentions. The current link determines whether
 //! to act. Never infer permission to remove a tree from an action alone.
-use super::{Hub, Jobs, Lane, segment};
+use super::{Hub, Jobs, Lane, Refusal, segment};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
+mod released;
+mod restored;
+#[cfg(test)]
+mod tests;
+
 const LIST: &str = "runners/me/worktrees";
+const IDENTITY: [&str; 5] = ["task_id", "repo", "path", "branch", "owner"];
 
 fn find<'a>(answer: &'a Value, link: &str) -> Option<&'a Value> {
     let mut matches = answer["worktrees"]
@@ -37,23 +43,43 @@ fn closed(row: &Value) -> bool {
         || detail(row).is_ok_and(|d| d["delete_requested"] == true)
 }
 
+/// The link's newest record, if it still describes the same checkout.
+async fn reread(hub: &Hub, row: &Value, link: &str) -> Option<Value> {
+    let answer = hub.get(LIST).await.ok()?;
+    let current = find(&answer, link)?;
+    IDENTITY
+        .iter()
+        .all(|k| current[*k] == row[*k])
+        .then(|| current.clone())
+}
+
+/// Whether the same removal request is still open on the link.
+fn same_request(current: &Value, row: &Value) -> bool {
+    detail(current).is_ok_and(|now| {
+        now["left_behind"] != true
+            && detail(row).is_ok_and(|prior| {
+                now["cleanup_retry_generation"] == prior["cleanup_retry_generation"]
+            })
+    })
+}
+
 async fn unchanged(hub: &Hub, row: &Value, link: &str) -> bool {
-    let Ok(answer) = hub.get(LIST).await else {
-        return false;
+    reread(hub, row, link)
+        .await
+        .is_some_and(|current| closed(&current) && same_request(&current, row))
+}
+
+/// An action repeats the link's identity as it was when the hub queued it.
+/// Any field it carries must still match the current link.
+fn describes(action: &Value, row: &Value) -> bool {
+    let plain = |value: &Value| {
+        value
+            .as_str()
+            .map(|text| text.trim_start_matches("bot:").to_owned())
     };
-    let Some(current) = find(&answer, link) else {
-        return false;
-    };
-    closed(current)
-        && detail(current).is_ok_and(|d| {
-            d["left_behind"] != true
-                && detail(row).is_ok_and(|prior| {
-                    d["cleanup_retry_generation"] == prior["cleanup_retry_generation"]
-                })
-        })
-        && ["task_id", "repo", "path", "branch", "owner"]
-            .iter()
-            .all(|k| current[*k] == row[*k])
+    IDENTITY
+        .iter()
+        .all(|k| action[*k].is_null() || plain(&action[*k]) == plain(&row[*k]))
 }
 
 fn proof(mut report: Value) -> Value {
@@ -71,6 +97,21 @@ fn proof(mut report: Value) -> Value {
     report
 }
 
+fn removed() -> Value {
+    json!({"state":"removed","cleanup":true,"setup_pending":false})
+}
+
+/// Without these a local record would fall back to its default checkout.
+fn located(row: &Value) -> Result<()> {
+    ensure!(
+        ["repo", "path", "branch"]
+            .iter()
+            .all(|k| row[*k].as_str().is_some_and(|text| !text.is_empty())),
+        "incomplete worktree link"
+    );
+    Ok(())
+}
+
 pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value) -> Result<()> {
     let link = segment(action["link_id"].as_str().context("missing link")?)?;
     let answer = hub.get(LIST).await?;
@@ -79,6 +120,7 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
         row["link_id"].is_null() || row["link_id"] == link,
         "conflicting link identity"
     );
+    ensure!(describes(action, row), "worktree action is out of date");
     let task = segment(row["task_id"].as_str().context("missing task")?)?;
     let bot = row["owner"].as_str().context("missing owner")?;
     let fields = detail(row)?;
@@ -116,11 +158,15 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
                 .close_checked(row, async || unchanged(hub, row, link).await)
                 .await?;
             ensure!(result["state"] == "removed", "checkout still present");
-            hub.patch(
-                path,
-                &json!({"state":"removed","cleanup":true,"setup_pending":false}),
-            )
-            .await?;
+            hub.patch(path, &removed()).await?;
+        }
+        // The task is still open here. A closed one takes the branch above,
+        // which saves unpublished work instead of refusing it.
+        Some("remove") if action["release"] == true && released::requested(row) => {
+            released::apply(hub, jobs, row, link, path).await?;
+        }
+        Some("restore") if !closed(row) && restored::wanted(row, &fields) => {
+            restored::apply(hub, jobs, row, link, path).await?;
         }
         _ => (),
     }

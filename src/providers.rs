@@ -480,6 +480,10 @@ impl Adapter {
         self.drain()
     }
 
+    pub(crate) fn interrupting(&self) -> bool {
+        self.turn.interrupt.is_some()
+    }
+
     pub fn interrupt(&mut self) -> Vec<Effect> {
         if !self.active() || self.turn.interrupt.is_some() {
             return vec![];

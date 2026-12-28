@@ -6,7 +6,6 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -21,11 +20,15 @@ pub mod claude;
 mod discovery;
 mod fallback;
 mod readiness;
+mod reading;
 mod storage;
 mod subscriptions;
+pub use reading::Reading;
 use subscriptions::{Grant, Pending, Projection, RefreshPoll};
 
 const RUNTIMES: [&str; 4] = ["codex", "claude", "antigravity", "pi"];
+// No plan window lasts longer than a week. A reset past this is not believed.
+const RESET_HORIZON: i64 = 8 * 86400;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -211,7 +214,8 @@ impl Entry {
                 state.refused_until = now.saturating_add(300);
             }
             Some("turn_failed") if event["limit"] == true => {
-                let reset = epoch(&event["resets_at"]).filter(|t| *t > now);
+                let believed = |t: &i64| *t > now && *t <= now.saturating_add(RESET_HORIZON);
+                let reset = epoch(&event["resets_at"]).filter(believed);
                 let window = state
                     .windows
                     .iter()
@@ -221,12 +225,13 @@ impl Entry {
                                 || v["status"] == "rejected")
                     })
                     .filter_map(|(_, v)| epoch(&v["resets_at"]))
-                    .filter(|t| *t > now && *t <= now.saturating_add(8 * 86400))
+                    .filter(believed)
                     .max();
                 state.limited_until = if event["capacity"] == true {
                     now.saturating_add(120)
                 } else {
-                    reset.or(window).unwrap_or(now.saturating_add(1800))
+                    // With several spent limits, work waits for the last one.
+                    reset.max(window).unwrap_or(now.saturating_add(1800))
                 };
             }
             Some("turn_completed") if event["status"] == "completed" => {
@@ -708,57 +713,18 @@ impl Lease {
     }
 
     pub fn try_identity(&self, status: &Value) -> Result<()> {
-        let (kind, email, plan) = if status["loggedIn"] == true {
-            let kind = if status["authMethod"] == "apiKey" {
-                "api_key"
-            } else {
-                "subscription"
-            };
-            (kind, &status["email"], &status["subscriptionType"])
-        } else {
-            let account = &status["account"];
-            match account["type"].as_str() {
-                Some("chatgpt") => ("subscription", &account["email"], &account["planType"]),
-                Some("apiKey") => ("api_key", &Value::Null, &Value::Null),
-                _ => return Ok(()),
-            }
+        let Some(account) = reading::account(status) else {
+            return Ok(());
         };
-        let mut account = json!({"kind":kind});
-        if let Some(local) = email
-            .as_str()
-            .and_then(|v| v.strip_suffix("@example.test"))
-            .filter(|v| label(v))
-        {
-            account["email"] = json!(format!("{local}@example.test"));
-        }
-        if let Some(plan) = plan_name(plan) {
-            account["plan"] = json!(plan);
-        }
-        let identity: [u8; 32] = Sha256::digest(json!([kind, account["email"]]).to_string()).into();
         self.accounts.access(true, |reg| {
             let entry = reg
                 .entries
                 .get_mut(&self.login)
                 .context("login unavailable")?;
             ensure!(self.matches(entry), "stale account observation");
-            if entry.state.identity.is_some_and(|known| known != identity) {
-                let generation = entry
-                    .state
-                    .generation
-                    .checked_add(1)
-                    .context("generation limit")?;
-                entry.state = LoginState {
-                    id: self.id,
-                    generation,
-                    revision: entry.state.revision,
-                    ..Default::default()
-                };
-                self.generation.store(generation, Ordering::Relaxed);
-                entry.models = None;
-                entry.pending = None;
-            }
-            entry.state.identity = Some(identity);
-            entry.account = Some(account);
+            entry.identify(account)?;
+            self.generation
+                .store(entry.state.generation, Ordering::Relaxed);
             Ok(())
         })
     }

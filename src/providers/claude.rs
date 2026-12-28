@@ -2,6 +2,7 @@ use super::*;
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod echo;
 mod errors;
 mod failures;
 pub mod flags;
@@ -23,7 +24,7 @@ pub(super) struct Stream {
     answered: Option<Answer>,
     sent: Vec<String>,
     unread: HashSet<String>,
-    echo_by: Option<Instant>,
+    echo: echo::Echo,
     read_by: Option<Instant>,
     limit_by: Option<Instant>,
     last_message: Option<(String, String)>,
@@ -452,7 +453,7 @@ impl Adapter {
         }
         self.emit("status", status);
         if self.connected {
-            self.turn.claude.echo_by = Some(Instant::now() + READ_WAIT);
+            self.turn.claude.echo.expect();
         }
         self.claude_input(prompt, false);
         self.connected = true;
@@ -521,18 +522,12 @@ impl Adapter {
             .as_str()
             .filter(|s| !s.is_empty());
         let main = parent.is_none();
+        if !self.claude_admits(frame, main) {
+            return;
+        }
         let state = &mut self.turn.claude;
         if state.read_by.is_some() {
             state.read_by = Some(Instant::now() + READ_WAIT);
-        }
-        if state.echo_by.is_some() && self.turn.interrupt.is_none() {
-            if main && frame["type"] == "user" && frame["uuid"] == state.sent[0] {
-                state.echo_by = None;
-            } else if !main || frame["type"] != "rate_limit_event" {
-                // A quota reading describes the login, not a turn's output.
-                // Claude may not repeat one it sent ahead of the echo.
-                return;
-            }
         }
         if main
             && matches!(string(&frame["type"]), "assistant" | "stream_event")
@@ -747,8 +742,10 @@ impl Adapter {
                     self.turn.claude.awaiting_summary = false;
                     self.turn.claude.summary_by = None;
                 }
-                if let Some(sid) = frame["session_id"].as_str().filter(|sid| !sid.is_empty()) {
-                    self.thread = Some(sid.to_owned());
+                // An init without a name is still about the session asked for.
+                let named = frame["session_id"].as_str().filter(|sid| !sid.is_empty());
+                if let Some(sid) = named.map(str::to_owned).or_else(|| self.thread.clone()) {
+                    self.thread = Some(sid.clone());
                     self.confirmed = true;
                     self.emit("thread_confirmed", json!({"session_id":sid}));
                 }
@@ -1024,7 +1021,7 @@ impl Adapter {
             return None;
         }
         [
-            state.echo_by,
+            state.echo.deadline(),
             state.read_by,
             state.limit_by,
             state.summary_by,
@@ -1049,8 +1046,11 @@ impl Adapter {
     pub(crate) fn claude_timeout(&mut self) -> Vec<Effect> {
         let state = &self.turn.claude;
         let due = self.claude_deadline();
-        if due.is_some() && due == state.echo_by {
-            self.turn.error = Some(failure("Claude did not echo the prompt within 120 s"));
+        if due.is_some() && due == state.echo.deadline() {
+            self.turn.error = Some(failure(&format!(
+                "Claude's kept process did not take the message within {} s; it was stopped",
+                echo::ECHO_WAIT.as_secs()
+            )));
         } else if due.is_some() && due == state.read_by {
             self.emit(
                 "diagnostic",

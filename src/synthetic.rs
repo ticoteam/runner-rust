@@ -45,7 +45,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     if matches!(runtime, "claude" | "claude-code")
         && matches!(
             case,
-            "plan-resume" | "drain-wait" | "claude-missing-session"
+            "plan-resume" | "drain-wait" | "claude-missing-session" | "claude-echo"
         )
     {
         // The adapter puts its own session last, after any parent fork ID.
@@ -59,6 +59,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
         claude_resume = target[0] == "--resume";
     }
     let mut turn = String::new();
+    let mut claude_round = 0;
+    let mut claude_eaten = false;
     let mut pi_round = 0;
     let mut busy_round = 0;
     let mut resumed = false;
@@ -686,6 +688,46 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 )?;
             }
             ("claude" | "claude-code", "user") => {
+                if case == "claude-echo" {
+                    let word = frame["message"]["content"][0]["text"]
+                        .as_str()
+                        .and_then(|body| body.split_whitespace().last())
+                        .unwrap_or_default()
+                        .to_owned();
+                    anyhow::ensure!(!claude_eaten, "Synthetic child stopped");
+                    claude_round += 1;
+                    let session = |other: bool| if other { "another" } else { thread.as_str() };
+                    send(json!({"type":"command_lifecycle","state":"started"}))?;
+                    send(
+                        json!({"type":"system","subtype":"init","session_id":session(word == "other")}),
+                    )?;
+                    if word == "late" {
+                        send(json!({"type":"assistant","message":{"id":"wake",
+            "content":[{"type":"text","text":"Unasked"}]}}))?;
+                        send(json!({"type":"result","subtype":"success","result":"Unasked"}))?;
+                    }
+                    if word == "stale" {
+                        send(
+                            json!({"type":"user","isReplay":true,"uuid":"old","message":frame["message"]}),
+                        )?;
+                        send(json!({"type":"result","subtype":"success","result":"Unasked"}))?;
+                    }
+                    let mut echo = json!({"type":"user","isReplay":true,"message":frame["message"],
+        "session_id":session(word == "elsewhere")});
+                    if word != "bare" {
+                        echo["uuid"] = frame["uuid"].clone();
+                    }
+                    send(echo)?;
+                    claude_eaten = word == "eat";
+                    let answer = format!("Said {claude_round}: {word}");
+                    send(
+                        json!({"type":"assistant","message":{"id":format!("m{claude_round}"),
+        "content":[{"type":"text","text":answer}]}}),
+                    )?;
+                    send(json!({"type":"result","subtype":"success","is_error":false,
+        "result":answer,"stop_reason":"end_turn"}))?;
+                    continue;
+                }
                 if case == "claude-missing-session" {
                     let body = frame["message"]["content"][0]["text"]
                         .as_str()

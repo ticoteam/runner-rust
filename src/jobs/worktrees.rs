@@ -575,6 +575,15 @@ impl Tree {
     }
 
     async fn add(&mut self, op: &str, input: &Value) -> Result<()> {
+        self.materialize_checkout(op, input, false).await
+    }
+
+    async fn materialize_checkout(
+        &mut self,
+        op: &str,
+        input: &Value,
+        defer_setup: bool,
+    ) -> Result<()> {
         if op == "restore" {
             self.clear_restore_path(input).await?;
         }
@@ -670,6 +679,9 @@ impl Tree {
             self.marker.checkout_state == "checkout_ready",
             "setup needs explicit retry"
         );
+        if defer_setup {
+            return Ok(());
+        }
         self.run_setup(input).await
     }
 
@@ -956,12 +968,22 @@ impl Jobs {
         if operation == "backup" {
             // Never hold a checkout while its repository may be stalled.
             self.copy_worktree(input).await?;
-            return self.operate("inspect", input).await;
+            return self.operate("inspect", input, false).await;
         }
-        self.operate(operation, input).await
+        self.operate(operation, input, false).await
     }
 
-    async fn operate(&self, operation: &str, input: &Value) -> Result<Value> {
+    pub(crate) async fn restore_pending(&self, row: &Value) -> Result<Value> {
+        ensure!(
+            row["free_bytes"]
+                .as_u64()
+                .is_none_or(|n| n >= 5 * 1024 * 1024 * 1024),
+            "restore needs 5 GB free"
+        );
+        self.operate("restore", row, true).await
+    }
+
+    async fn operate(&self, operation: &str, input: &Value, defer_setup: bool) -> Result<Value> {
         let name = input["repo"]
             .as_str()
             .context("local repository name required")?;
@@ -1016,7 +1038,10 @@ impl Jobs {
         }
         let previous_slots = tree.marker.kept_folders.len();
         match operation {
-            "add" | "prepare" | "restore" => tree.add(operation, input).await?,
+            "add" | "prepare" | "restore" => {
+                tree.materialize_checkout(operation, input, defer_setup)
+                    .await?
+            }
             "setup" => tree.run_setup(input).await?,
             "finish" | "catch_up" => tree.finish(operation, input).await?,
             "remove" => {

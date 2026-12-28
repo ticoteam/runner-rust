@@ -36,6 +36,7 @@ impl Jobs {
         input: &Value,
         still_closed: impl Fn() -> bool,
     ) -> Result<Value> {
+        ensure!(input["release"] != true, "expected a closed task");
         self.close_checked(input, async || still_closed()).await
     }
 
@@ -47,11 +48,12 @@ impl Jobs {
         let mut row = checkout_row(input)?;
         // Removal also reads the original detail, which was merged above.
         row["detail"] = Value::Null;
+        let release = row["release"] == true;
         ensure!(
-            row["task_closed"] != false && row["release"] != true && row["left_behind"] != true,
-            "not an ordinary task closure"
+            release == (row["task_closed"] == false) && row["left_behind"] != true,
+            "inconsistent checkout removal"
         );
-        row["task_closed"] = json!(true);
+        row["task_closed"] = json!(!release);
         let mut claimed = self.claim_task(&row, false).await?;
         let tree = &mut claimed.tree;
         ensure!(tree.known, "unknown checkout");
@@ -93,7 +95,7 @@ impl Jobs {
         .await?;
         // The checkout is already gone. Scratch that cannot be inspected
         // stays and must not turn the finished removal into a failure.
-        let swept = if still_closed().await {
+        let swept = if !release && still_closed().await {
             tree.clear_scratch(&self.root, &still_closed)
                 .await
                 .unwrap_or_default()

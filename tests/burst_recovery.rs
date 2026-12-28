@@ -208,7 +208,8 @@ impl Hub {
 
 #[tokio::test]
 async fn publication_needs_a_clean_checkout_and_an_answer_from_the_source() -> Result<()> {
-    let f = Fixture::new("http://127.0.0.1:1").await?;
+    let hub = Hub::new().await?;
+    let f = Fixture::new(&hub.url).await?;
     f.edit("# Published turn\n")?;
     assert!(!f.jobs.burst_published(REPO, true).await, "dirty tree");
     assert_eq!(f.published()?, FIRST.trim_end());
@@ -235,7 +236,8 @@ async fn publication_needs_a_clean_checkout_and_an_answer_from_the_source() -> R
 
 #[tokio::test]
 async fn a_turn_starts_only_when_the_checkout_has_nothing_unpublished() -> Result<()> {
-    let f = Fixture::new("http://127.0.0.1:1").await?;
+    let hub = Hub::new().await?;
+    let f = Fixture::new(&hub.url).await?;
     assert!(f.jobs.burst_ready(REPO).await);
     assert!(!f.jobs.burst_ready("acme/other").await);
     f.edit("# Left by a stopped turn\n")?;
@@ -352,7 +354,8 @@ async fn restart_keeps_a_saved_result_and_ignores_ordinary_turns() -> Result<()>
 
 #[tokio::test]
 async fn publication_refuses_another_branch_and_diverged_history() -> Result<()> {
-    let f = Fixture::new("http://127.0.0.1:1").await?;
+    let hub = Hub::new().await?;
+    let f = Fixture::new(&hub.url).await?;
     git(&f.base, &["checkout", "-q", "-b", "topic"])?;
     assert!(!f.jobs.burst_published(REPO, true).await, "no upstream");
     git(&f.base, &["checkout", "-q", "main"])?;

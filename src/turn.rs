@@ -264,7 +264,10 @@ impl Worker {
         if frame["type"] == "system" && frame["subtype"] == "init" {
             flight::mark(store, id, "claude_init");
         }
-        if frame["type"] == "result" && frame["parent_tool_use_id"].is_null() {
+        if frame["type"] == "result"
+            && frame["parent_tool_use_id"].is_null()
+            && !self.adapter.claude_awaits_echo()
+        {
             flight::mark(store, id, "claude_result");
         }
         self.adapter.receive(frame)
@@ -433,6 +436,13 @@ impl Worker {
                         "turn_completed" => {
                             report.provider_ended = true;
                             report.outcome = if event["status"] == "interrupted" {
+                                // A provider ending its turn is durable evidence. A
+                                // local stop or an expired grace period is not.
+                                if !self.adapter.interrupting() {
+                                    stream
+                                        .append("diagnostic", json!({"interruption_complete":true}))
+                                        .await?;
+                                }
                                 "interrupted"
                             } else {
                                 "completed"
@@ -1936,6 +1946,7 @@ impl Engine {
                 && (report.outcome == "completed" || ended_interrupt)
                 && !report.ended_on_wait
                 && worker.adapter.codex_parkable()
+                && worker.adapter.claude_unkept().is_none()
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
             {

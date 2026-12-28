@@ -129,32 +129,51 @@ fn timestamp(time: i64) -> Option<String> {
     Some(DateTime::<Utc>::from_timestamp(time, 0)?.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
-impl Lease {
-    pub(super) fn record_window(&self, reg: &mut Registry, event: &Value, now: i64) {
-        let Some(entry) = reg.entries.get_mut(&self.login).filter(|e| self.matches(e)) else {
-            return;
-        };
+impl Entry {
+    /// Keep a login's own reading. The caller has checked that it is current.
+    /// The event never decides whose login it describes.
+    pub(super) fn keep_window(
+        &mut self,
+        event: &Value,
+        subscription: Option<&str>,
+        attempt: Option<&str>,
+        now: i64,
+    ) -> Option<(&'static str, Value)> {
         if let Some(plan) = plan_name(&event["plan_type"]) {
-            entry.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
+            self.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
         }
         let field = match event["window_minutes"].as_u64() {
             Some(300) => "five_hour",
             Some(10080) => "weekly",
             None if event["scope"] == "model" => "model_weekly",
-            _ => return,
+            _ => return None,
         };
-        let Some(mut row) = window(event, self.subscription.as_deref(), now) else {
-            return;
-        };
-        let Some(reported) = timestamp(now) else {
-            return;
-        };
-        row["reported_at"] = json!(reported);
-        if self.subscription.is_some() && self.attempt.is_some() {
-            row["attempt_id"] = json!(self.attempt);
+        let mut row = window(event, subscription, now)?;
+        row["reported_at"] = json!(timestamp(now)?);
+        if subscription.is_some()
+            && let Some(attempt) = attempt
+        {
+            row["attempt_id"] = json!(attempt);
         }
-        entry.state.windows.insert(field.into(), row.clone());
-        entry.state.projections.remove(field);
+        self.state.windows.insert(field.into(), row.clone());
+        self.state.projections.remove(field);
+        Some((field, row))
+    }
+}
+
+impl Lease {
+    pub(super) fn record_window(&self, reg: &mut Registry, event: &Value, now: i64) {
+        let Some(entry) = reg.entries.get_mut(&self.login).filter(|e| self.matches(e)) else {
+            return;
+        };
+        let Some((field, row)) = entry.keep_window(
+            event,
+            self.subscription.as_deref(),
+            self.attempt.as_deref(),
+            now,
+        ) else {
+            return;
+        };
         if let Some(id) = &self.subscription
             && let Some(binding) = reg.profiles.get(&self.profile)
             && let Some(profile) = reg
