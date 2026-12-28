@@ -41,10 +41,20 @@ impl Store {
 
 #[tokio::test(start_paused = true)]
 async fn unavailable_then_lost_reply_retry_after_one_second_with_matching_content() -> Result<()> {
+    check_retry(Delivery::default(), Duration::from_secs(1)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_delay_applies_to_each_upload_retry() -> Result<()> {
+    let delivery = Delivery::with_retry_ms(37_u32.try_into()?);
+    check_retry(delivery, Duration::from_millis(37)).await
+}
+
+async fn check_retry(delivery: Delivery, expected: Duration) -> Result<()> {
     let dir = tempdir()?;
     let db = Arc::new(Mutex::new(Store::default()));
     let out = db.clone();
-    let stream = Delivery::default().start(dir.path(), "retry", move |upload| {
+    let stream = delivery.start(dir.path(), "retry", move |upload| {
         let db = out.clone();
         async move {
             let mut db = db.lock().unwrap();
@@ -67,7 +77,7 @@ async fn unavailable_then_lost_reply_retry_after_one_second_with_matching_conten
     for pair in db.calls.windows(2) {
         assert_eq!(pair[0].0, pair[1].0);
         let delay = pair[1].1 - pair[0].1;
-        assert!((Duration::from_secs(1)..=Duration::from_millis(1002)).contains(&delay));
+        assert!((expected..=expected + Duration::from_millis(2)).contains(&delay));
     }
     Ok(())
 }

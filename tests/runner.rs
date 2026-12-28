@@ -8,12 +8,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use runner_rust::{delivery::Delivery, state::Config};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::{process::Command, time::timeout};
@@ -28,7 +29,7 @@ struct Data {
     completed: Vec<String>,
     acks: Vec<String>,
     renewals: usize,
-    failures: usize,
+    retry_posts: Vec<Instant>,
     updates: usize,
     active: usize,
     peak: usize,
@@ -148,9 +149,11 @@ async fn route(
                 }
             }
             let count = rows.len();
-            if *id == "retry" && hub.failures == 0 {
-                hub.failures += 1;
-                return bad(StatusCode::BAD_GATEWAY, "answer_lost");
+            if *id == "retry" {
+                hub.retry_posts.push(Instant::now());
+                if hub.retry_posts.len() == 1 {
+                    return bad(StatusCode::BAD_GATEWAY, "answer_lost");
+                }
             }
             json!({"ack_seq":count})
         }
@@ -288,12 +291,56 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
     fixture.run(true).await?;
     let h = fixture.hub.lock().unwrap();
     assert_eq!(h.saved.len(), 4);
-    assert_eq!(h.failures, 1);
+    assert!(h.retry_posts.len() >= 2);
+    assert!(h.retry_posts[1] - h.retry_posts[0] >= Duration::from_secs(1));
     assert!(h.peak >= 2);
     for body in h.saved.values() {
         assert_eq!(body["outcome"], "completed");
         assert_eq!(body["text"], "Synthetic reply");
     }
+    Ok(())
+}
+
+#[test]
+fn upload_retry_config_defaults_and_rejects_invalid_values() -> Result<()> {
+    let mut row = json!({"synthetic":true,"url":"http://127.0.0.1:4000"});
+    let config: Config = serde_json::from_value(row.clone())?;
+    assert_eq!(config.upload_retry_ms.get(), 1000);
+    for value in [1, u32::MAX] {
+        row["upload_retry_ms"] = json!(value);
+        let config: Config = serde_json::from_value(row.clone())?;
+        assert_eq!(config.upload_retry_ms.get(), value);
+    }
+    for value in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("37"),
+        json!(null),
+        json!(4_294_967_296_u64),
+    ] {
+        row["upload_retry_ms"] = value;
+        assert!(serde_json::from_value::<Config>(row.clone()).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_upload_retry_reaches_startup_recovery() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    config.upload_retry_ms = 1600_u32.try_into()?;
+    config.save()?;
+    let stream =
+        Delivery::default().start(config.store()?.0, "retry", |_| std::future::pending())?;
+    stream.append("status", json!({"waiting":""})).await?;
+    stream.abort().await;
+
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.events["retry"].len(), 1);
+    assert_eq!(h.retry_posts.len(), 2);
+    assert!(h.retry_posts[1] - h.retry_posts[0] >= Duration::from_millis(1600));
     Ok(())
 }
 

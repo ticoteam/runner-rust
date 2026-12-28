@@ -206,7 +206,7 @@ impl Engine {
             store,
             accounts: Accounts::new(config)?,
             integrations,
-            delivery: Delivery::default(),
+            delivery: Delivery::with_retry_ms(config.upload_retry_ms),
             keeper: Arc::default(),
         })
     }

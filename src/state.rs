@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::Write,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -46,6 +47,8 @@ pub struct Config {
     pub url: String,
     #[serde(default = "capacity")]
     pub capacity: usize,
+    #[serde(default = "crate::delivery::default_upload_retry_ms")]
+    pub upload_retry_ms: NonZeroU32,
     #[serde(default)]
     pub screen: bool,
     #[serde(default)]
@@ -186,7 +189,11 @@ pub fn session(attempt: &Value, config: &Value) -> String {
         config["runtime"],
         config["model"],
         config["profile"],
-        config["source"],config["subscription"],attempt["subscriptions"],config["reasoning_effort"],config["synthetic_case"],
+        config["source"],
+        config["subscription"],
+        attempt["subscriptions"],
+        config["reasoning_effort"],
+        config["synthetic_case"],
         attempt["principal"]
     ]);
     format!("{:x}", Sha256::digest(scope.to_string()))

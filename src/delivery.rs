@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::{Future, pending};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,12 +67,31 @@ impl fmt::Display for LeaseLost {
 
 impl std::error::Error for LeaseLost {}
 
-#[derive(Clone, Default)]
+pub(crate) fn default_upload_retry_ms() -> NonZeroU32 {
+    NonZeroU32::new(1000).unwrap()
+}
+
+#[derive(Clone)]
 pub struct Delivery {
     meter: Meter,
+    retry_delay: Duration,
+}
+
+impl Default for Delivery {
+    fn default() -> Self {
+        Self::with_retry_ms(default_upload_retry_ms())
+    }
 }
 
 impl Delivery {
+    /// Fixed delay between retryable event upload failures and their next attempt.
+    pub fn with_retry_ms(ms: NonZeroU32) -> Self {
+        Self {
+            meter: Meter::default(),
+            retry_delay: Duration::from_millis(ms.get().into()),
+        }
+    }
+
     /// Only for the comparative workload in examples/pace.rs.
     #[doc(hidden)]
     pub fn benchmark_fixed() -> Self {
@@ -132,6 +152,7 @@ impl Delivery {
             journal,
             attempt: attempt.to_owned(),
             meter: self.meter.clone(),
+            retry_delay: self.retry_delay,
             lost: lost.clone(),
         };
         let (stop, stopped) = oneshot::channel();
@@ -288,6 +309,7 @@ struct Pump {
     journal: Journal,
     attempt: String,
     meter: Meter,
+    retry_delay: Duration,
     lost: Arc<AtomicBool>,
 }
 
@@ -413,7 +435,7 @@ impl Pump {
                 Err(_) => {
                     tokio::select! {
                         _ = &mut stop => return Ok(ack),
-                        _ = sleep(Duration::from_secs(1)) => {}
+                        _ = sleep(self.retry_delay) => {}
                     }
                 }
                 Ok(Receipt::Refused) => bail!("hub refused event stream"),
