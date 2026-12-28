@@ -1,1 +1,1 @@
-Check independent SQLite read-only observation and retry behavior on ARM.
+Retest concurrent SQLite visibility after keeping supervisor connection open.

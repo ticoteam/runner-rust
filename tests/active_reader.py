@@ -58,6 +58,16 @@ def compare_journals():
             c.commit()
             probe(mode + "-open", folder)
         probe(mode + "-closed", folder)
+        # A cleanly closed database from another SQLite build may have no
+        # sidecars. Copy only the empty synthetic main file after checkpoint.
+        if mode == "wal":
+            isolated = Path("checkpoint-only")
+            isolated.mkdir()
+            with contextlib.closing(sqlite3.connect(folder / "runner.sqlite")) as c:
+                busy, count, copied = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                assert busy == 0 and count == copied
+            (isolated / "runner.sqlite").write_bytes((folder / "runner.sqlite").read_bytes())
+            probe("wal-checkpoint-only", isolated)
 
 
 def check(count, **phases):
