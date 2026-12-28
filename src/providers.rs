@@ -14,7 +14,7 @@ mod routing;
 mod tools;
 
 pub(crate) use claude::ClaudeStderr;
-pub(crate) use codex::{CodexPlan, ResumeFailure};
+pub(crate) use codex::{CodexPark, CodexPlan, ResumeFailure};
 pub use failure::{failure, is_limit};
 pub use models::{claude as claude_models, listed_models};
 pub(crate) use pi::pi_gateway;

@@ -113,7 +113,7 @@ impl Clock {
 
 pub(super) struct Pending {
     pub row: Row,
-    written: Instant,
+    pub(super) written: Instant,
     bytes: usize,
 }
 

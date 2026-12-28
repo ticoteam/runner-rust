@@ -1,0 +1,50 @@
+# Codex goal turns and commands on a parked process
+
+Assignment 161 compared what happens to a Codex app server between attempts with the pinned [Codex host](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs). The source review was under way at 18:15 UTC on 2026-12-28 and the code, tests and this page were written by 18:28 UTC. The exact start, token usage and cost are unknown. Nothing was built, formatted, linted or run locally. All results await GitHub-hosted CI.
+
+## Gap
+
+Codex starts another turn by itself while a thread's goal is active. The runner waits two seconds for one before it ends an attempt. A turn that started later was read by the parked reader and dropped, so it kept spending with nobody receiving it. Its completion could also end the next attempt. Separately, a command that Codex never reported as complete held the kept process for up to four hours.
+
+## Behavior
+
+The state is in [park.rs](../src/providers/codex/park.rs). It is lent to the pipe while the process is parked and returned to the adapter on reuse.
+
+- A turn that starts on a thread with an active goal gets `thread/goal/set` with status `paused`, then `turn/interrupt` for that exact turn. The interrupt goes out when the pause is answered, refused or five seconds old. This covers a start left unread in the pipe before parking and one that arrives later. See the pinned [turn/started branch](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L1431-L1477), [stop](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L2044-L2090) and [park](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L2782-L2813).
+- Goal status comes from Codex notifications and from successful goal controls. A repeated start, an ended turn, a subagent's turn and a thread without an active goal cause no write.
+- The next attempt waits until the pause is settled and the interrupt is written. It does not wait for the interrupt's answer. A closed pipe, a partial write or a wait of 15 seconds makes the process unfit for reuse.
+- Every main-thread turn started while parked is recorded as ended. Its late frames cannot name or finish the next attempt's turn. Requests sent while parked have string ids, so a late answer cannot match a numeric adapter request.
+- At parking, and when a parked turn completes, commands of ended turns are compared with `thread/backgroundTerminals/list`. All pages share ten seconds. A command whose named process is not live stops holding the kept process. A command without a named process is released only when every live terminal belongs to another command. A failed list changes nothing. See the pinned [comparison](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L1964-L2042).
+- A process whose last prompt was `/compact` is not kept. Running, interrupting and retrying turns are still refused. See the pinned [release gates](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L782-L857).
+
+## Managed handoff
+
+The keeper takes the candidate under the pool lock, then releases the lock before requesting the pipe. The idle task drains available records and keeps ownership while a pause or interrupt is outstanding. A one-shot channel wakes that task even if no process output is arriving. A failed handoff ends the old writer before any cold replacement can open its thread.
+
+## Evidence map
+
+The rewrite tests are in [codex_park.rs](../tests/codex_park.rs). All pinned names are in hosts/codex.rs unless noted.
+
+| Rewrite test | Pinned test | Scope |
+| --- | --- | --- |
+| `a_goal_turn_buffered_before_parking_is_paused_then_interrupted_once` | `a_goal_turn_started_as_the_app_server_is_parked_is_paused_and_interrupted` | Goal state from a notification or a control answer. Repeated start and a turn after the pause. |
+| `a_goal_turn_started_while_kept_is_interrupted_even_when_its_pause_fails` | `a_goal_turn_codex_starts_while_the_app_server_is_kept_is_paused_and_interrupted` | Refused and unanswered pauses, and a second goal turn. |
+| `ended_child_and_goalless_turns_are_left_alone_while_kept` | None. Follows the pinned `turn/started` branch. | Paused, complete, cleared and absent goals, a subagent, another thread and an ended turn. |
+| `takeover_waits_for_the_goal_pause_and_the_stopped_turn_cannot_end_the_next` | `the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed` | Write order on one pipe, then late frames around the new turn's id. |
+| `an_unanswered_pause_bounds_takeover_and_a_broken_pipe_refuses_it` | None. Follows the pinned `take_kept` wait. | An unread start at takeover, process exit and a partial write. |
+| `only_commands_with_a_live_terminal_hold_the_kept_process` | `a_command_in_a_live_background_terminal_still_holds_the_process`, `a_kept_app_server_whose_commands_ended_goes_idle_after_its_turn` | Paging, a repeated cursor, unnamed processes and a recheck at the next park. Covers the hold, not the uploaded event. |
+| `a_failed_or_late_terminal_list_keeps_its_commands_running` | None. Follows the pinned `settle_commands` failure branch. | Refusal, missing data and a ten second timeout. |
+| `commands_of_failed_and_parked_turns_are_checked_after_those_turns_end` | `a_command_of_a_turn_an_error_ended_does_not_outlive_the_retry` | The command is released when the retry parks. The pin ends it before the retry. |
+| `an_earlier_subagent_command_holds_the_process_past_an_interrupted_turn` | `an_earlier_turns_subagent_tool_still_holds_the_process_after_a_later_turn_is_interrupted`, `fv_trace_an_interrupted_turn_is_parked_once_it_ends` (hosts/codex/tests/fv_trace.rs) | Phase gate and activity across two parks. |
+| `compact_and_stalled_processes_are_refused_until_an_ordinary_turn_ends` | `an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept` | The compact half only. `refused_handoffs_leave_the_parked_generation_intact` in [kept_sessions.rs](../tests/kept_sessions.rs) covers a lost lease. |
+| `managed_attempt_reuses_the_process_after_its_parked_goal_turn_is_stopped` | `the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed` | Shipped command against a loopback hub, with warm reuse confirmed. |
+| `managed_compact_command_is_followed_by_a_fresh_process` | `an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept` | Shipped command. The compact half only. |
+
+## Limitations
+
+- The pin reports an exited command as an `interrupted` tool event before the attempt ends. Here the check happens after the attempt, so it only releases the process and no event is uploaded. `a_settled_turns_end_goes_to_its_own_attempt_not_the_next` therefore has no equivalent.
+- The pin waits up to 15 seconds for an acknowledged interrupt to finish. The shared driver here allows two seconds and then retires the process.
+- A goal start that the operating system has not yet delivered at takeover can still be read by the next attempt. The pipe is drained first, which narrows that race without removing it.
+- The compact gate looks at the last prompt. The pin remembers `/compact` for the life of the process, so input carried into a second turn after `/compact` can keep a process here that the pin would retire.
+- A goal paused while parked stays paused until a new goal revision or control sets it active, as in the pin.
+- The fixtures imitate the app server protocol. No real Codex process, account, installation or release was used.

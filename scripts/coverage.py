@@ -2378,6 +2378,27 @@ supplement("turn_limits", "tests/turn_limits", "managed_failure_reports_its_reco
 supplement("turn_limits", "tests/turn_limits", "managed_memory_kill_is_not_a_quota_fallback",
        "a_kill_at_the_limit_is_read_from_the_cgroup")
 
+relate("hosts/codex", "tests/codex_park", "a_goal_turn_buffered_before_parking_is_paused_then_interrupted_once",
+       "a_goal_turn_started_as_the_app_server_is_parked_is_paused_and_interrupted")
+relate("hosts/codex", "tests/codex_park", "a_goal_turn_started_while_kept_is_interrupted_even_when_its_pause_fails",
+       "a_goal_turn_codex_starts_while_the_app_server_is_kept_is_paused_and_interrupted")
+relate("hosts/codex", "tests/codex_park", "takeover_waits_for_the_goal_pause_and_the_stopped_turn_cannot_end_the_next",
+       "the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed")
+relate("hosts/codex", "tests/codex_park", "only_commands_with_a_live_terminal_hold_the_kept_process",
+       "a_command_in_a_live_background_terminal_still_holds_the_process")
+supplement("hosts/codex", "tests/codex_park", "only_commands_with_a_live_terminal_hold_the_kept_process",
+       "a_kept_app_server_whose_commands_ended_goes_idle_after_its_turn")
+relate("hosts/codex", "tests/codex_park", "commands_of_failed_and_parked_turns_are_checked_after_those_turns_end",
+       "a_command_of_a_turn_an_error_ended_does_not_outlive_the_retry")
+relate("hosts/codex", "tests/codex_park", "an_earlier_subagent_command_holds_the_process_past_an_interrupted_turn",
+       "an_earlier_turns_subagent_tool_still_holds_the_process_after_a_later_turn_is_interrupted")
+supplement("hosts/codex", "tests/codex_park", "compact_and_stalled_processes_are_refused_until_an_ordinary_turn_ends",
+       "an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept")
+supplement("hosts/codex", "tests/codex_park", "managed_attempt_reuses_the_process_after_its_parked_goal_turn_is_stopped",
+       "the_next_attempt_takes_a_kept_app_server_only_after_its_goal_pause_has_landed")
+supplement("hosts/codex", "tests/codex_park", "managed_compact_command_is_followed_by_a_fresh_process",
+       "an_app_server_given_a_compact_or_whose_lease_was_lost_is_not_kept")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

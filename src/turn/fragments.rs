@@ -56,6 +56,11 @@ impl Worker {
         report: &mut Report,
         control: &mut watch::Receiver<Control>,
     ) -> Vec<Effect> {
+        // The first output has no earlier upload to hide the gather delay.
+        // Publish it before borrowing another frame from the child.
+        if !report.output_seen {
+            return batch;
+        }
         let [first] = batch.as_slice() else {
             return batch;
         };

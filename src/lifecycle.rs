@@ -161,15 +161,17 @@ impl<T: KeptSession> Keeper<T> {
     }
 
     /// Check the deadline here too, including while heartbeat delivery stalls.
-    pub fn resume(&mut self, lane: &str) -> Option<T> {
+    pub(crate) fn take_usable(&mut self, lane: &str) -> Option<T> {
         let mut entry = self.entries.remove(lane)?;
-        if !entry.usable(Instant::now()) {
-            return None;
-        }
-        entry.child.resume_output();
+        entry.usable(Instant::now()).then_some(entry.child)
+    }
+
+    pub fn resume(&mut self, lane: &str) -> Option<T> {
+        let mut child = self.take_usable(lane)?;
+        child.resume_output();
         // The idle reader may have retired the session or borrowed stdin
         // for a reply since the first probe. Only hand off an intact pair.
-        entry.child.alive().then_some(entry.child)
+        child.alive().then_some(child)
     }
 
     pub fn prune(&mut self) {

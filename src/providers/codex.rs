@@ -3,8 +3,10 @@ use super::*;
 mod failures;
 #[cfg(test)]
 mod frames;
+mod park;
 mod retry;
 mod windows;
+pub(crate) use park::CodexPark;
 pub(crate) use windows::CodexPlan;
 
 #[derive(Default)]
@@ -14,6 +16,7 @@ pub(super) struct Session {
     children: HashMap<String, Option<String>>,
     pub(super) ended: HashSet<String>,
     retries: retry::Retries,
+    park: CodexPark,
     tokens: Option<[u64; 3]>,
     limits: CodexPlan,
     delivered: Vec<Value>,
@@ -332,6 +335,16 @@ impl Adapter {
         {
             self.turn.accepted_steers.push(mid);
         }
+        if msg["error"].is_null()
+            && let Some(thread) = self.thread.as_deref()
+        {
+            let status = match method {
+                "thread/goal/set" => msg["result"]["goal"]["status"].clone(),
+                "thread/goal/clear" => json!("cleared"),
+                _ => Value::Null,
+            };
+            self.codex.park.goal(thread, &status);
+        }
         if matches!(method, "thread/goal/set" | "thread/goal/clear")
             && self.turn.interrupt.is_some()
         {
@@ -488,6 +501,8 @@ impl Adapter {
         }
         let tid = p["threadId"].as_str();
         let turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
+        // The keeper needs these facts even from frames this turn ignores.
+        self.codex.park.observe(method, p);
         if self.codex_setting_roots() && method != "account/rateLimits/updated" {
             return;
         }

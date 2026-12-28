@@ -75,6 +75,7 @@ pub(crate) fn default_upload_retry_ms() -> NonZeroU32 {
 pub struct Delivery {
     meter: Meter,
     retry_delay: Duration,
+    sample_pi: bool,
 }
 
 impl Default for Delivery {
@@ -89,7 +90,13 @@ impl Delivery {
         Self {
             meter: Meter::default(),
             retry_delay: Duration::from_millis(ms.get().into()),
+            sample_pi: false,
         }
+    }
+
+    pub(crate) fn sample_pi(mut self, enabled: bool) -> Self {
+        self.sample_pi = enabled;
+        self
     }
 
     /// Only for the comparative workload in examples/pace.rs.
@@ -151,6 +158,7 @@ impl Delivery {
             attempt: attempt.to_owned(),
             meter: self.meter.clone(),
             retry_delay: self.retry_delay,
+            sample_pi: self.sample_pi,
             lost: lost.clone(),
         };
         let (stop, stopped) = oneshot::channel();
@@ -308,6 +316,7 @@ struct Pump {
     attempt: String,
     meter: Meter,
     retry_delay: Duration,
+    sample_pi: bool,
     lost: Arc<AtomicBool>,
 }
 
@@ -422,6 +431,9 @@ impl Pump {
                 key,
                 events,
             };
+            // Correlate only numbered fixture rows with the hosted Python
+            // workload. Emit after HTTP so logging is outside the measured send.
+            let wall = self.sample_pi.then(std::time::SystemTime::now);
             let start = Instant::now();
             let result = tokio::select! {
                 biased;
@@ -429,6 +441,28 @@ impl Pump {
                 result = post(upload) => result,
             };
             self.meter.sample(start.elapsed());
+            if let Some(wall) = wall
+                && let Ok(stamp) = wall.duration_since(std::time::UNIX_EPOCH)
+                && let Some(job) = self
+                    .attempt
+                    .strip_prefix("job")
+                    .and_then(|id| id.parse::<u32>().ok())
+            {
+                let ages: Vec<_> = queue
+                    .iter()
+                    .take_while(|p| p.row.seq <= range.last)
+                    .filter(|p| p.row.kind == "delta")
+                    .map(|p| {
+                        (
+                            p.row.seq,
+                            start.saturating_duration_since(p.written).as_nanos(),
+                        )
+                    })
+                    .collect();
+                if !ages.is_empty() {
+                    println!("PACE {}", serde_json::json!([job, stamp.as_nanos(), ages]));
+                }
+            }
             match result {
                 Err(_) => {
                     tokio::select! {

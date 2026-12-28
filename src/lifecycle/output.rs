@@ -1,6 +1,6 @@
 //! Keep draining the same buffered pipe across turn boundaries. A pending
 //! read belongs to Lines, so cancelling the idle poll preserves a split line.
-use crate::providers::{Adapter, CodexPlan};
+use crate::providers::{Adapter, CodexPark, CodexPlan};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -20,7 +20,7 @@ use tokio::{
 const REPLY_WAIT: Duration = Duration::from_secs(5);
 
 enum Activity {
-    Codex(HashSet<String>, CodexPlan),
+    Codex(HashSet<String>, CodexPlan, Box<CodexPark>),
     Acp(HashSet<String>),
     Claude,
     Pi,
@@ -30,7 +30,7 @@ enum Activity {
 impl Activity {
     fn busy(&self) -> bool {
         match self {
-            Self::Codex(open, _) | Self::Acp(open) => !open.is_empty(),
+            Self::Codex(open, ..) | Self::Acp(open) => !open.is_empty(),
             Self::Claude | Self::Pi | Self::Quiet => false,
         }
     }
@@ -56,7 +56,7 @@ impl Activity {
             return;
         }
         match self {
-            Self::Codex(open, _) => {
+            Self::Codex(open, ..) => {
                 let starting = match frame["method"].as_str() {
                     Some("item/started") => true,
                     Some("item/completed") => false,
@@ -129,9 +129,14 @@ impl Activity {
                 _ => Action::Ignore,
             };
         }
+        if let Self::Codex(open, _, park) = self {
+            for completed in park.receive(&frame) {
+                open.remove(&completed);
+            }
+        }
         let id = &frame["id"];
         if id.is_null() {
-            if let Self::Codex(_, updates) = self
+            if let Self::Codex(_, updates, _) = self
                 && frame["method"] == "account/rateLimits/updated"
             {
                 updates.observe(&frame["params"]["rateLimits"]);
@@ -220,10 +225,27 @@ enum Step<W> {
 }
 
 impl<R: AsyncBufRead + Unpin, W> Pipe<R, W> {
-    fn poll_idle(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Step<W>> {
-        let action = match std::task::ready!(self.lines.poll_record(cx)) {
-            Ok(Some(line)) => self.activity.parked(&line),
-            _ => Action::Retire,
+    fn poll_idle(&mut self, cx: &mut std::task::Context<'_>, reclaim: bool) -> Poll<Step<W>> {
+        let mut stopping = false;
+        if let Activity::Codex(_, _, park) = &mut self.activity {
+            if reclaim {
+                park.drop_checks();
+            }
+            if let Poll::Ready(frame) = park.poll_write(cx) {
+                return Poll::Ready(match self.input.take() {
+                    Some(input) => Step::Write(input, frame),
+                    None => Step::Stop,
+                });
+            }
+            stopping = park.stopping();
+        }
+        let action = match self.lines.poll_record(cx) {
+            Poll::Ready(Ok(Some(line))) => self.activity.parked(&line),
+            Poll::Ready(_) => Action::Retire,
+            // Return the open pair only after all buffered frames are read
+            // and no goal pause or interrupt still owns the writer.
+            Poll::Pending if reclaim && !stopping => return Poll::Ready(Step::Stop),
+            Poll::Pending => return Poll::Pending,
         };
         Poll::Ready(match action {
             Action::Ignore => Step::Read,
@@ -242,6 +264,7 @@ impl<R: AsyncBufRead + Unpin, W> Pipe<R, W> {
 struct Idle<R, W> {
     pipe: Arc<Mutex<Option<Pipe<R, W>>>>,
     task: JoinHandle<()>,
+    reclaim: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl<R, W> Drop for Idle<R, W> {
@@ -279,7 +302,7 @@ where
 
     fn from_records(lines: Records<R>, runtime: &str, input: W) -> Self {
         let activity = match runtime {
-            "codex" => Activity::Codex(HashSet::new(), CodexPlan::default()),
+            "codex" => Activity::Codex(HashSet::new(), CodexPlan::default(), Box::default()),
             "antigravity" | "agy" => Activity::Acp(HashSet::new()),
             "claude" | "claude-code" => Activity::Claude,
             "pi" => Activity::Pi,
@@ -336,20 +359,51 @@ where
         Ok(line)
     }
 
+    pub fn park_with_adapter(&mut self, adapter: &mut Adapter) {
+        if let Some(pipe) = &mut self.active
+            && let Activity::Codex(_, _, park) = &mut pipe.activity
+        {
+            **park = adapter.park_codex();
+        }
+        self.park();
+    }
+
+    /// Request a transfer from the reader itself. A caller waiting for a
+    /// reply never holds the keeper mutex. A stalled pipe is retired.
+    pub async fn settle_codex(&mut self, adapter: &mut Adapter) -> bool {
+        let Some(idle) = self.idle.as_mut() else {
+            return self.open();
+        };
+        if let Some(tx) = idle.reclaim.take() {
+            let _ = tx.send(());
+        }
+        let returned = matches!(timeout(REPLY_WAIT * 3, &mut idle.task).await, Ok(Ok(())));
+        self.resume_with_adapter(adapter);
+        if !returned {
+            self.close_input();
+        }
+        self.open()
+    }
+
     pub fn park(&mut self) {
         let Some(active) = self.active.take() else {
             return;
         };
         let pipe = Arc::new(Mutex::new(Some(active)));
         let reader = pipe.clone();
+        let (reclaim, mut requested) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
+            let mut returning = false;
             loop {
                 // Hold the lock for a single nonblocking poll. It is never
                 // held while awaiting a newline, a wakeup or the next turn.
                 let step = poll_fn(|cx| {
+                    if !returning && Pin::new(&mut requested).poll(cx).is_ready() {
+                        returning = true;
+                    }
                     let mut slot = reader.lock().unwrap();
                     match slot.as_mut() {
-                        Some(pipe) => pipe.poll_idle(cx),
+                        Some(pipe) => pipe.poll_idle(cx, returning),
                         None => Poll::Ready(Step::Stop),
                     }
                 })
@@ -376,7 +430,11 @@ where
                 tokio::task::yield_now().await;
             }
         });
-        self.idle = Some(Idle { pipe, task });
+        self.idle = Some(Idle {
+            pipe,
+            task,
+            reclaim: Some(reclaim),
+        });
     }
 
     /// Reclaim the pipe synchronously before the next prompt can be sent.
@@ -392,8 +450,13 @@ where
     pub(crate) fn resume_with_adapter(&mut self, adapter: &mut Adapter) {
         self.resume();
         if let Some(pipe) = &mut self.active
-            && let Activity::Codex(_, updates) = &mut pipe.activity
+            && let Activity::Codex(_, updates, park) = &mut pipe.activity
         {
+            if park.stopping() {
+                pipe.input.take();
+            }
+            park.drop_checks();
+            adapter.resume_codex(*std::mem::take(park));
             adapter.absorb_parked_limits(std::mem::take(updates));
         }
     }

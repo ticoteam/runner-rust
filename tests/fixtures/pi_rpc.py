@@ -82,6 +82,16 @@ def main():
             send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "Synthetic "})
             continue
         answer = "Synthetic reply"
+        if "fixture-paced-2000" in frame["message"]:
+            import time
+            base = time.monotonic_ns()
+            for n in range(2000):
+                wait = base + n * 10_000_000 - time.monotonic_ns()
+                if wait > 0:
+                    time.sleep(wait / 1e9)
+                late = time.monotonic_ns() - base - n * 10_000_000
+                marker = f"{n}:{late}:{time.time_ns()}|"
+                send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": marker})
         if "fixture-effort" in frame["message"]:
             answer = f"Synthetic effort {level}"
         if "fixture-history-count" in frame["message"]:

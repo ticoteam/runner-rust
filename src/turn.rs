@@ -151,7 +151,7 @@ impl KeptSession for Worker {
         self.output.busy()
     }
     fn park_output(&mut self) {
-        self.output.park();
+        self.output.park_with_adapter(&mut self.adapter);
     }
     fn resume_output(&mut self) {
         self.output.resume_with_adapter(&mut self.adapter);
@@ -651,7 +651,10 @@ impl Engine {
             store,
             accounts: Accounts::open(config)?,
             integrations,
-            delivery: Delivery::with_retry_ms(config.upload_retry_ms),
+            delivery: Delivery::with_retry_ms(config.upload_retry_ms).sample_pi(
+                config.integrations["python_pi_fixture"] == true
+                    && config.integrations["measure_delivery"] == true,
+            ),
             keeper: Arc::new(Mutex::new(Keeper::with_capacity(config.capacity))),
         })
     }
@@ -1308,14 +1311,42 @@ impl Engine {
                 relay.environment().contains_key("TICOAI_GATEWAY_URL"),
             )?;
             let folder = paths.folder.as_path();
-            let mut warm = if keep {
-                self.keeper.lock().unwrap().resume(&key)
-            } else {
-                None
-            };
-            let mut reused = false;
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
             let codex = runtime == "codex";
+            let mut warm = if !keep {
+                None
+            } else if codex {
+                let candidate = self.keeper.lock().unwrap().take_usable(&key);
+                if let Some(mut previous) = candidate {
+                    let ready = tokio::select! {
+                        biased;
+                        _ = control.wait_for(|v| *v != Control::Run) => false,
+                        ready = previous.output.settle_codex(&mut previous.adapter) => ready,
+                    };
+                    if ready && previous.alive() {
+                        previous.stderr.new_turn();
+                        Some(previous)
+                    } else {
+                        // Do not open the same transcript until the old writer is gone.
+                        if previous.child.try_wait()?.is_none() {
+                            previous.child.kill().await?;
+                        }
+                        if *control.borrow() != Control::Run {
+                            if first && !acknowledged {
+                                stream.abort().await;
+                                return self.unstarted(id, &control, held.is_some()).await;
+                            }
+                            break;
+                        }
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                self.keeper.lock().unwrap().resume(&key)
+            };
+            let mut reused = false;
             let cut = self.synthetic_faults && codex;
             if cut
                 && settings["synthetic_case"] == "exit-while-parked"
@@ -1761,7 +1792,7 @@ impl Engine {
             if !lost
                 && keep
                 && (report.outcome == "completed" || ended_interrupt)
-                && !worker.adapter.codex_retry_pending()
+                && worker.adapter.codex_parkable()
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
             {

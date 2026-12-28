@@ -91,7 +91,7 @@ impl Machine {
     }
 
     fn limits(&self) -> Result<Limits> {
-        Limits::open(&Config::open(&self.write("http://127.0.0.1:9")?)?)
+        Limits::open(&Config::open(&self.write("http://127.0.0.1:39009")?)?)
     }
 
     fn with(&self, changes: &[(&str, Value)]) -> Result<Limits> {
@@ -99,7 +99,7 @@ impl Machine {
         for (name, value) in changes {
             changed[*name] = value.clone();
         }
-        let copy = Config::open(&self.write("http://127.0.0.1:9")?)?;
+        let copy = Config::open(&self.write("http://127.0.0.1:39009")?)?;
         Limits::open(&Config {
             integrations: json!({"turn_limits":changed}),
             ..copy
@@ -454,7 +454,7 @@ fn only_a_capable_cloud_machine_is_limited() -> Result<()> {
         ["turn limits on: 9.6 GB of memory and 600% CPU per turn"]
     );
     // The absent fixture is the ordinary case for this runner.
-    let absent = Config::open(&machine.write("http://127.0.0.1:9")?)?;
+    let absent = Config::open(&machine.write("http://127.0.0.1:39009")?)?;
     let absent = Limits::open(&Config {
         integrations: Value::Null,
         ..absent

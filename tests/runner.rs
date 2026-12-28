@@ -632,7 +632,7 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
     let fixture = Fixture::new(vec![
         attempt("retry", "codex", "ok"),
         attempt("two", "claude", "ok"),
-        attempt("three", "pi", "ok"),
+        attempt("three", "pi", "pi-fragments"),
         attempt("four", "antigravity", "ok"),
     ])
     .await?;
@@ -647,8 +647,16 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
         .iter()
         .filter(|row| row["kind"] == "delta")
         .collect();
-    assert_eq!(deltas.len(), 1);
-    assert_eq!(deltas[0]["payload"]["text"], "Synthetic reply");
+    assert_eq!(deltas.len(), 2);
+    assert_eq!(deltas[0]["payload"]["text"], "Synthetic ");
+    assert_eq!(deltas[1]["payload"]["text"], "reply");
+    let pi: Vec<_> = h.events["three"]
+        .iter()
+        .filter(|row| row["kind"] == "delta")
+        .map(|row| row["payload"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(pi.first(), Some(&"Syn"));
+    assert_eq!(pi.concat(), "Synthetic reply");
     assert_eq!(
         h.saved["complete:retry"]["last_seq"],
         h.events["retry"].len()
@@ -2647,15 +2655,21 @@ async fn capacity_retries_have_empty_input_and_quota_never_retries() -> Result<(
         let result = &hub.saved["complete:capacity-count"];
         assert_eq!(result["outcome"], outcome, "{case}");
         assert_eq!(result["limited"] == true, outcome == "failed");
-        if outcome == "failed" {
-            assert_eq!(
-                result["failure"]["capacity"],
-                case == "busy-before",
-                "{case}"
-            );
-        } else {
-            assert!(result.get("failure").is_none());
-            assert_eq!(result["text"], "Synthetic reply");
+        // A bare serverOverloaded code has no HTTP classification. The
+        // retry count above distinguishes it from a structured quota hold.
+        match case {
+            "limit" => assert_eq!(
+                result["failure"],
+                json!({"kind":"usage_limit","code":"api_error_429","retryable":null,"capacity":false})
+            ),
+            "busy-before" => {
+                assert!(result.get("failure").is_none());
+                assert_eq!(result["text"], "Selected model is at capacity.");
+            }
+            _ => {
+                assert!(result.get("failure").is_none());
+                assert_eq!(result["text"], "Synthetic reply");
+            }
         }
     }
     Ok(())

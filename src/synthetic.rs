@@ -42,6 +42,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut primed_voice = false;
     let mut compacted = false;
     let mut pause_first = case == "hang-first";
+    let mut parked_goal = None;
     let mut followup: Option<String> = None;
     let mut unread = None;
     let mut pending = Value::Null;
@@ -114,6 +115,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"method":"thread/started","params":{"thread":{"id":thread}}}))?;
             }
             ("codex", "thread/goal/set") => {
+                if case == "goal-park" {
+                    anyhow::ensure!(
+                        parked_goal == Some(false)
+                            && p["threadId"] == thread
+                            && p["status"] == "paused"
+                    );
+                    parked_goal = Some(true);
+                }
                 if case == "goal-refused" {
                     send(
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
@@ -131,6 +140,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(answer(json!({})))?;
             }
             ("codex", "turn/start" | "review/start") => {
+                anyhow::ensure!(parked_goal.is_none(), "prompt before goal interruption");
                 if case == "named-assistant" {
                     let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
                     anyhow::ensure!(
@@ -429,6 +439,20 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
                 )?;
+                if case == "goal-park"
+                    && p["input"][0]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Draft the report"))
+                {
+                    parked_goal = Some(false);
+                    turn = Uuid::new_v4().to_string();
+                    send(
+                        json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":{"status":"active"}}}),
+                    )?;
+                    send(
+                        json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
+                    )?;
+                }
                 if case == "exit-after-answer" {
                     return Ok(());
                 }
@@ -466,6 +490,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
             }
             ("codex", "turn/interrupt" | "turn/steer") => {
+                if case == "goal-park" {
+                    anyhow::ensure!(
+                        parked_goal.take() == Some(true)
+                            && method == "turn/interrupt"
+                            && p["threadId"] == thread
+                            && p["turnId"] == turn
+                    );
+                }
                 if matches!(case, "refuse-hold" | "refuse-late") {
                     anyhow::ensure!(method == "turn/steer" && p["clientUserMessageId"] == "m-1");
                     anyhow::ensure!(followup.replace(String::new()).is_none(), "second steer");
@@ -1053,6 +1085,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         std::mem::take(&mut compacted) == input.contains("must compact first"),
                         "unexpected compaction order"
                     );
+                }
+                if case == "pi-fragments" && method == "prompt" {
+                    for delta in ["Syn", "the", "tic ", "reply"] {
+                        send(
+                            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":delta}}),
+                        )?;
+                    }
                 }
                 if case == "side-notes" && method == "prompt" {
                     let prompt = frame["message"].as_str().unwrap_or_default();

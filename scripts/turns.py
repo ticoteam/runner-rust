@@ -11,6 +11,7 @@ import threading
 import time
 
 from idle import Hub, Idle, exited
+from pi_latency import Sample
 
 
 def rss(pid):
@@ -44,6 +45,7 @@ class Turns(Hub):
         self.deferred = set()
         self.completions = set()
         self.events = {}
+        self.sample = Sample() if row["mix"] == "python-paced" else None
         self.owner = None
         self.prompted = set()
         self.acked = set()
@@ -86,7 +88,7 @@ class Turns(Hub):
     def ms(self):
         return (time.monotonic() - self.begin) * 1000
 
-    def exchange(self, path, body):
+    def exchange(self, path, body, received):
         with self.guard:
             if path == "/api/v2/runners/heartbeat":
                 return {"turns_at_once": self.count, "start_places": True}
@@ -105,6 +107,7 @@ class Turns(Hub):
                     "config": {"runtime": runtime, "model": "fixture",
                                "synthetic_case": "measure-prompt" if self.record["mix"] == "pi-held" else "ok"},
                     "message": {"id": key, "from_actor": "human:test", "body": (
+                        "fixture-paced-2000" if self.sample else
                         "hold-for-pi-measurement" if self.record["mix"] == "python-held" else "reply")},
                     "start_reservation_seconds": 30,
                 }}
@@ -136,6 +139,8 @@ class Turns(Hub):
                 return {"lease_seconds": 60}
             elif op == "events":
                 assert key in self.starts
+                if self.sample:
+                    self.sample.accept(key, body, received)
                 for event in body["events"]:
                     assert event["seq"] == len(rows) + 1
                     rows.append(event)
@@ -171,7 +176,7 @@ class Handler(Idle):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.reply(json.dumps(self.server.exchange(self.path, body)).encode())
+        self.reply(json.dumps(self.server.exchange(self.path, body, time.time_ns())).encode())
 
 
 def measure(count, mix):
@@ -184,20 +189,21 @@ def measure(count, mix):
                streams=0, verified=False, exit_code=None, timed_out=False)
     binary = Path("target/release/tico-runner").resolve()
     try:
-        with tempfile.TemporaryDirectory() as root, Turns(count, row) as hub:
+        with tempfile.TemporaryDirectory() as root, Turns(count, row) as hub, tempfile.TemporaryFile() as trace:
             config = Path(root, "runner.json")
             config.write_text(json.dumps(dict(synthetic=True, capacity=count,
-                                              integrations={"python_pi_fixture": mix.startswith("python")},
+                                              integrations={"python_pi_fixture": mix.startswith("python"),
+                                                            "measure_delivery": bool(hub.sample)},
                                               url=f"http://127.0.0.1:{hub.server_port}")))
             hub.begin = time.monotonic()
             with subprocess.Popen([binary, "--config", config, "run", "--once"], cwd=root,
                                   env={"TMPDIR": tempfile.gettempdir()}, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                                  stdout=trace if hub.sample else subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
                 hub.owner = child.pid
                 server = threading.Thread(target=hub.serve_forever, args=(0.02,))
                 server.start()
                 try:
-                    if not exited(child.pid, 30):
+                    if not exited(child.pid, 60 if hub.sample else 30):
                         row["timed_out"] = True
                         child.kill()
                     _, status, usage = os.wait4(child.pid, 0)
@@ -214,6 +220,8 @@ def measure(count, mix):
                     server.join()
             row.update(starts=len(hub.starts), completions=len(hub.completions),
                        events=sum(map(len, hub.events.values())), releases=len(hub.acked))
+            if hub.sample:
+                hub.sample.finish(trace, row)
             deadline = time.monotonic() + 3
             while any(Path(f"/proc/{pid}").exists() for pid in hub.children) and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -245,7 +253,7 @@ if __name__ == "__main__":
         raise SystemExit("Run with assertions on the standard x64 hosted workflow")
     if len(sys.argv) == 3:
         mix, size = sys.argv[1:]
-        assert mix in ("mixed", "pi", "pi-held", "python", "python-held") and size in ("1", "10", "30")
+        assert mix in ("mixed", "pi", "pi-held", "python", "python-held", "python-paced") and size in ("1", "10", "30")
         raise SystemExit(0 if measure(int(size), mix) else 1)
     # Matched comparison. Alternate first provider by load and round.
     failed = False

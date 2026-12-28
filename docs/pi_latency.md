@@ -1,0 +1,17 @@
+# Sustained Pi text with a managed runner
+
+## Why the first fragment differs
+
+The comparison coordinator reported a single [pilot at 6fde18e](https://github.com/ticoteam/runner-rust/actions/runs/52356794215) with 30 independent Python processes. The Rust cases passed in a failed cross-project run. The reported first p95 was 64 ms. All 60,000 fragments reached the hub in 10,017 delta rows across 720 uploads. Their median and p95 from emission to parsed receipt were 528 and 979 ms. Those numbers are from the coordinator's harness and remain separate from this project's measurements.
+
+The [pinned drive loop](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/drive.rs#L954-L965) starts gathering only after the first output. We previously gathered even the first fragment. The corrected [gatherer](../src/turn/fragments.rs) still joins later compatible fragments for up to 50 ms or 16 KiB. At 10 ms spacing the pilot's 5.99 fragments per row are consistent with that window.
+
+The [pinned pacer](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/upload_pace.rs#L139-L148) and [rewrite](../src/delivery/pace.rs) allow a second between successful uploads at 20 or more active streams. The first text and urgent controls can go immediately. A full batch, 64 KiB or one second of row age can also end the wait. Approximately uniform arrivals would spend 500 ms at median and 950 ms at p95 waiting in a one-second window. These are estimates. Neither bound includes time in the provider, journal or HTTP call. The [standard paced benchmark](runtime.md) includes tool pairs and starts with individual durable events, so its rows and uploads differ.
+
+## Hosted attribution check
+
+The [workload workflow](../.github/workflows/workload.yml) runs the release executable with a loopback Python hub and 1, 10 or 30 independent Python Pi fixtures. After a start barrier, each child sends 2,000 numbered markers at 10 ms intervals without tool events. A fixed final message replaces the streamed draft. This separate trial uses real elapsed time, local HTTP and the normal journal. There is no synthetic writer delay. The start barrier differs from the staggered paced benchmark.
+
+Each marker carries its index, lateness against a monotonic schedule and wall timestamp just before encoding. The runner samples monotonic age since journal commit just before invoking the HTTP publisher. Only the explicit Python measurement configuration writes numeric timestamps and sequences to a temporary stdout capture. The hub timestamps parsed requests before taking its lock. All processes use the same host wall clock. Wall-clock correction and clock-read skew can affect the two intervals that cross processes. Recording after the HTTP response adds work between batches.
+
+[Validation](../scripts/pi_latency.py) requires every marker exactly once in order, a separate first row and a matching commit for each received delta. Raw numeric samples belong to the corresponding workflow artifact. The four summary columns per distribution are nearest-rank median, p95, p99 and maximum. Queue time includes pacing and recording the pending upload. Send time includes serialization, transport and HTTP parsing. The precommit phase also includes child scheduling, pipe reads and aggregation. Distributions are evaluated separately so their percentiles need not add. Process usage includes waited children, with maximum individual RSS. Python hub and analysis usage is separate.
