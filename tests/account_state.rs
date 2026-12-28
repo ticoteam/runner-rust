@@ -73,6 +73,7 @@ fn reservation_revision_and_hold_survive_worker_exit() -> Result<()> {
     let old = accounts.choose_at(&plan(3), &hop, 100)?;
     old.try_record_at(&json!({"kind":"tokens","usage":{"input":7}}), 100)?;
     let status = Command::new(std::env::current_exe()?)
+        .stdout(std::process::Stdio::null())
         .args([
             "--exact",
             "reservation_revision_and_hold_survive_worker_exit",

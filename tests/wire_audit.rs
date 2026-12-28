@@ -422,7 +422,18 @@ fn audit(log: &[Exchange], contract: &Contract) -> Result<()> {
         }
     }
     ensure!(renewed, "missing renewal");
-    for id in ["first", "second", "acp", "claude", "pi"] {
+    let usage = &completed["metered"]["usage"];
+    ensure!(
+        usage["input_tokens"] == 64 && usage["cached_tokens"] == 16 && usage["output_tokens"] == 10,
+        "missed or duplicated metered usage"
+    );
+    ensure!(
+        usage["segments"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "missing provider segment"
+    );
+    for id in ["first", "second", "metered", "acp", "claude", "pi"] {
         ensure!(
             completed[id]["outcome"] == "completed" && completed[id]["text"] == "Synthetic reply",
             "missing successful reply for {id}"
@@ -461,6 +472,7 @@ async fn synthetic_turns_match_pinned_server_models() -> Result<()> {
             queue: VecDeque::from([
                 attempt("first", "codex", "limits-then-ok"),
                 attempt("second", "codex", "limits-then-ok"),
+                attempt("metered", "codex", "usage"),
                 attempt("acp", "antigravity", "ok"),
                 attempt("claude", "claude", "ok"),
                 attempt("pi", "pi", "ok"),

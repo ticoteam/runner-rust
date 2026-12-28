@@ -7,6 +7,7 @@ use axum::{
 };
 use runner_rust::{jobs::Jobs, state::Config};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -18,6 +19,8 @@ use tokio::{process::Command, time::timeout};
 #[derive(Default)]
 struct Hub {
     queue: VecDeque<Value>,
+    maintenance: Option<fs::File>,
+    places: Vec<Value>,
     complete: BTreeMap<String, Value>,
     starts: BTreeMap<String, Value>,
     events: BTreeMap<String, Vec<Value>>,
@@ -39,6 +42,17 @@ async fn reply(
                 .then(|| hub.queue.pop_front())
                 .flatten();
             json!({"attempt":row})
+        }
+        ["attempts", "base", "start-place"] => {
+            if body["waiting"] == "pre-start requirements" {
+                hub.maintenance
+                    .take()
+                    .expect("first deferral")
+                    .unlock()
+                    .unwrap();
+            }
+            hub.places.push(body);
+            json!({"reserved":true})
         }
         ["attempts", _, "start-place"] => json!({"reserved":true}),
         ["attempts", id, "started"] => {
@@ -97,13 +111,22 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
             row["worktree"]["path"] = json!("../outside");
             row["config"]["fallback"] = json!({"runtime":"claude","model":"fixture"});
         }
+        if id == "base" {
+            row["start_reservation_seconds"] = json!(30);
+        }
         if id == "unseeded" {
             row["config"]["repo"] = json!("acme/unseeded");
         }
         queue.push_back(row);
     }
+    let key = format!("{:x}", Sha256::digest(b"repository:acme/demo"));
+    let maintenance = fs::OpenOptions::new()
+        .write(true)
+        .open(store.0.join(format!("jobs/locks/{key}.lock")))?;
+    maintenance.try_lock()?;
     let shared = Arc::new(Mutex::new(Hub {
         queue,
+        maintenance: Some(maintenance),
         ..Default::default()
     }));
     let app = Router::new()
@@ -140,6 +163,15 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
     );
     let hub = shared.lock().unwrap();
     assert_eq!(hub.complete.len(), 6);
+    assert_eq!(
+        hub.places,
+        [
+            json!({}),
+            json!({"waiting":"pre-start requirements"}),
+            json!({})
+        ]
+    );
+    assert!(hub.maintenance.is_none());
     for (id, label) in [
         ("ordinary", "absent"),
         ("base", "base"),

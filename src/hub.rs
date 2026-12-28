@@ -89,10 +89,7 @@ impl Hub {
         path: &str,
         post: Option<(&Value, &str)>,
     ) -> Result<reqwest::RequestBuilder> {
-        for part in path.split('/') {
-            segment(part)?;
-        }
-        let url = self.base.join(path)?;
+        let url = self.endpoint(path)?;
         let req = match post {
             None => self.client.get(url),
             Some((body, key)) => self
@@ -134,6 +131,22 @@ impl Hub {
     pub async fn get(&self, path: &str) -> Result<Value> {
         self.send(path, None).await
     }
+    fn endpoint(&self, path: &str) -> Result<reqwest::Url> {
+        for part in path.split('/') {
+            segment(part)?;
+        }
+        Ok(self.base.join(path)?)
+    }
+
+    pub async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        let request = self
+            .client
+            .patch(self.endpoint(path)?)
+            .bearer_auth("synthetic-runner")
+            .header("Accept", "application/json")
+            .json(body);
+        Self::response(request).await
+    }
     pub(crate) async fn subscription_activation(&self, runtime: &str) -> Result<Value> {
         let request = self
             .request("credential-runtime", None)?
@@ -151,7 +164,7 @@ impl Hub {
     async fn send(&self, path: &str, post: Option<(&Value, &str)>) -> Result<Value> {
         Self::response(self.request(path, post)?).await
     }
-    async fn response(request: reqwest::RequestBuilder) -> Result<Value> {
+    pub(crate) async fn response(request: reqwest::RequestBuilder) -> Result<Value> {
         let req = request.timeout(Duration::from_secs(10));
         let Ok(mut response) = req.send().await else {
             return Err(Refusal::parse(0, json!({})).into());

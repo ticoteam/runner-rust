@@ -270,6 +270,16 @@ impl Start {
         self.grant = None;
     }
 
+    pub(crate) async fn defer_preparation(&mut self, hub: &Hub, id: &str) -> Result<()> {
+        self.release();
+        if self.managed {
+            let path = format!("attempts/{}/start-place", segment(id)?);
+            hub.post(&path, &json!({"waiting":"pre-start requirements"}), "")
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn report_wait(&self, hub: &Hub, path: &str, percent: u8) -> Result<()> {
         if self.managed {
             let waiting = json!({"waiting":format!("computer busy: memory {percent}%")});

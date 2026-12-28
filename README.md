@@ -15,6 +15,8 @@ The runner also includes [operator commands](docs/commands.md), [accounts and ho
 
 Since the measurement freeze, [lane admission](docs/placement.md), [harness management](docs/harnesses.md), [watcher children](docs/watchers.md), [compute replay](docs/compute_recovery.md), [meeting imports](docs/side_service.md) and [browser actions](docs/browser.md) have additional synthetic tests. [Local diagnostics](docs/flight.md) and [opt-in load reports](docs/perf.md) use independent feature switches.
 
+[Wire checks](docs/wire_audit.md) exercise a provider exchange against two contract versions. See [synthetic checkout placement](docs/checkout_turn.md), [subscription updates](docs/subscription_lifecycle.md), [prompt continuity](docs/prompt_parity.md) and [temporary disk cleanup](docs/disk_cleanup.md) for the integration tests.
+
 ## Reproduce the evidence
 
 Use [AGENTS.md](AGENTS.md) and the [comparison protocol](COMPARISON.md). All compilation, tests, analysis and measurements run on standard GitHub-hosted workers. The workflows accept trusted maintainer pushes to the assigned branch. A fork or pull request cannot dispatch them. Inspect the Git hooks before pushing.

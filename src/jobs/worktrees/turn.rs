@@ -84,6 +84,35 @@ impl Checkouts {
         Ok(warning)
     }
 
+    // Maintenance keeps its fail-fast contract. A claimed turn can wait
+    // for another user of the same fixture without retaining partial locks.
+    pub async fn wait(
+        &self,
+        root: &Path,
+        attempt: &Value,
+        mut stop: tokio::sync::watch::Receiver<crate::turn::Control>,
+    ) -> Result<Option<Checkout>> {
+        let mut delay = std::time::Duration::from_millis(25);
+        loop {
+            if *stop.borrow() != crate::turn::Control::Run {
+                return Ok(None);
+            }
+            match self.prepare(root, attempt).await {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    ) => {}
+                other => return other,
+            }
+            tokio::select! {
+                _=stop.wait_for(|c|*c!=crate::turn::Control::Run)=>return Ok(None),
+                _=tokio::time::sleep(delay)=>(),
+            }
+            delay = (delay * 2).min(std::time::Duration::from_millis(250));
+        }
+    }
+
     pub async fn prepare(&self, root: &Path, attempt: &Value) -> Result<Option<Checkout>> {
         let row = &attempt["worktree"];
         let configured = &attempt["config"]["repo"];

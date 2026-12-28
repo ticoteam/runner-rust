@@ -1,3 +1,4 @@
+mod voice;
 use crate::{
     accounts::{Accounts, Lease},
     continuity,
@@ -177,6 +178,7 @@ impl Worker {
                         }
                     }
                     if kind == "tokens" {
+                        report.meter.record(&event);
                         // Providers can repeat a cumulative observation. Keep
                         // the latest sample, without billing it twice.
                         report.tokens_in = event["input"].as_u64().or(report.tokens_in);
@@ -232,6 +234,7 @@ impl Worker {
 
 #[derive(Default)]
 struct Report {
+    meter: crate::meter::Meter,
     provider_ended: bool,
     tokens_in: Option<u64>,
     tokens_out: Option<u64>,
@@ -285,6 +288,7 @@ impl Report {
 #[derive(Clone)]
 pub struct Engine {
     pub diagnostics: crate::perf::Diagnostics,
+    pub(crate) usage_features: Arc<Mutex<crate::meter::Features>>,
     pub notes_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub session_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub snapshot_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -308,6 +312,7 @@ impl Engine {
         slots.set(config.capacity);
         Ok(Self {
             diagnostics: Default::default(),
+            usage_features: Default::default(),
             notes_enabled: Default::default(),
             session_enabled: Default::default(),
             snapshot_enabled: Default::default(),
@@ -696,7 +701,25 @@ impl Engine {
         let mut first = true;
         let mut acknowledged = false;
         let mut providers = choices(&attempt["config"]);
-        let checkout = match self.checkouts.prepare(&self.store.0, attempt).await {
+        let placement = {
+            let checkout = self.checkouts.wait(&self.store.0, attempt, control.clone());
+            tokio::pin!(checkout);
+            match tokio::time::timeout(Duration::from_millis(1500), &mut checkout).await {
+                Ok(ready) => ready,
+                Err(_) => {
+                    let deferred = admission.start.defer_preparation(&self.hub, id).await;
+                    // Let any Git operation finish with its locks in scope.
+                    let ready = checkout.await;
+                    deferred?;
+                    ready
+                }
+            }
+        };
+        if *control.borrow() != Control::Run {
+            stream.abort().await;
+            return self.unstarted(id, &control).await;
+        }
+        let checkout = match placement {
             Ok(placement) => placement,
             Err(error) => {
                 report.error = json!(format!("Checkout preparation failed: {error}"));
@@ -722,6 +745,10 @@ impl Engine {
                     continue;
                 }
             };
+            if voice::unavailable(attempt, &settings, &account) {
+                report.error = json!("Voice requires a company subscription for its model");
+                break;
+            }
             settings["profile"] = json!(account.profile);
             settings["source"] = json!(account.source);
             settings["subscription"] = json!(account.subscription);
@@ -795,7 +822,10 @@ impl Engine {
             flight::mark(&self.store, id, "harness_spawned");
             flight::fact(&self.store, id, "warm", json!(reused));
             flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
-            let prompt = plan.prompt(attempt);
+            let call = voice::Call::from_attempt(attempt);
+            let prompt = call
+                .as_ref()
+                .map_or_else(|| plan.prompt(attempt), |c| c.primer(worker.claude));
             let prepared = tokio::select! {
                 biased;
                 _=control.wait_for(|v| *v!=Control::Run)=>None,
@@ -829,20 +859,34 @@ impl Engine {
                 }
             }
             report = Report {
+                meter: std::mem::take(&mut report.meter),
                 account: Some(account),
                 undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
-            worker.adapter.refresh_after_compaction(plan.restore());
-            self.drive(
-                &mut worker,
-                &stream,
-                &mut control,
-                &wake,
-                (id, effects),
-                &mut report,
-            )
-            .await?;
+            report.meter.begin(&settings);
+            if let Some(call) = call {
+                call.run(
+                    self,
+                    &mut worker,
+                    &stream,
+                    &mut control,
+                    (id, effects),
+                    &mut report,
+                )
+                .await?;
+            } else {
+                worker.adapter.refresh_after_compaction(plan.restore());
+                self.drive(
+                    &mut worker,
+                    &stream,
+                    &mut control,
+                    &wake,
+                    (id, effects),
+                    &mut report,
+                )
+                .await?;
+            }
             if let Some(bot) = attempt["bot"].as_str()
                 && report.outcome == "completed"
                 && (settings["files"]["publish"].is_array()
@@ -892,6 +936,7 @@ impl Engine {
                 parked = Some((key, worker));
             }
             if !continuity::may_fallback(attempt, report.limit, report.used_tool, has_text)
+                || report.meter.full()
                 || options.peek().is_none()
             {
                 break;
@@ -909,7 +954,11 @@ impl Engine {
         if !acknowledged {
             report.outcome = "interrupted";
         }
+        let usage = std::mem::take(&mut report.meter).finish(*self.usage_features.lock().unwrap());
         let mut body = report.completion();
+        if let Some(usage) = usage {
+            body["usage"] = usage;
+        }
         if let Some(parent) = [
             &attempt["message"]["parent_message_id"],
             &attempt["conversation"]["parent_message_id"],

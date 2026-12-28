@@ -59,6 +59,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
+                if case == "voice"
+                    && p["input"][0]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.trim_end().ends_with("Stall"))
+                {
+                    send(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"a","delta":"Waiting"}}),
+                    )?;
+                    continue;
+                }
                 if matches!(case, "hang" | "hang-interrupt") || std::mem::take(&mut pause_first) {
                     continue;
                 }
@@ -172,6 +182,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("claude" | "claude-code", "user") => {
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                if case == "voice"
+                    && frame["message"]["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.trim_end().ends_with("Stall"))
+                {
+                    send(
+                        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Waiting"}}}),
+                    )?;
+                    continue;
+                }
                 if case == "hang" {
                     continue;
                 }

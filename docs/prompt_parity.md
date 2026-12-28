@@ -1,0 +1,33 @@
+# Prompts across runner turns
+
+The [pinned source](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src) defines the comparison. The Rust rewrite composes its own wording. The tests target observable ordering, visibility and recovery. Matching the four golden prompts byte for byte remains open.
+
+## Scope and evidence
+
+All checks in this table are in `tests/prompt_parity.rs`. All six passed on [x64 at 1e999dd](https://github.com/ticoteam/runner-rust/actions/runs/52299345409). The additional binary test in `tests/runner.rs` requires Pi to receive the full note on the first turn, a shorter second prompt, a restore steer on automatic compaction and the full note again on the third prompt. The fake child checks the actual messages. Run them as part of the trusted standard GitHub-hosted verification workflow. The coordinator records results and links in the run log. No local build, formatter, lint, suite or targeted test was attempted.
+
+| Reference | Behavior and test |
+| --- | --- |
+| `prompt.rs`, `sessions.rs`, `execute/turn.rs` | `accepted_context_shortens_only_unchanged_sections` simulates a Pi session with known context. The next turn keeps the current run and card, leaves unchanged task content and instructions in the session and sends changed lists. A later change to the task and rules resurfaces both. A task-model lane sees the checkpoint. Cleared lists retire once. The test also searches the synthetic database for sample text that should stay out of the stored digests. |
+| `continuity.rs`, `hosts/mod.rs` | `uncertain_usage_or_compaction_keeps_full_prompts` covers no usage, high usage, the projected full prompt crossing 60% of the default compaction limit, explicit compaction and runtimes without compaction reports. |
+| `prompt.rs`, `execute/turn.rs` | `restoring_after_compaction_updates_receipts_and_forces_a_full_next_turn` simulates a Claude provider accepting the omitted text. It exercises the receipt transition from held to given, followed by a fully expanded turn. |
+| `goals.rs`, `execute.rs` | `only_an_accepted_goal_revision_can_be_held` loses a lease, retries an active matching task goal, repeats and revises it, and checks verbatim command and control bodies. A control carries no note receipt. |
+| `prompt.rs`, `fallback.rs` | `warm_history_carries_only_eligible_messages_since_the_cursor` checks the prior cursor, current and later exclusion, automation versus an own reply, audience filtering, batch speakers, answers, attachments, deferred work and ordering of the run header. |
+| `prompt.rs`, `instructions.rs` | `task_sources_and_personal_data_are_scoped` checks page metadata, limits on task references, exclusion of source bodies and proxy values, finance lines and personal preferences. Existing service tests cover the synthetic standing section replacement. |
+
+The turn path uses the same renderer as `services::PromptState`. A binding owns a digest record. Its change travels with the staged provider result and commits on acceptance through the same transaction as the cursor. Clearing a binding removes its digest record. The database stores hashes and a token count for this feature. The in-flight restoration text stays in memory. The standalone `services::task_goal` helper retains its earlier write-on-issue behavior for callers outside the turn path.
+
+A resumed Pi or Claude session can shorten the next prompt when the preceding context is known and the projected total stays below 60% of the configured limit. A resumed fallback session may hold unchanged lists while receiving the other content again. The primary gets full context after the fallback. A replacement, interruption, manual compaction or missing usage prevents ordinary shortening. A fresh replay and an incremental history page use separate rendering paths under the same history heading. Recovery notices and any goal reminder precede the current run header.
+
+## Remaining differences
+
+- These tests drive plans directly with disposable synthetic inputs. The coordinator owns provider event detection, restore delivery and feature negotiation for `run_notes`. A receipt reports what the renderer supplied. It cannot establish what a provider retained. Simultaneous compaction and handoff, token reporting errors, restore rejection and provider-side replacement during startup still need end-to-end checks.
+- The independent wording differs from upstream, including deferred headers. Bot Desk parsing of those blocks is unverified. The renderer accepts supplied rules, proxy descriptors and stale-playbook notes. It does not discover local instruction files, read installation-specific names or prove that an AGENTS.md edit invalidates a held section. Shared checkout instructions, cloud-machine guidance, onboarding, maintainer-specific rules, publication and live tool access remain partial or untested.
+- Pinned task goals use native provider requests where available. This turn path sends a textual reminder for an active matching revision after confirming the last accepted revision. It does not establish native goal start, latest-revision lookup on controls, judging, continuation caps or cross-provider goal management. The waiting clause and regular task objective can both name the same objective.
+- Personal Assistant history is suppressed conservatively. Page data is limited to a pointer for every bot. The server remains responsible for authorizing the other supplied data, including updates and finance lines. The metadata budget applies to page and meeting lists. The legacy synthetic source list has only a count limit. Raw provider messages, external clients and public network behavior remain outside this evidence.
+
+## Implementation experience
+
+One delegated agent worked from approximately 12:48 to 12:55 UTC on 2026-12-28, overlapping the coordinator. No nested agents, local compute jobs, external accounts or deployments. Start-to-handoff elapsed time was about seven minutes. First compile, hosted results and any retries belong to the coordinated log. Model time, waiting time, cache reads and writes, uncached input, output and cost are unknown.
+
+The initial source review found a fresh renderer created per call and a separate task goal append after the run card. A process-local cache would lose the receipt on restart. Staging digests with the existing binding removed that split and avoided a second source of truth for acceptance. The lack of reliable context in the old turn report initially ruled out shortening. The renderer now exposes an explicit provider signal and restoration API. The tests model those signals independently of the turn driver.

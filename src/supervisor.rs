@@ -194,6 +194,12 @@ impl Supervisor {
         let hub = &self.engine.hub;
         if let Ok(answer) = hub.get("runners/desired").await {
             let features = &answer["features"];
+            *self.engine.usage_features.lock().unwrap() = crate::meter::Features {
+                usage_requests: features["usage_requests"] == true,
+                usage_request_main: features["usage_request_main"] == true,
+                usage_cache_writes: features["usage_cache_writes"] == true,
+                usage_cache_write_1h: features["usage_cache_write_1h"] == true,
+            };
             self.report_compute = features["readiness_compute_jobs"] == true;
             self.disk_details = features["readiness_disk_cleanup_details"] == true;
             crate::state::flight::set_timings(&self.engine.store, features["run_timings"] == true);

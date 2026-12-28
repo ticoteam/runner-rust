@@ -386,6 +386,7 @@ async fn synthetic_child_reaches_codex_only_while_the_lease_is_live() -> Result<
     let config = json!({"synthetic_integrations":{"model":"codex"}});
     let lease = services.start_turn("turn", &config).await?;
     let status = tokio::process::Command::new(std::env::current_exe()?)
+        .stdout(std::process::Stdio::null())
         .args([
             "--exact",
             "synthetic_child_reaches_codex_only_while_the_lease_is_live",

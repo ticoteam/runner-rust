@@ -3,7 +3,7 @@
 One delegated audit began at 2026-12-28 12:42:26 UTC and handed off the
 implementation at 12:48:18 UTC. No additional agents participated in this
 audit. Compile time, CI wait, model time, usage and cost are unknown here.
-No build, test, formatter or lint ran locally. Both tests await central CI.
+No build, test, formatter or lint ran locally. Both tests passed in [hosted verification at 22178f9](https://github.com/ticoteam/runner-rust/actions/runs/52298830677).
 
 The comparison uses [Tico c4cf6bd113](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327)
 and the public contracts under `contracts/runner` and
@@ -15,8 +15,7 @@ runner exits. This exercises the shipped HTTP client and child providers.
 
 ## Test crosswalk
 
-Both tests live in `tests/wire_audit.rs`. The checks below describe assertions
-to run, with no claim of a passing result.
+Both tests live in `tests/wire_audit.rs`. The checks below describe their assertions.
 
 | Public model and reference behavior | Check in `synthetic_turns_match_pinned_server_models` |
 | --- | --- |

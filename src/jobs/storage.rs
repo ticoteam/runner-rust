@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Serialize, de::DeserializeOwned};
@@ -85,8 +85,7 @@ pub(super) fn lock(root: &Path, resource: &str) -> Result<ResourceLock> {
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(inside(&dir, &name)?)?;
-    file.try_lock()
-        .map_err(|_| anyhow::anyhow!("resource busy"))?;
+    file.try_lock().context("resource busy")?;
     Ok(ResourceLock(file))
 }
 
