@@ -302,7 +302,7 @@ async fn heartbeat_halves_then_negotiates_and_retries_only_the_unanswered_claim(
     assert_eq!(beats[3].body, supported);
     let key = &claims[0].headers["idempotency-key"];
     assert!(uuid::Uuid::parse_str(key.to_str()?).is_ok());
-    for claim in claims {
+    for claim in &claims[..3] {
         assert_eq!(claim.path, "jobs/claim");
         assert_eq!(claim.headers["user-agent"], "Tico-Client/0.2.1");
         assert!(claim.body["busy_lanes"].is_array());
@@ -312,6 +312,13 @@ async fn heartbeat_halves_then_negotiates_and_retries_only_the_unanswered_claim(
         assert_eq!(replay.body, claims[0].body);
     }
     let mut fallback = claims[0].body.clone();
+    assert!(
+        fallback
+            .as_object_mut()
+            .unwrap()
+            .remove("busy_lanes")
+            .is_some()
+    );
     assert_eq!(
         fallback.as_object_mut().unwrap().remove("start_places"),
         Some(json!(true))

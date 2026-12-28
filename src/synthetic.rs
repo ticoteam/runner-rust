@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut thread = Uuid::new_v4().to_string();
     let mut turn = String::new();
+    let mut pause_first = case == "hang-first";
     let mut followup: Option<String> = None;
     let mut pending = Value::Null;
     let mut acp_model = Value::Null;
@@ -51,7 +52,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
-                if case == "hang" {
+                if matches!(case, "hang" | "hang-interrupt") || std::mem::take(&mut pause_first) {
                     continue;
                 }
                 if matches!(case, "steer" | "unread" | "carry" | "refuse") {
@@ -115,6 +116,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     )?;
                 } else {
                     send(answer(json!({"turnId":turn})))?;
+                }
+                if method == "turn/interrupt" && case == "hang-interrupt" {
+                    continue;
                 }
                 let status = if method == "turn/interrupt" || case == "unread" {
                     "interrupted"

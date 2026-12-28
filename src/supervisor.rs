@@ -3,9 +3,10 @@ mod heartbeat;
 use crate::{
     delivery::notices::{self, Notice, Notices},
     drain::{Clock, Gate, Wake},
-    hub::{Claim, Heartbeat, Hub, Listing, Refusal, segment},
+    hub::{Heartbeat, Hub, Listing, Refusal, segment},
     jobs::{Jobs, Probes, SideJobs, assignment_key},
     lifecycle::{Follower, Update},
+    placement::{self, Lane},
     services::{self, Services},
     state::Config,
     turn::{Control, Engine},
@@ -58,7 +59,8 @@ async fn listen(hub: Hub, send: mpsc::Sender<Notice>) {
 
 struct Active {
     gate: Gate,
-    bot: String,
+    lane: Lane,
+    id: String,
     wake: Arc<Notify>,
     control: watch::Sender<Control>,
 }
@@ -77,14 +79,12 @@ struct Supervisor {
     clock: Clock,
     start: Instant,
     limit: usize,
-    places: bool,
-    lanes: bool,
+    claims: placement::Claims,
     closing: bool,
     report_shutdown: watch::Sender<bool>,
     negotiation: heartbeat::Negotiation,
     send_more: bool,
     assignments: Value,
-    pending: Option<(String, Value, Instant)>,
 }
 
 fn missing(err: &anyhow::Error) -> bool {
@@ -180,6 +180,11 @@ impl Supervisor {
                 .clone_from(&local.default_profile);
             self.config.integrations.clone_from(&local.integrations);
         }
+        let pressure = &local.integrations["memory"];
+        self.engine.pressure.sample(crate::perf::MemoryReading {
+            mem_pct: pressure["mem_pct"].as_f64(),
+            psi_some10: pressure["psi_some10"].as_f64(),
+        });
         let hub = &self.engine.hub;
         if let Ok(answer) = hub.get("runners/desired").await {
             let features = &answer["features"];
@@ -202,15 +207,30 @@ impl Supervisor {
                 }
             }
         }
-        if let Ok(rows) = hub.get("runners/assignments").await {
+        let refreshed = if let Ok(rows) = hub.get("runners/assignments").await {
             self.assignments = rows;
-        }
+            true
+        } else {
+            false
+        };
         let mut readiness = services::readiness(&self.assignments);
         readiness["runtimes"] = self.engine.accounts.readiness();
         let profiles = heartbeat::profiles(
             &mut readiness["runtimes"],
             self.config.profiles.keys().cloned(),
         );
+        if let Some(mut manager) = crate::harnesses::Harnesses::open(&local)? {
+            let mut busy = std::collections::HashSet::new();
+            if self.engine.has_kept() || !self.active.is_empty() {
+                busy.insert("*".to_owned());
+            }
+            if refreshed {
+                manager.assignments(&self.assignments);
+            }
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            manager.tick(hub, &busy, now).await?;
+            readiness["harnesses"] = manager.report(&readiness["runtimes"], now);
+        }
         let work = self.jobs.report();
         readiness["compute"] = work["readiness"]["compute"].clone();
         let updates = self.services.tick(&self.assignments).await?;
@@ -223,7 +243,7 @@ impl Supervisor {
             "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
             "profiles":profiles,"compute_running":work["compute_running"],
             "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
-                "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
+                "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","harness_allocation_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
         self.negotiation.prepare(&mut body);
         let offered = body["agent_instructions"]
             .as_object()
@@ -268,7 +288,7 @@ impl Supervisor {
             .unwrap_or(self.config.capacity)
             .min(256);
         self.engine.slots.set(self.limit);
-        self.places = heartbeat.start_places == Some(true);
+        self.claims.advertise(heartbeat.start_places);
         if heartbeat.restart == Some(true) {
             self.clock.update(Instant::now());
             self.closing = true;
@@ -337,61 +357,29 @@ impl Supervisor {
             .tick_hub(self.start.elapsed().as_secs(), &local.integrations, hub)
             .await?;
         for row in events["reports"].as_array().into_iter().flatten() {
-            let _ = hub.post(
-                row["path"].as_str().context("invalid service report")?,
-                &row["body"],
-                "",
-            )
-            .await;
+            let _ = hub
+                .post(
+                    row["path"].as_str().context("invalid service report")?,
+                    &row["body"],
+                    "",
+                )
+                .await;
         }
         Ok(())
     }
 
     async fn claim(&mut self) -> Result<bool> {
-        let mut body = json!({"next_run":true,"busy_bots":[]});
-        if self.lanes {
-            body["busy_lanes"] = json!(self.active.keys().collect::<Vec<_>>());
-        } else {
-            body["busy_bots"] = json!(
-                self.active
-                    .values()
-                    .map(|v| &v.bot)
-                    .collect::<BTreeSet<_>>()
-            );
-        }
-        if self.places {
-            body["start_places"] = json!(true);
-        }
-        let replay = self
-            .pending
-            .take()
-            .filter(|(_, _, t)| t.elapsed() < Duration::from_secs(60));
-        let repeated = replay.is_some();
-        if !repeated && (self.closing || self.clock.closed(Instant::now())) {
+        let Some((answer, sent)) = self
+            .claims
+            .next(
+                &self.engine.hub,
+                self.active.values().map(|a| &a.lane),
+                std::iter::empty::<&str>(),
+                !self.closing && !self.clock.closed(Instant::now()),
+            )
+            .await?
+        else {
             return Ok(false);
-        }
-        let (key, body, at) =
-            replay.unwrap_or_else(|| (Uuid::new_v4().to_string(), body, Instant::now()));
-        let sent = Instant::now();
-        let answer: Claim = match self.engine.hub.post("jobs/claim", &body, &key).await {
-            Ok(v) => serde_json::from_value(v)?,
-            Err(e) => {
-                if let Some(r) = e.downcast_ref::<Refusal>() {
-                    if r.retry() {
-                        self.pending = Some((key, body, at));
-                        return Ok(false);
-                    }
-                    if r.status == 422 && (self.places || self.lanes) {
-                        if self.places && (r.detail.contains("start_places") || !self.lanes) {
-                            self.places = false;
-                        } else {
-                            self.lanes = false;
-                        }
-                        return Ok(true);
-                    }
-                }
-                return Err(e);
-            }
         };
         if let Some(burst) = answer.burst_lease {
             self.clock.confirm(sent, burst);
@@ -401,22 +389,23 @@ impl Supervisor {
             return Ok(false);
         };
         let mut attempt = Value::Object(map);
-        if repeated {
-            attempt["start_reserved"] = json!(false);
-        }
-        let bot = segment(attempt["bot"].as_str().context("missing bot")?)?.to_owned();
+        let lane_info = Lane::of(&attempt)?;
+        let lane = lane_info.key();
         let id = segment(attempt["id"].as_str().context("missing attempt")?)?;
-        if crate::shared::finished(&self.engine.store, id)?
+        if self.active.values().any(|active| active.id == id)
+            || crate::shared::finished(&self.engine.store, id)?
             || self.engine.store.pending(id)?.try_exists()?
         {
             return Ok(false);
         }
         crate::shared::claim(&self.engine.store, id, &attempt)?;
-        let lane = format!("{}|{}", bot, attempt["lane"].as_str().unwrap_or("main"));
         if self.closing || self.clock.closed(Instant::now()) || self.active.contains_key(&lane) {
             self.engine.hand_back(id).await?;
             return Ok(false);
         }
+        let id = id.to_owned();
+        attempt["bot"] = json!(lane_info.bot);
+        attempt["lane"] = json!(lane_info.name);
         let gate = Gate::default();
         let (control, _) = watch::channel(Control::Run);
         let wake = Arc::new(Notify::new());
@@ -424,13 +413,14 @@ impl Supervisor {
             lane.clone(),
             Active {
                 gate: gate.clone(),
-                bot,
+                id,
+                lane: lane_info,
                 control: control.clone(),
                 wake: wake.clone(),
             },
         );
         let engine = self.engine.clone();
-        let places = self.places;
+        let places = placement::managed(&attempt);
         self.turns.spawn(async move {
             (
                 lane,
@@ -485,13 +475,18 @@ impl Supervisor {
             let busy = !self.active.is_empty()
                 || !self.assigned.is_empty()
                 || self.services.watchers_busy();
-            if self.closing && !busy && self.pending.is_none() {
+            if self.closing && !busy && !self.claims.pending() {
                 break;
             }
-            if once && !self.send_more && (idle || self.limit == 0) && !busy && self.pending.is_none() {
+            if once
+                && !self.send_more
+                && (idle || self.limit == 0)
+                && !busy
+                && !self.claims.pending()
+            {
                 break;
             }
-            let allow = !self.closing && self.update.allow_claim(busy || self.pending.is_some());
+            let allow = !self.closing && self.update.allow_claim(busy || self.claims.pending());
             if self.update.state == Update::Updating {
                 let result = self
                     .engine
@@ -506,8 +501,8 @@ impl Supervisor {
                     continue;
                 }
             }
-            let capacity = self.active.len() < self.limit * if self.places { 2 } else { 1 };
-            let ask = (allow && capacity && !idle) || self.pending.is_some();
+            let capacity = self.claims.available(self.active.len(), self.limit);
+            let ask = (allow && capacity && !idle) || self.claims.pending();
             tokio::select! {
                 biased;
                 _=async{if let Some(at)=deadline {sleep_until(at).await}},if deadline.is_some()=>(),
@@ -552,7 +547,7 @@ impl Supervisor {
                         backoff=Duration::from_millis(250);
                         next=Instant::now();
                     }else{
-                        idle=once && self.pending.is_none();
+                        idle=once && !self.claims.pending();
                         next=Instant::now()+backoff;
                         backoff=(backoff*2).min(Duration::from_secs(2));
                     }
@@ -570,7 +565,7 @@ impl Supervisor {
                         self.update.decide(self.update.observe(),true);
                         self.clock.update(Instant::now());
                     }
-                    for active in self.active.values(){if hint.wakes_turn(&active.bot){active.wake.notify_one();}}
+                    for active in self.active.values(){if hint.wakes_turn(&active.lane.bot){active.wake.notify_one();}}
                 },
             }
         }
@@ -608,14 +603,12 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         desired: String::new(),
         clock: Clock::default(),
         start: Instant::now(),
-        places: false,
-        lanes: true,
+        claims: placement::Claims::default(),
         closing: false,
         report_shutdown: watch::Sender::new(false),
         negotiation: heartbeat::Negotiation::default(),
         send_more: false,
         assignments: json!([]),
-        pending: None,
     };
     let result = runner.drive(once, shutdown).await;
     runner.side.shutdown().await;

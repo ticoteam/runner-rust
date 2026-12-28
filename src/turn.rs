@@ -1,12 +1,12 @@
 use crate::{
     accounts::{Accounts, Lease},
-    admission::Permit,
     continuity,
     delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
     drain::Gate,
-    hub::{Ack, Hub, Place, Refusal, Renewal, segment},
+    hub::{Ack, Hub, Refusal, segment},
     integrations::Integrations,
     lifecycle::{Keeper, Phase},
+    placement::{Pressure, Start, renew},
     providers::{Adapter, Effect, choices},
     shared,
     state::{self, Store, flight},
@@ -38,10 +38,8 @@ pub enum Control {
 
 struct Admission {
     gate: Gate,
-    places: bool,
-    routine: bool,
+    start: Start,
     resumable: bool,
-    slot: Option<Permit>,
 }
 
 struct Worker {
@@ -147,6 +145,7 @@ impl Worker {
                     }
                     match kind {
                         "turn_completed" => {
+                            report.provider_ended = true;
                             report.outcome = if event["status"] == "interrupted" {
                                 "interrupted"
                             } else {
@@ -191,6 +190,7 @@ impl Worker {
 
 #[derive(Default)]
 struct Report {
+    provider_ended: bool,
     output_seen: bool,
     text_seen: bool,
     account: Option<Lease>,
@@ -231,6 +231,7 @@ pub struct Engine {
     pub accounts: Accounts,
     pub integrations: Integrations,
     pub slots: crate::admission::Slots,
+    pub pressure: Arc<Pressure>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
 }
@@ -246,6 +247,7 @@ impl Engine {
             diagnostics: Default::default(),
             snapshot_enabled: Default::default(),
             slots,
+            pressure: Arc::default(),
             hub,
             store,
             accounts: Accounts::open(config)?,
@@ -260,6 +262,9 @@ impl Engine {
             self.snapshot_enabled
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+    pub(crate) fn has_kept(&self) -> bool {
+        !self.keeper.lock().unwrap().is_empty()
     }
     pub fn reap(&self, end: &[String]) {
         self.keeper
@@ -410,11 +415,19 @@ impl Engine {
         if shared::finished(&self.store, id)? {
             return Ok(());
         }
-        let lease = attempt["lease_seconds"].as_f64().unwrap_or(60.);
+        let lease = match &attempt["lease_seconds"] {
+            Value::Null => 60.,
+            value => value.as_f64().unwrap_or_default(),
+        };
         if !self.store.pending(id)?.try_exists()? {
             shared::claim(&self.store, id, &attempt)?;
         }
         flight::mark(&self.store, id, "claimed");
+        // A ready local slot can be taken before the renewal task's first
+        // poll. Fence an invalid initial lease here, before either can run.
+        if lease <= 0. {
+            control.send_replace(Control::Lost);
+        }
         let mut lost = control.subscribe();
         let mut supervisors = tokio::task::JoinSet::new();
         supervisors.spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
@@ -463,42 +476,6 @@ impl Engine {
         result
     }
 
-    async fn reserve(
-        &self,
-        id: &str,
-        control: &mut watch::Receiver<Control>,
-        routine: bool,
-        managed: bool,
-    ) -> Result<Option<Permit>> {
-        loop {
-            let slot = tokio::select! {
-                biased;
-                _=control.wait_for(|v| *v != Control::Run)=>return Ok(None),
-                permit=self.slots.acquire(routine)=>permit,
-            };
-            if !managed {
-                return Ok(Some(slot));
-            }
-            flight::mark(&self.store, id, "start_asked");
-            let grant: Place = serde_json::from_value(
-                self.hub
-                    .post(&format!("attempts/{id}/start-place"), &json!({}), "")
-                    .await?,
-            )?;
-            if grant.stop == Some(true) {
-                return Ok(None);
-            }
-            if grant.reserved {
-                return Ok(Some(slot));
-            }
-            drop(slot);
-            tokio::select! {
-                _=control.changed()=>return Ok(None),
-                _=sleep(Duration::from_millis(250))=>(),
-            }
-        }
-    }
-
     async fn start(
         &self,
         id: &str,
@@ -506,18 +483,16 @@ impl Engine {
         admission: &mut Admission,
         control: &mut watch::Receiver<Control>,
     ) -> Result<bool> {
-        let body = self.snapshot(body.clone());
+        let mut body = self.snapshot(body.clone());
+        admission.start.decorate(&mut body);
         for pass in 0..5 {
             if pass > 0 {
-                admission.slot.take();
+                admission.start.release();
                 tokio::select! {
                     _=control.wait_for(|v|*v!=Control::Run)=>return Ok(false),
                     _=sleep(Duration::from_secs(1 << (pass-1)))=>(),
                 }
-                admission.slot = self
-                    .reserve(id, control, admission.routine, admission.places)
-                    .await?;
-                if admission.slot.is_none() {
+                if !admission.start.acquire(self, id, control).await? {
                     return Ok(false);
                 }
             }
@@ -597,23 +572,13 @@ impl Engine {
         gate: Gate,
     ) -> Result<()> {
         let mut control = signal.subscribe();
-        let routine = !attempt["routine"].is_null();
-        let slot = self
-            .reserve(
-                id,
-                &mut control,
-                routine,
-                places && attempt["start_reserved"] != true,
-            )
-            .await?;
-        if slot.is_none() {
+        let mut start = Start::new(attempt, places);
+        if !start.acquire(self, id, &mut control).await? {
             return self.unstarted(id, &control).await;
         }
         let mut admission = Admission {
-            places,
             gate,
-            routine,
-            slot,
+            start,
             resumable: false,
         };
         let publisher = self.publisher();
@@ -692,6 +657,10 @@ impl Engine {
                 settings["skill_roots"] = json!([dir]);
             }
             flight::mark(&self.store, id, "skills_ready");
+            if first && !admission.start.acquire(self, id, &mut control).await? {
+                stream.abort().await;
+                return self.unstarted(id, &control).await;
+            }
             let folder = self.store.0.join("work").join(&key);
             ensure!(!folder.is_symlink());
             std::fs::create_dir_all(&folder)?;
@@ -709,6 +678,7 @@ impl Engine {
             } else {
                 Worker::launch(&folder, &settings, &relay)?
             };
+            admission.start.allocated();
             if worker.claude && !reused {
                 flight::mark(&self.store, id, "claude_spawned");
             }
@@ -767,9 +737,14 @@ impl Engine {
             if report.limit && (report.used_tool || has_text) {
                 source_continuation = plan.source(thread);
             }
+            let ended_interrupt = settings["runtime"] == "codex"
+                && report.outcome == "interrupted"
+                && report.provider_ended
+                && thread.is_some()
+                && report.undelivered.is_empty();
             if keep
-                && report.outcome == "completed"
-                && !worker.adapter.active()
+                && (report.outcome == "completed" || ended_interrupt)
+                && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
             {
                 worker.last_attempt = id.to_owned();
@@ -826,10 +801,11 @@ impl Engine {
         state::write(&pending, &body)?;
         self.complete(id, &body).await?;
         if let Some((key, worker)) = parked {
+            let phase = worker.adapter.phase();
             let result = self.keeper.lock().unwrap().park(
                 &key,
                 worker,
-                Phase::Ended,
+                phase,
                 *control.borrow() == Control::Lost,
             );
             if let Ok(ticket) = result {
@@ -898,6 +874,7 @@ impl Engine {
                         .join("\n\n");
                     carrying = true;
                     report.refused = false;
+                    report.provider_ended = false;
                     report.outcome = "";
                     report.text.clear();
                     report.partial.clear();
@@ -952,50 +929,4 @@ impl Engine {
         }
         Ok(())
     }
-}
-
-async fn renew(hub: Hub, id: String, control: watch::Sender<Control>, lease: f64) {
-    let mut remaining = lease.clamp(0.05, 86400.);
-    let mut deadline = Instant::now() + Duration::from_secs_f64(remaining);
-    loop {
-        sleep(Duration::from_secs_f64(
-            (remaining - 10.).max(remaining / 2.).min(30.),
-        ))
-        .await;
-        let result = tokio::time::timeout_at(
-            deadline,
-            hub.post(&format!("attempts/{id}/renew"), &json!({}), ""),
-        )
-        .await;
-        match result {
-            Ok(Ok(body)) => {
-                if let Ok(answer) = serde_json::from_value::<Renewal>(body) {
-                    remaining = answer.lease_seconds.unwrap_or(60.).clamp(0.05, 86400.);
-                    deadline = Instant::now() + Duration::from_secs_f64(remaining);
-                    if answer.stop == Some(true) {
-                        control.send_if_modified(|value| {
-                            if *value != Control::Run {
-                                return false;
-                            }
-                            *value = answer
-                                .stop_reason
-                                .filter(|s| !s.is_empty())
-                                .map_or(Control::Interrupt, Control::Stop);
-                            true
-                        });
-                    }
-                    continue;
-                }
-            }
-            Ok(Err(error)) if error.downcast_ref::<Refusal>().is_some_and(Refusal::retry) => (),
-            _ => break,
-        }
-        remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs_f64();
-        if remaining < 0.05 {
-            break;
-        }
-    }
-    control.send_replace(Control::Lost);
 }

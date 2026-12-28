@@ -160,6 +160,17 @@ impl Adapter {
         self.turn.active
     }
 
+    pub fn phase(&self) -> crate::lifecycle::Phase {
+        use crate::lifecycle::Phase;
+        if !self.active() {
+            Phase::Ended
+        } else if self.turn.interrupt.is_some() {
+            Phase::Interrupted
+        } else {
+            Phase::Running
+        }
+    }
+
     pub fn confirmed(&self) -> bool {
         self.confirmed
     }

@@ -34,6 +34,9 @@ impl<T> Default for Keeper<T> {
 }
 
 impl<T> Keeper<T> {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     pub fn take(&mut self, lane: &str) -> Option<T> {
         self.entries.remove(lane).map(|entry| entry.child)
     }

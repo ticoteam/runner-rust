@@ -131,7 +131,12 @@ async fn route(
                         )
                     })
             });
-            let attempt = available.then(|| hub.queue.pop_front().unwrap());
+            let mut attempt = available.then(|| hub.queue.pop_front().unwrap());
+            if body["start_places"] == true
+                && let Some(active) = &mut attempt
+            {
+                active["start_reservation_seconds"] = json!(180);
+            }
             if attempt.is_some() {
                 hub.active += 1;
                 hub.peak = hub.peak.max(hub.active);
@@ -221,7 +226,7 @@ async fn route(
 
 fn attempt(id: &str, runtime: &str, case: &str) -> Value {
     json!({"id":id,"bot":"ops","lane":id,"config":{"runtime":runtime,"model":"synthetic","synthetic_case":case},
-        "message":{"id":id,"body":"reply"},"conversation":{"id":"demo"},"lease_seconds":if case=="hang"{0.4}else{60.0}})
+        "message":{"id":id,"from_actor":"human:test","body":"reply"},"conversation":{"id":"demo"},"lease_seconds":if case=="hang"{0.4}else{60.0}})
 }
 
 impl Fixture {
@@ -785,6 +790,30 @@ async fn desired_and_heartbeat_gate_timing_and_snapshot_fields() -> Result<()> {
         assert_eq!(result["timings"]["phases"].is_object(), timings);
         for body in [&h.start_bodies[0], result] {
             assert_eq!(body["load_snapshot"].is_object(), load && enabled);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<()> {
+    for (scenario, expected) in [("hang-first", "kept"), ("hang-interrupt", "resumed")] {
+        let mut first = attempt("stop", "codex", scenario);
+        first["lane"] = json!("main");
+        first["lease_seconds"] = json!(1);
+        let mut next = first.clone();
+        next["id"] = json!("another");
+        next["message"]["id"] = json!("another");
+        next["config"]["max_run_minutes"] = json!(0.05);
+        let f = Fixture::new(vec![first, next]).await?;
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        assert_eq!(h.saved["complete:stop"]["outcome"], "interrupted");
+        let after = &h.saved["complete:another"];
+        assert_eq!(after["session"]["kind"], expected);
+        if expected == "kept" {
+            assert_eq!(after["outcome"], "completed");
+            assert_eq!(after["text"], "Synthetic reply");
         }
     }
     Ok(())
