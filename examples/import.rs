@@ -70,7 +70,11 @@ fn fixture(root: &Path, turns: usize, rows: &[Row]) -> Result<u64> {
         let mut insert =
             transaction.prepare("INSERT INTO events SELECT id,?1,?2,?3 FROM attempts")?;
         for row in rows {
-            insert.execute(params![row.seq, row.kind, row.payload.to_string()])?;
+            insert.execute(params![
+                i64::try_from(row.seq)?,
+                row.kind,
+                row.payload.to_string()
+            ])?;
         }
     }
     transaction.commit()?;
