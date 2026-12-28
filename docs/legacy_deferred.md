@@ -19,3 +19,7 @@ The tests use a quiescent database built with the local shared schema. They do n
 ## Work record
 
 One delegated agent began at approximately 15:09:56 UTC on 2026-12-28 and handed off the tests and documentation at approximately 15:14 UTC. No nested agents. No builds, checks or tests were run locally. Hosted outcomes and first compile time were pending at handoff. Model time, token categories and cost are unknown for this assignment.
+
+## Hosted result at 88d0a14
+
+The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.

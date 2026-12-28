@@ -18,7 +18,9 @@ At ad14952 the offer table added two base names and three gated offers. It sends
 
 [Current offer changes](../src/supervisor/offers.rs) add voice recovery and three gated names. This puts the proposed set at 22 default, up to 33 including Linux and opt-in fixtures. Five base entries and three conditional names remain withheld. These additions passed [522 x64 checks at 8d5be66](https://github.com/ticoteam/runner-rust/actions/runs/52319948773).
 
-Opt-in plan relay and compute fixtures bring the maximum to 35 on Linux. The relay carries a synthetic revision. Compute requires both a server feature and a local resource fixture. The opt-in Linux screen fixture adds one conditional name for a maximum of 36. These cases passed [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52321809416) at fff8bce. The next browser fixture adds the final conditional name, bringing the opt-in maximum to 37. Four base names for network exits remain withheld.
+Opt-in plan relay and compute fixtures bring the maximum to 35 on Linux. The relay carries a synthetic revision. Compute requires both a server feature and a local resource fixture. The opt-in Linux screen fixture adds one conditional name for a maximum of 36. These cases passed [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52321809416) at fff8bce. The managed browser fixture adds the final conditional name, bringing the opt-in maximum to 37. Four base names for network exits remain withheld.
+
+The [managed heartbeat matrix](managed_capabilities.md) passed on [x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Linux and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) at 88d0a14. Its opt-in and refusal checks cover the posted arrays. The ledger below separately describes the work behind each offer.
 
 ## Offers and evidence
 
@@ -65,13 +67,13 @@ position in the actual posted array.
 | 27 | 14 | `voice_inputs_v1` | Send | [Targeted wakes](../src/turn/voice.rs#L408) check registration and cleanup. [Managed calls](../tests/voice_turns.rs#L142) inject a hint, with polling still available. |
 | 28 | 13 | `relay_hints_v1` | Send | [Importer polling](../tests/jobs.rs#L193) and [notice routing](../tests/delivery_notices.rs#L42) cover hints. The full harness relay and its five-minute backstop remain unproved. |
 | 29 | 11 | `model_exit_v1` | Omit | [Revoking a pending grant](../tests/relay_lifecycle.rs#L156) covers loopback relay lifetime. The exit runner's WebSocket and plan redemption are missing. |
-| 30 | 10 | `antigravity_plan_v1` | Gate on Antigravity plans and profile logins | [Fixture plan selection](antigravity_plan.md) stages a disposable plan home. Real installs and OAuth remain outside scope. |
+| 30 | 10 | `antigravity_plan_v1` | Gate on Antigravity plans, profile logins and an enabled Antigravity runtime | [Fixture plan selection](antigravity_plan.md) stages a disposable plan home. Real installs and OAuth remain outside scope. |
 | 31 | 9 | `model_exit_claude_v1` | Omit | [Claude request allowlist](../tests/integrations.rs#L106) uses fixture HTTP. The Claude exit tunnel remains unproved. |
 | 32 | 8 | `model_exit_codex_v1` | Omit | [Codex child](../tests/integrations.rs#L361) reaches a temporary relay during the lease. The Codex exit tunnel remains unproved. |
 | 33 | 7 | `burst_preparation_v1` | Send | [Burst guest preparation](../tests/burst_preparation.rs) requests offers only after negotiation, checks sealed fixture repositories and wakes claims on readiness. |
-| 34 | 6 | `antigravity_acp_v1` | Gate on Antigravity plans and profile logins | [Managed ACP check](../tests/antigravity_plan.rs) uses the selected synthetic slot and a private child before reporting success. |
+| 34 | 6 | `antigravity_acp_v1` | Gate on Antigravity plans, profile logins and an enabled Antigravity runtime | [Managed ACP check](../tests/antigravity_plan.rs) uses the selected synthetic slot and a private child before reporting success. |
 | 35 | 3 | `compute_jobs_v1` | Gate on Linux | [Paused claims][paused] and [compute recovery][jobs] cover assigned jobs. Only [bounded fixture commands](jobs.md) run. |
-| 36 | 38 | `screen_v1` | Gate on Linux, local display fixture and server | [Synthetic display](screen_offer.md) exchanges a fixed pixel on an accepted WebSocket. Real screen capture, control and general RFB clients remain unsupported. |
+| 36 | 38 | `screen_v1` | Gate on Linux, top-level screen setting, local display fixture and server | [Synthetic display](screen_offer.md) exchanges a fixed pixel on an accepted WebSocket. Real screen capture, control and general RFB clients remain unsupported. |
 | 37 | 23 | `browser_v1` | Gate on browser_fixture | [Managed synthetic browser](browser_ready.md) polls commands and reports session state for two fixed pages. No native Chrome window or external navigation is enabled. |
 | 38 | 20 | `plan_usage_v1` | Send | [Weekly reports](../tests/subscription_lifecycle.rs#L417) exercise Claude plan usage and retry from a saved reading. Live usage queries remain outside scope. |
 | 39 | 37 | `computer_logins_v1` | Gate on config and every live candidate | [Computer profile selection](../tests/runner.rs) after the server handshake. Also checks duplicate and archived assignments and an incompatible second bot. |

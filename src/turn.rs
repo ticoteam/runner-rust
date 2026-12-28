@@ -659,8 +659,17 @@ impl Engine {
         }
         let path = self.store.pending(id)?;
         let mut body: Value = state::read(&path)?;
-        if worker_failed && body.get("error").is_some() {
-            body["error"] = json!("Turn interrupted by a worker fault");
+        if body.get("error").is_some() && body.get("last_seq").is_none() {
+            if worker_failed {
+                body["error"] = json!("Turn interrupted by a worker fault");
+            }
+            let unread = shared::unread(&self.store, id)?;
+            if !unread.is_empty() {
+                for mid in &unread {
+                    shared::input_phase(&self.store, id, mid, "carried")?;
+                }
+                body["undelivered"] = json!(unread);
+            }
         }
         // Dropping the stream requests cancellation. Its final file write
         // can briefly retain the lock. Never open a second writer.
@@ -1610,6 +1619,7 @@ impl Engine {
             // userMessage may arrive before that response or during interruption.
             let carried = carrying && worker.adapter.turn_id().is_some() && worker.adapter.active();
             let mut next = 0;
+            let mut refused = None;
             while next < report.undelivered.len() {
                 let mid = &report.undelivered[next].0;
                 if !carried && !worker.adapter.input_recorded(mid) {
@@ -1617,14 +1627,16 @@ impl Engine {
                     continue;
                 }
                 shared::input_phase(&self.store, id, mid, "applied")?;
-                self.hub
-                    .post(
-                        &format!("attempts/{id}/inputs/{mid}/ack"),
-                        &json!({}),
-                        &format!("input-ack:{id}:{mid}"),
-                    )
-                    .await?;
-                report.undelivered.remove(next);
+                let (mid, _) = report.undelivered.remove(next);
+                if let Err(error) = self.acknowledge_input(id, &mid).await {
+                    if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
+                        return Err(error);
+                    }
+                    refused.get_or_insert(error);
+                }
+            }
+            if let Some(error) = refused {
+                return Err(error);
             }
             if carried {
                 carrying = false;
@@ -1735,7 +1747,7 @@ impl Engine {
                                 continue;
                             }
                             shared::input_phase(&self.store, id, mid, "applied")?;
-                            self.hub.post(&format!("attempts/{id}/inputs/{mid}/ack"),&json!({}),&format!("input-ack:{id}:{mid}")).await?;
+                            self.acknowledge_input(id, mid).await?;
                         }
                     }
                     Vec::new()

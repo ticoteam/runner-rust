@@ -5,7 +5,7 @@ use crate::{
     state::{self, Store},
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -95,6 +95,10 @@ pub(crate) fn open(root: &Path) -> Result<Connection> {
             created TEXT NOT NULL, last_checked TEXT NOT NULL, PRIMARY KEY(resource_type,external_id)
         );
         CREATE TABLE IF NOT EXISTS journal_owners (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS journal_inputs (
+            attempt_id TEXT NOT NULL, message_id TEXT NOT NULL, phase TEXT NOT NULL,
+            PRIMARY KEY(attempt_id,message_id)
+        );
         CREATE TABLE IF NOT EXISTS synced_journals (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pruned_journals (id TEXT PRIMARY KEY);
         COMMIT;")?;
@@ -154,13 +158,51 @@ pub(crate) fn finished(store: &Store, id: &str) -> Result<bool> {
 // Persist the provider's acceptance separately from observation of the
 // actual message. A delayed RPC response cannot undo a recorded read.
 pub(crate) fn input_phase(store: &Store, id: &str, mid: &str, phase: &str) -> Result<()> {
-    open(&store.0)?.execute(
+    let mut db = open(&store.0)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal_owners WHERE id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "input has no local owner"
+    );
+    let previous = |sql| {
+        tx.query_row(sql, [id, mid], |row| row.get::<_, String>(0))
+            .optional()
+    };
+    let public = previous("SELECT phase FROM inputs WHERE attempt_id=?1 AND message_id=?2")?;
+    let local = previous("SELECT phase FROM journal_inputs WHERE attempt_id=?1 AND message_id=?2")?;
+    ensure!(public == local, "unexpected input collision");
+    if local.as_deref() == Some("applied") || local.as_deref() == Some(phase) {
+        return Ok(());
+    }
+    for sql in [
         "INSERT INTO inputs(attempt_id,message_id,phase) VALUES(?1,?2,?3)
-         ON CONFLICT(attempt_id,message_id) DO UPDATE SET phase=excluded.phase
-         WHERE inputs.phase <> 'applied'",
-        params![id, mid, phase],
-    )?;
+         ON CONFLICT(attempt_id,message_id) DO UPDATE SET phase=excluded.phase",
+        "INSERT INTO journal_inputs(attempt_id,message_id,phase) VALUES(?1,?2,?3)
+         ON CONFLICT(attempt_id,message_id) DO UPDATE SET phase=excluded.phase",
+    ] {
+        tx.execute(sql, params![id, mid, phase])?;
+    }
+    tx.commit()?;
     Ok(())
+}
+
+/// A saved completion already owns its wire body. Only reconstruct the
+/// follow-ups that were still awaiting a read when execution stopped.
+pub(crate) fn unread(store: &Store, id: &str) -> Result<Vec<String>> {
+    let db = open(&store.0)?;
+    let mut query = db.prepare(
+        "SELECT j.message_id FROM journal_inputs j
+         JOIN inputs i USING(attempt_id,message_id,phase)
+         JOIN journal_owners o ON o.id=j.attempt_id
+         WHERE j.attempt_id=?1 AND j.phase IN ('steered','carried') ORDER BY j.rowid",
+    )?;
+    Ok(query
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn running(store: &Store, id: &str) -> Result<()> {
@@ -281,6 +323,29 @@ mod tests {
                 "completion_ms":end_ms,"verified":true})
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn applied_inputs_are_final_and_foreign_rows_are_preserved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        fs::create_dir(store.0.join("pending"))?;
+        claim(&store, "a", &json!({}))?;
+        input_phase(&store, "a", "m", "dispatching")?;
+        input_phase(&store, "a", "m", "applied")?;
+        input_phase(&store, "a", "m", "steered")?;
+        let db = open(&store.0)?;
+        assert_eq!(
+            db.query_row("SELECT phase FROM inputs", [], |row| row
+                .get::<_, String>(0))?,
+            "applied"
+        );
+        db.execute("INSERT INTO inputs VALUES('a','m2','steered')", [])?;
+        assert!(input_phase(&store, "a", "m2", "applied").is_err());
+        assert!(unread(&store, "a")?.is_empty());
+        db.execute("UPDATE inputs SET phase='pending' WHERE message_id='m'", [])?;
+        assert!(input_phase(&store, "a", "m", "carried").is_err());
         Ok(())
     }
 

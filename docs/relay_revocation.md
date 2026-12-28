@@ -17,3 +17,7 @@ These cases use fixture pages and synthetic messages only. They do not cover rea
 ## Work record
 
 One delegated contributor began on 2026-12-28 at 15:15 UTC. Tests and notes reached review at 15:18 UTC. The existing [browser test](../tests/browser.rs) kept the exit disabled until the grant returned, so it could miss a stale result accepted after restoration. The new schedules separate active cancellation from rejection of a late reply. Hosted verification is pending for all three cases. The coordinator tracks compile results, retries and run links. No local build, test, lint or formatting ran. Model time, token and cache accounting, and cost are unknown.
+
+## Hosted result at 88d0a14
+
+The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.

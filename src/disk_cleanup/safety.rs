@@ -78,17 +78,116 @@ pub(super) fn file(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
-pub(super) fn text(path: &Path) -> Option<String> {
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
+const PACKAGE_LIMIT: u64 = 1024 * 1024;
+
+fn contents(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if !file(path) {
         return None;
     }
-    fs::read_to_string(path).ok()
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let input = options.open(path).ok()?;
+    let meta = input.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    input.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+pub(super) fn text(path: &Path) -> Option<String> {
+    String::from_utf8(contents(path, PACKAGE_LIMIT)?).ok()
+}
+
+fn wheel_record(dir: &Path, limit: usize, mut accepts: impl FnMut(&str) -> bool) -> bool {
+    let Ok(entries) = dir.read_dir() else {
+        return false;
+    };
+    entries.take(limit).flatten().any(|entry| {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().ends_with(b".dist-info")
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            return false;
+        }
+        let record = text(&entry.path().join("RECORD"));
+        record.is_some_and(|s| s.lines().any(&mut accepts))
+    })
+}
+
+fn installed_wheel(site: &Path, path: &Path) -> bool {
+    let Ok(member) = path.strip_prefix(site) else {
+        return false;
+    };
+    let Some(bytes) = contents(path, PACKAGE_LIMIT) else {
+        return false;
+    };
+    let size = bytes.len().to_string();
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(bytes));
+    let expected = format!("sha256={digest}");
+    // Blank fields are allowed for installed files. Reject contradictory
+    // evidence even when another row names the same member without a hash.
+    let mut listed = false;
+    let conflict = wheel_record(site, 512, |line| {
+        let mut fields = line.split(',');
+        let name = Path::new(fields.next().unwrap_or_default());
+        if !relative(name) || name != member {
+            return false;
+        }
+        listed = true;
+        let hash_ok = fields.next().is_some_and(|s| s.is_empty() || s == expected);
+        let size_ok = fields.next().is_some_and(|s| s.is_empty() || s == size);
+        !hash_ok || !size_ok || fields.next().is_some()
+    });
+    listed && !conflict
+}
+
+fn npm_name(member: &Path) -> Option<String> {
+    let mut parts = member.iter();
+    let first = parts.next()?.to_str()?;
+    if first.starts_with('.') {
+        return None;
+    }
+    if first.starts_with('@') {
+        return Some(format!("{first}/{}", parts.next()?.to_str()?));
+    }
+    Some(first.to_owned())
+}
+
+// Only the closest installation can account for a file in a temporary tree.
+// A cache checksum elsewhere in the tree is insufficient.
+fn installed(top: &Path, path: &Path) -> bool {
+    for dir in path.ancestors().skip(1).take_while(|p| p.starts_with(top)) {
+        match dir.file_name().and_then(|name| name.to_str()) {
+            Some("site-packages" | "dist-packages") => {
+                return installed_wheel(dir, path);
+            }
+            Some("node_modules") => {
+                let Some(name) = path.strip_prefix(dir).ok().and_then(npm_name) else {
+                    return false;
+                };
+                return text(&dir.join(&name).join("package.json"))
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .is_some_and(|m| m["name"].as_str() == Some(name.as_str()));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn verified(root: &Path, path: &Path) -> bool {
-    let Some(data) = text(path) else { return false };
-    let hash = Sha256::digest(data.as_bytes());
+    let Some(data) = contents(path, PACKAGE_LIMIT) else {
+        return false;
+    };
+    let hash = Sha256::digest(data);
     let hex = format!("{hash:x}");
     let encoded = URL_SAFE_NO_PAD.encode(hash);
     path.ancestors()
@@ -105,18 +204,7 @@ fn verified(root: &Path, path: &Path) -> bool {
                 return true;
             }
             let prefix = format!("{name},sha256={encoded},");
-            fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .take(4096)
-                .flatten()
-                .any(|entry| {
-                    entry.file_type().is_ok_and(|kind| kind.is_dir())
-                        && entry.file_name().to_string_lossy().ends_with(".dist-info")
-                        && text(&entry.path().join("RECORD")).is_some_and(|record| {
-                            record.lines().any(|line| line.starts_with(&prefix))
-                        })
-                })
+            wheel_record(dir, 4096, |line| line.starts_with(&prefix))
         })
 }
 
@@ -176,18 +264,18 @@ fn suspect(top: &Path, path: &Path, kind: Kind, is_dir: bool) -> bool {
     {
         return true;
     }
+    let package_file = || match kind {
+        Kind::Tmp => installed(top, path),
+        Kind::HomeCache | Kind::FinishedTaskCache | Kind::MigratedCache => verified(top, path),
+        _ => false,
+    };
     if n.starts_with("credentials") || matches!(n, "auth.json" | "hosts.yml") {
         if ((n == "credentials" && is_dir) || (!is_dir && source && n.starts_with("credentials")))
             && checkout()
         {
             return false;
         }
-        return is_dir
-            || !matches!(
-                kind,
-                Kind::HomeCache | Kind::FinishedTaskCache | Kind::MigratedCache | Kind::Tmp
-            )
-            || !verified(top, path);
+        return is_dir || !package_file();
     }
     if is_dir
         || [
@@ -200,7 +288,7 @@ fn suspect(top: &Path, path: &Path, kind: Kind, is_dir: bool) -> bool {
     }
     let hint =
         n.contains("token") || n.starts_with("id_") || n.ends_with(".pem") || n.ends_with(".key");
-    hint && !checkout() && !verified(top, path)
+    hint && !checkout() && !package_file()
 }
 
 #[derive(Default)]
@@ -222,30 +310,13 @@ impl Scan {
 // The fixture's publication decision covers the exact seeded bytes.
 // Size and timestamp comparisons alone also accept in-place edits.
 fn matches_publication(root: &Path, path: &Path, len: u64, snap: &Snapshot) -> bool {
-    use std::io::Read;
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
     let Some(expected) = snap.files.get(rel) else {
         return false;
     };
-    if len != expected.len() as u64 {
-        return false;
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let Ok(file) = options.open(path) else {
-        return false;
-    };
-    let mut bytes = Vec::with_capacity(expected.len());
-    file.metadata().is_ok_and(|meta| meta.is_file())
-        && file.take(len + 1).read_to_end(&mut bytes).is_ok()
-        && bytes == expected.as_bytes()
+    len == expected.len() as u64 && contents(path, len).as_deref() == Some(expected.as_bytes())
 }
 
 pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> Scan {

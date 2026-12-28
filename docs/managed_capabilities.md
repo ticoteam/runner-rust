@@ -69,3 +69,7 @@ build, test, lint or formatting ran. Hosted results are pending at handoff.
 The expected counts above are predictions. Exact start, first compile,
 first turn, model time, waits, cache reads and writes, uncached input,
 output and cost are unknown for this contribution.
+
+## Hosted result at 88d0a14
+
+The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.

@@ -110,6 +110,7 @@ def measure(row, root):
         run("cargo", "build", "--frozen")
     with stage(row, "build_release"):
         run("cargo", "build", "--frozen", "--release")
+    row["debug_bytes"] = debug.stat().st_size
     row["release_bytes"] = release.stat().st_size
     with stage(row, "verify_original"):
         for binary in (debug, release):
@@ -146,6 +147,7 @@ def measure(row, root):
 def main():
     if os.getenv("GITHUB_ACTIONS") != "true" or platform.machine() != "x86_64":
         raise SystemExit("GitHub Actions x64 only")
+    disk = os.statvfs(os.environ["RUNNER_TEMP"])
     pair = {
         "round": int(os.environ["ROUND"]),
         "revision": os.getenv("SOURCE_SHA", os.environ["GITHUB_SHA"]),
@@ -155,6 +157,7 @@ def main():
         "cores": len(os.sched_getaffinity(0)),
         "memory_kib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]),
         "image": os.environ.get("ImageVersion", "unknown"),
+        "free_bytes": disk.f_bavail * disk.f_frsize,
         "flags": {
             "build": ["--frozen"],
             "optimized": ["--frozen", "--release"],

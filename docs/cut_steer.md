@@ -56,3 +56,7 @@ no nested agents. First clock observation 2026-12-28 15:17:53 UTC. Test
 handoff at 15:20 UTC. No local build, formatting, lint or test ran.
 Hosted results are pending at handoff. Exact start, first compile,
 first turn, model time, waits, token categories and cost are unknown.
+
+## Hosted result at 88d0a14
+
+The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.

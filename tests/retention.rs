@@ -106,6 +106,36 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn prune_only_follows_owned_input_phases() -> Result<()> {
+    let f = Fixture::new().await?;
+    for id in ["owned", "changed", "mixed"] {
+        f.accepted(id, 0)?;
+        f.db.execute("INSERT INTO inputs VALUES(?1,'m','applied')", [id])?;
+        f.db.execute("INSERT INTO journal_inputs VALUES(?1,'m','applied')", [id])?;
+    }
+    f.recover().await?;
+    f.db.execute_batch(
+        "UPDATE inputs SET phase='pending' WHERE attempt_id='changed';
+         INSERT INTO inputs VALUES('mixed','other','pending');",
+    )?;
+    f.newer(200)?;
+    f.accepted("trigger", 0)?;
+    f.recover().await?;
+    f.check("owned", true)?;
+    f.check("changed", false)?;
+    f.check("mixed", false)?;
+    let rows: (i64, i64, i64) = f.db.query_row(
+        "SELECT (SELECT count(*) FROM inputs),
+                (SELECT count(*) FROM journal_inputs),
+                (SELECT count(*) FROM inputs WHERE phase='pending')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(rows, (3, 2, 2));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sync_removes_three_old_runs_at_a_time_and_restart_reclaims_space() -> Result<()> {
     let f = Fixture::new().await?;
     for id in ["z", "y", "x", "w", "v", "u"] {

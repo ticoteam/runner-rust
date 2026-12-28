@@ -20,7 +20,64 @@ struct Usage {
     totals: [u64; 4],
     hour: Option<u64>,
     unsplit: bool,
-    cost: Value,
+    cost: Option<f64>,
+    unpriced: bool,
+}
+
+// A connected child reports session totals across turns. Keep its last
+// reading separate from the per-turn request list, even after a reset.
+#[derive(Default)]
+pub(super) struct Meter {
+    usd: Option<f64>,
+    models: HashMap<String, [u64; 4]>,
+}
+
+impl Meter {
+    fn read(result: &Value) -> Self {
+        let usd = result["total_cost_usd"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0);
+        let mut models = HashMap::new();
+        if let Some(rows) = result["modelUsage"].as_object() {
+            for (name, row) in rows {
+                let counters = [
+                    "inputTokens",
+                    "cacheReadInputTokens",
+                    "outputTokens",
+                    "cacheCreationInputTokens",
+                ]
+                .map(|key| count(&row[key]));
+                models.insert(name.clone(), counters);
+            }
+        }
+        Self { usd, models }
+    }
+
+    fn growth(&self, previous: &Self, used: u64) -> Option<(f64, [u64; 4])> {
+        let change = self.usd? - previous.usd?;
+        if change < -1e-9 || !previous.models.keys().all(|k| self.models.contains_key(k)) {
+            return None;
+        }
+        // Compare each counter before combining models or folding writes
+        // into input. Growth in one must not mask a reset in another.
+        let mut added = [0_u64; 4];
+        for (model, row) in &self.models {
+            let old = previous.models.get(model).copied().unwrap_or_default();
+            for (i, sum) in added.iter_mut().enumerate() {
+                *sum = sum.checked_add(row[i].checked_sub(old[i])?)?;
+            }
+        }
+        added[0] = added[0].checked_add(added[3])?;
+        if !self.models.is_empty() && total(added) < used {
+            return None;
+        }
+        Some((change.max(0.0), added))
+    }
+}
+
+// The first count already includes writes.
+fn total([input, cached, output, _]: [u64; 4]) -> u64 {
+    input.saturating_add(cached).saturating_add(output)
 }
 
 fn amounts(u: &Value) -> [u64; 4] {
@@ -48,6 +105,9 @@ impl Usage {
             return;
         }
         let tokens = amounts(&msg["usage"]);
+        if total(tokens) == 0 {
+            return;
+        }
         if let Some(mid) = msg["id"].as_str() {
             let index = self.positions.entry(mid.into()).or_insert_with(|| {
                 self.requests
@@ -63,29 +123,55 @@ impl Usage {
         }
     }
 
-    fn bill(&mut self, result: &Value) {
+    fn pending(&self) -> [u64; 4] {
+        let mut counts = [0_u64; 4];
+        for request in &self.requests[self.billed..] {
+            for (sum, n) in counts.iter_mut().zip(request) {
+                *sum = sum.saturating_add(*n);
+            }
+        }
+        counts
+    }
+
+    fn bill(&mut self, result: &Value, meter: &mut Meter) {
         let u = &result["usage"];
-        let tokens = amounts(u);
+        let reported = amounts(u);
+        let used = total(reported);
+        let previous = std::mem::replace(meter, Meter::read(result));
+        let growth = meter.growth(&previous, used);
+        if let Some((price, _)) = growth {
+            self.cost = Some(self.cost.unwrap_or_default() + price);
+        } else if meter.usd.is_some_and(|n| n > 0.0) {
+            self.unpriced = true;
+        }
+        // Compaction may expose only model counters. A cut-short request
+        // may expose only stream counts. Neither reports a cache lifetime.
+        let (tokens, hour) = if used > 0 {
+            let hour = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64();
+            (reported, hour)
+        } else {
+            let recovered = growth
+                .map(|(_, counts)| counts)
+                .filter(|counts| total(*counts) > 0)
+                .unwrap_or_else(|| self.pending());
+            (recovered, None)
+        };
         for (sum, n) in self.totals.iter_mut().zip(tokens) {
             *sum = sum.saturating_add(n);
         }
-        if let Some(w) = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64() {
+        if let Some(w) = hour {
             self.hour = Some(self.hour.unwrap_or_default().saturating_add(w));
         } else if tokens[3] != 0 {
             self.unsplit = true;
         }
         self.billed = self.requests.len();
-        // Unlike the per-result usage object this field is cumulative.
-        self.cost = result["total_cost_usd"].clone();
     }
 
     fn event(&self) -> Option<Value> {
         let mut totals = self.totals;
-        let partial = self.billed < self.requests.len();
-        for request in &self.requests[self.billed..] {
-            for (sum, n) in totals.iter_mut().zip(request) {
-                *sum = sum.saturating_add(*n);
-            }
+        let pending = self.pending();
+        for (sum, n) in totals.iter_mut().zip(pending) {
+            *sum = sum.saturating_add(n);
         }
         let [plain, cached, output, writes] = totals;
         let input = plain.saturating_add(cached);
@@ -99,9 +185,9 @@ impl Usage {
             .map(|t| [t[0], t[1], t[2], t[4]])
             .collect();
         let mut fields = json!({"input":input,"output":output,"total":total,
-            "cost_usd": if partial {Value::Null} else {self.cost.clone()},
+            "cost_usd":self.cost.filter(|_| !self.unpriced && pending == [0; 4]),
             "usage":{"input":input,"cached":cached,"cache_write":writes,"output":output,"requests":requests}});
-        if let Some(hour) = self.hour.filter(|_| !self.unsplit && !partial) {
+        if let Some(hour) = self.hour.filter(|_| !self.unsplit && pending[3] == 0) {
             fields["usage"]["cache_write_1h"] = json!(hour);
         }
         Some(fields)
@@ -187,6 +273,13 @@ impl Adapter {
         let mut status = json!({"state":"active","tool_events":true,"warm":self.connected});
         if !self.connected {
             status["warm_miss"] = json!("not_reused");
+            // A resumed or forked session can carry spend from another
+            // process. Only a new session has a known zero starting point.
+            let fresh = !self.confirmed && !self.settings["fork_from"].is_string();
+            self.claude_meter = Meter {
+                usd: fresh.then_some(0.0),
+                ..Default::default()
+            };
         }
         self.emit("status", status);
         self.claude_input(prompt, false);
@@ -445,7 +538,7 @@ impl Adapter {
     }
 
     fn claude_result(&mut self, result: &Value) {
-        self.turn.claude.usage.bill(result);
+        self.turn.claude.usage.bill(result, &mut self.claude_meter);
         if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
             let error = result["result"]
                 .as_str()

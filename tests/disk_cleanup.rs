@@ -312,6 +312,158 @@ fn checksum_exceptions_need_matching_bytes_and_never_cover_browser_data() {
     assert!(exists(&disk, "home/.npm/_cacache"));
 }
 
+fn wheel_entry(member: &str, bytes: &[u8]) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(bytes));
+    format!("{member},sha256={digest},{}\n", bytes.len())
+}
+
+#[test]
+fn wheel_cache_rechecks_bytes_after_planning_even_if_size_and_mtime_match() -> std::io::Result<()> {
+    let mut disk = DiskCleanup::new()?;
+    let record = wheel_entry("demo/data/auth.json", b"before");
+    let data = reading(json!({"files":{
+        "home/.cache/pip/expanded/demo/data/auth.json":"before",
+        "home/.cache/pip/expanded/demo-1.dist-info/RECORD":record,
+        "home/.cache/uv/archive-v0/one/demo/data/auth.json":"before",
+        "home/.cache/uv/archive-v0/one/demo-1.dist-info/RECORD":record
+    }}));
+    let path = disk
+        .root()
+        .join("home/.cache/uv/archive-v0/one/demo/data/auth.json");
+    disk.check_with_refresh(&data, |_| {
+        let original = fs::metadata(&path).unwrap();
+        fs::write(&path, b"edited").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(original.modified().unwrap()).unwrap();
+        let updated = file.metadata().unwrap();
+        assert_eq!(updated.len(), original.len());
+        assert_eq!(updated.modified().unwrap(), original.modified().unwrap());
+    })?;
+    assert!(!exists(&disk, "home/.cache/pip"));
+    assert_eq!(fs::read(path)?, b"edited");
+    let report = disk.report().unwrap();
+    assert_eq!(report["blocked"][0]["cause"], "credential_name");
+    assert_eq!(report["classes"][0]["count"], 1);
+    Ok(())
+}
+
+#[test]
+fn wheel_cache_requires_the_exact_member_and_never_exempts_browser_or_key_files() {
+    for (member, record) in [
+        ("pkg/hosts.yml", "pkg/hosts.yml,,\n".to_owned()),
+        ("pkg/auth.json", wheel_entry("other/auth.json", b"sample")),
+        (
+            "pkg/credentials.py",
+            wheel_entry("pkg/credentials.py", b"old"),
+        ),
+        ("pkg/Cookies", wheel_entry("pkg/Cookies", b"sample")),
+        ("pkg/id_ed25519", wheel_entry("pkg/id_ed25519", b"sample")),
+    ] {
+        let mut disk = DiskCleanup::new().unwrap();
+        let path = format!("home/.cache/uv/archive-v0/one/{member}");
+        let data = reading(json!({"files":{
+            (path.clone()):"sample",
+            "home/.cache/uv/archive-v0/one/demo-1.dist-info/RECORD":record
+        }}));
+        disk.check(&data).unwrap();
+        assert!(exists(&disk, &path), "{member}");
+        let report = disk.report().unwrap();
+        assert_eq!(report["blocked"][0]["cause"], "credential_name");
+    }
+}
+
+#[test]
+fn wheel_cache_hashes_raw_bytes_and_requires_bounded_metadata() -> std::io::Result<()> {
+    let mut disk = DiskCleanup::new()?;
+    let bytes = [0xff, 0x00, 0xfe];
+    let record = wheel_entry("demo/credentials.pyc", &bytes);
+    let mut data = reading(json!({"free_bytes":50*GIB,"files":{
+        "home/.cache/uv/demo/credentials.pyc":"abc",
+        "home/.cache/uv/demo-1.dist-info/RECORD":record,
+        "home/.cache/pip/demo/auth.json":"sample",
+        "home/.cache/pip/demo-1.dist-info/RECORD":
+            wheel_entry("demo/auth.json", b"sample") + &"x".repeat(1024 * 1024)
+    }}));
+    disk.check(&data)?;
+    let binary = disk.root().join("home/.cache/uv/demo/credentials.pyc");
+    fs::write(binary, bytes)?;
+    data.free_bytes = GIB;
+    disk.check(&data)?;
+    assert!(!exists(&disk, "home/.cache/uv"));
+    assert!(exists(&disk, "home/.cache/pip/demo/auth.json"));
+    Ok(())
+}
+
+#[test]
+fn temporary_packages_require_membership_in_the_nearest_installation() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let data = reading(json!({"files":{
+        "tmp/venv/lib/site-packages/demo/credentials.py":"sample",
+        "tmp/venv/lib/site-packages/demo-1.dist-info/RECORD":"demo/credentials.py,,\n",
+        "tmp/venv/lib/dist-packages/demo/tokens.py":"sample",
+        "tmp/venv/lib/dist-packages/demo-1.dist-info/RECORD":"demo/tokens.py,,\n",
+        "tmp/unlisted/site-packages/demo/auth.json":"sample",
+        "tmp/unlisted/site-packages/demo-1.dist-info/RECORD":"demo/other.py,,\n",
+        "tmp/loose/demo/auth.json":"sample",
+        "tmp/loose/demo-1.dist-info/RECORD":wheel_entry("demo/auth.json", b"sample"),
+        "tmp/scoped/node_modules/@demo/lib/package.json":r#"{"name":"@demo/lib"}"#,
+        "tmp/scoped/node_modules/@demo/lib/data/auth.json":"sample",
+        "tmp/wrong/node_modules/lib/package.json":r#"{"name":"other"}"#,
+        "tmp/wrong/node_modules/lib/auth.json":"sample",
+        "tmp/nested/site-packages/node_modules/lib/auth.json":"sample",
+        "tmp/nested/site-packages/demo-1.dist-info/RECORD":
+            wheel_entry("node_modules/lib/auth.json", b"sample"),
+        "tmp/profile/node_modules/lib/package.json":r#"{"name":"lib"}"#,
+        "tmp/profile/node_modules/lib/Default/Cookies":"sample"
+    }}));
+    disk.check(&data).unwrap();
+    assert!(!exists(&disk, "tmp/venv"));
+    assert!(!exists(&disk, "tmp/scoped"));
+    for name in ["unlisted", "loose", "wrong", "nested", "profile"] {
+        assert!(exists(&disk, &format!("tmp/{name}")), "{name}");
+    }
+    assert_eq!(disk.report().unwrap()["blocked"][0]["count"], 5);
+}
+
+#[test]
+fn temporary_wheel_membership_cannot_override_a_bad_digest_or_late_edit() {
+    let mut disk = DiskCleanup::new().unwrap();
+    let member = "demo/auth.json";
+    let data = reading(json!({"files":{
+        "tmp/clean/site-packages/demo/auth.json":"before",
+        "tmp/clean/site-packages/demo.dist-info/RECORD":wheel_entry(member, b"before"),
+        "tmp/stale/site-packages/demo/auth.json":"edited",
+        "tmp/stale/site-packages/demo.dist-info/RECORD":wheel_entry(member, b"before"),
+        "tmp/invalid/site-packages/demo/auth.json":"before",
+        "tmp/invalid/site-packages/demo.dist-info/RECORD":"demo/auth.json,sha256=bad,6\n",
+        "tmp/conflict/site-packages/demo/auth.json":"before",
+        "tmp/conflict/site-packages/demo.dist-info/RECORD":
+            wheel_entry(member, b"before") + "demo/auth.json,sha256=bad,6\n",
+        "tmp/late/site-packages/demo/auth.json":"before",
+        "tmp/late/site-packages/demo.dist-info/RECORD":"demo/auth.json,,\n"
+    }}));
+    let late = disk.root().join("tmp/late/site-packages/demo/auth.json");
+    disk.check_with_refresh(&data, |_| {
+        fs::write(&late, b"edited").unwrap();
+    })
+    .unwrap();
+    assert!(!exists(&disk, "tmp/clean"));
+    for name in ["stale", "invalid", "conflict"] {
+        assert!(exists(&disk, &format!("tmp/{name}")), "{name}");
+    }
+    assert_eq!(fs::read(late).unwrap(), b"edited");
+    let report = disk.report().unwrap();
+    let blocked = report["blocked"].as_array().unwrap();
+    assert!(blocked.iter().any(|row| row["cause"] == "changed"));
+    assert!(
+        blocked
+            .iter()
+            .any(|row| row["cause"] == "credential_name" && row["count"] == 3)
+    );
+}
+
 #[test]
 fn generated_caches_resume_in_batches_after_assignment_loss_or_wake() {
     let mut disk = DiskCleanup::new().unwrap();

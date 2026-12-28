@@ -27,3 +27,7 @@ The trusted GitHub-hosted workflow runs [parked_protocol](../tests/parked_protoc
 The synthetic keeper has no ACP wake destination, held-permission replay or late text delivery. It does not implement Codex plan renewal, automatic form acceptance, distinct legacy approval and dynamic tool responses, or goal pausing. The five-second bound is shared across synthetic RPC providers. Neither tests nor implementation establish that every unread frame already in the operating system pipe wins a race with takeover. These tests use synthetic pipes and a temporary loopback runner only.
 
 One contributor inspected the pinned reference before 15:15:42 UTC on 2026-12-28. Source and initial tests were written by 15:18:14 UTC. Exact start, model usage and cost are unknown. No local compilation, tests, formatting or lint ran for this slice. The main design change was to transfer the writer with the buffered reader after identifying the possibility of a prompt following an interrupted reply.
+
+## Hosted result at 88d0a14
+
+The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.

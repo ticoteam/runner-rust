@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  SOURCE_SHA: cbfee5d26cc622673965fdf6bc2a0630da5363e6
+  SOURCE_SHA: 88d0a149579bd153065937329df201df785daced
 
 jobs:
   pair:
@@ -41,6 +41,7 @@ jobs:
             formal
             contracts/runner
             runner_support
+            runner-rs/src
             runner-rs/tests/fixtures
             runner-rs/harnesses
           persist-credentials: false

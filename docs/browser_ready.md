@@ -36,3 +36,7 @@ The tests below were submitted for coordinated hosted verification. Local builds
 ## Work record
 
 One contributor, no child agents. The coordinator owns supervisor wiring, offers, hub transport and hosted verification. Work started around 2026-12-28 15:05 UTC. The implementation and test handoff was by 15:11:24 UTC and documentation by 15:12:06 UTC. The exact start, first compile, test outcome, model time, waits, cache reads and writes, uncached input, output and cost are unknown here. A first design coupled capability to server readiness. Reading the pinned capability and fallback paths led to separating them before integration.
+
+## Hosted result at 88d0a14
+
+The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.

@@ -43,6 +43,7 @@ struct Hub {
     starts: usize,
     polls: usize,
     acks: Vec<String>,
+    first_ack_status: Option<StatusCode>,
     captures: Vec<Value>,
     completions: Vec<Value>,
 }
@@ -90,6 +91,10 @@ async fn serve(
         "/api/v2/attempts/a-cut/inputs/m-late/ack" => {
             hub.acks
                 .push(headers["idempotency-key"].to_str().unwrap().into());
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
+            if let Some(status) = hub.first_ack_status.take() {
+                return (status, Json(json!({"error":{"code":"synthetic"}}))).into_response();
+            }
             json!({})
         }
         "/api/v2/attempts/a-cut/events" => {
@@ -199,7 +204,7 @@ fn check_capture(trace: &Value, late: bool) -> Result<()> {
     Ok(())
 }
 
-async fn exercise(case: &str, cut: Cut) -> Result<()> {
+async fn exercise(case: &str, cut: Cut, first_ack_status: Option<StatusCode>) -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("runner-state/runner.sqlite");
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -215,6 +220,7 @@ async fn exercise(case: &str, cut: Cut) -> Result<()> {
     });
     let shared = Arc::new(Mutex::new(Hub {
         attempt: Some(attempt),
+        first_ack_status,
         ..Hub::default()
     }));
     let app = Router::new()
@@ -259,7 +265,12 @@ async fn exercise(case: &str, cut: Cut) -> Result<()> {
     check_capture(&hub.captures[0], late)?;
     if late {
         assert_eq!(input_phase(&db)?, "applied");
-        assert_eq!(hub.acks, ["input-ack:a-cut:m-late"]);
+        let count = if first_ack_status == Some(StatusCode::SERVICE_UNAVAILABLE) {
+            2
+        } else {
+            1
+        };
+        assert_eq!(hub.acks, vec!["input-ack:a-cut:m-late"; count]);
         assert!(completion.get("undelivered").is_none());
     } else {
         assert_eq!(input_phase(&db)?, "carried");
@@ -270,9 +281,17 @@ async fn exercise(case: &str, cut: Cut) -> Result<()> {
 }
 
 #[tokio::test]
+async fn late_read_survives_an_absent_ack_route_and_a_retried_ack() -> Result<()> {
+    for status in [StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE] {
+        exercise("cut-late", Cut::StopTwice, Some(status)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unread_follow_up_survives_either_cut_without_ack() -> Result<()> {
     for cut in [Cut::StopTwice, Cut::Drain] {
-        exercise("cut-unread", cut)
+        exercise("cut-unread", cut, None)
             .await
             .with_context(|| format!("{cut:?}"))?;
     }
@@ -282,7 +301,7 @@ async fn unread_follow_up_survives_either_cut_without_ack() -> Result<()> {
 #[tokio::test]
 async fn late_record_during_either_cut_acks_once_without_resteering() -> Result<()> {
     for cut in [Cut::StopTwice, Cut::Drain] {
-        exercise("cut-late", cut)
+        exercise("cut-late", cut, None)
             .await
             .with_context(|| format!("{cut:?}"))?;
     }

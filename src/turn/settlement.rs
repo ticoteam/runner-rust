@@ -36,6 +36,23 @@ impl Engine {
         sent.map(drop)
     }
 
+    pub(super) async fn acknowledge_input(&self, id: &str, mid: &str) -> Result<()> {
+        let endpoint = format!("attempts/{id}/inputs/{mid}/ack");
+        match self
+            .post_result(&endpoint, &json!({}), &format!("input-ack:{id}:{mid}"))
+            .await
+        {
+            Err(error)
+                if error
+                    .downcast_ref::<Refusal>()
+                    .is_some_and(|r| r.status == 404) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     // Imported completions have a native journal but no native pending file.
     // The source database remains read-only and its body is already canonical.
     pub(super) async fn retry_import(&self, saved: &compat::Completion) -> Result<()> {

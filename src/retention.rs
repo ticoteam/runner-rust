@@ -181,7 +181,9 @@ mod unix {
                  WHERE a.phase='synced' AND a.rowid <= (SELECT max(rowid) FROM attempts)-?1
                    AND NOT EXISTS (SELECT 1 FROM journal_owners WHERE id=a.id)
                    AND NOT EXISTS (SELECT 1 FROM events WHERE attempt_id=a.id)
-                   AND NOT EXISTS (SELECT 1 FROM inputs WHERE attempt_id=a.id)
+                   AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.attempt_id=a.id
+                       AND NOT EXISTS (SELECT 1 FROM journal_inputs j
+                           WHERE j.attempt_id=i.attempt_id AND j.message_id=i.message_id AND j.phase=i.phase))
                  ORDER BY a.rowid LIMIT ?2",
             )?
             .query_map([KEEP, i64::try_from(BATCH * 4)?], |row| {
@@ -204,8 +206,8 @@ mod unix {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = Vec::new();
         for item in candidates {
-            // Native events live in the journal. Any shared events or inputs
-            // indicate another writer whose state we cannot safely remove.
+            // Preserve imported events and inputs, including shared phases
+            // changed by another writer since the journal's last update.
             let changed = tx.execute(
                 "DELETE FROM attempts
                  WHERE id=?1 AND phase='synced' AND ack=?2 AND completion=?3
@@ -213,10 +215,14 @@ mod unix {
                    AND EXISTS (SELECT 1 FROM synced_journals WHERE id=?1)
                    AND NOT EXISTS (SELECT 1 FROM journal_owners WHERE id=?1)
                    AND NOT EXISTS (SELECT 1 FROM events WHERE attempt_id=?1)
-                   AND NOT EXISTS (SELECT 1 FROM inputs WHERE attempt_id=?1)",
+                   AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.attempt_id=?1
+                       AND NOT EXISTS (SELECT 1 FROM journal_inputs j
+                           WHERE j.attempt_id=i.attempt_id AND j.message_id=i.message_id AND j.phase=i.phase))",
                 params![item.id, item.ack, item.body, KEEP],
             )?;
             if changed == 1 {
+                tx.execute("DELETE FROM inputs WHERE attempt_id=?1", [&item.id])?;
+                tx.execute("DELETE FROM journal_inputs WHERE attempt_id=?1", [&item.id])?;
                 tx.execute("INSERT INTO pruned_journals(id) VALUES(?1)", [&item.id])?;
                 tx.execute("DELETE FROM synced_journals WHERE id=?1", [&item.id])?;
                 removed.push(item);
