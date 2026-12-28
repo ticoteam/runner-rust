@@ -394,3 +394,47 @@ fn builder_timeout_falls_through_to_idle_session_cleanup() {
         "idle_session_worktree"
     );
 }
+
+#[test]
+fn published_checkout_keeps_equal_length_late_edit_after_mtime_restore() -> std::io::Result<()> {
+    use std::io::Write;
+    let mut disk = DiskCleanup::new()?;
+    let mut data = reading(json!({
+        "files": {
+            "workspace/bot-edited.data/repo/.git/HEAD":"published",
+            "workspace/bot-edited.data/repo/notes.txt":"before",
+            "workspace/bot-clean.data/repo/.git/HEAD":"published",
+            "workspace/bot-clean.data/repo/notes.txt":"before"
+        },
+        "published":["workspace/bot-edited.data/repo","workspace/bot-clean.data/repo"],
+        "tracked":["workspace/bot-edited.data/repo/notes.txt","workspace/bot-clean.data/repo/notes.txt"]
+    }));
+    let edited = disk.root().join("workspace/bot-edited.data/repo/notes.txt");
+    let clean = disk.root().join("workspace/bot-clean.data");
+    let sweep = disk.check_with_refresh(&data, |_| {
+        assert!(clean.exists());
+        assert_eq!(fs::read(&edited).unwrap(), b"before");
+        let mut writer = fs::OpenOptions::new().write(true).open(&edited).unwrap();
+        let old = writer.metadata().unwrap();
+        writer.write_all(b"edited").unwrap();
+        writer.set_modified(old.modified().unwrap()).unwrap();
+        let now = writer.metadata().unwrap();
+        assert_eq!(old.len(), now.len());
+        assert_eq!(old.modified().unwrap(), now.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(old.blocks(), now.blocks());
+        }
+    })?;
+    assert_eq!(sweep, Some(Sweep::Low));
+    assert!(!clean.exists());
+    assert_eq!(fs::read(&edited)?, b"edited");
+    let report = disk.report().unwrap();
+    assert_eq!(report["classes"][0]["count"], 1);
+    assert_eq!(report["blocked"][0]["cause"], "changed");
+    data.now += 1800;
+    assert_eq!(disk.check(&data)?, Some(Sweep::Low));
+    assert_eq!(fs::read(edited)?, b"edited");
+    Ok(())
+}

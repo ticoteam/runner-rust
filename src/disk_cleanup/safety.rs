@@ -219,6 +219,35 @@ impl Scan {
     }
 }
 
+// The fixture's publication decision covers the exact seeded bytes.
+// Size and timestamp comparisons alone also accept in-place edits.
+fn matches_publication(root: &Path, path: &Path, len: u64, snap: &Snapshot) -> bool {
+    use std::io::Read;
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let Some(expected) = snap.files.get(rel) else {
+        return false;
+    };
+    if len != expected.len() as u64 {
+        return false;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::with_capacity(expected.len());
+    file.metadata().is_ok_and(|meta| meta.is_file())
+        && file.take(len + 1).read_to_end(&mut bytes).is_ok()
+        && bytes == expected.as_bytes()
+}
+
 pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> Scan {
     let mut result = Scan::default();
     if !relative(rel) || rel.parent().is_none_or(|p| !directory(root, p)) {
@@ -298,6 +327,19 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
         }
         if suspect(&top, &path, kind, meta.is_dir()) {
             result.stop("credential_name");
+        }
+        if meta.is_file()
+            && matches!(
+                kind,
+                Kind::OrphanedBotData
+                    | Kind::IdleSessionWorktree
+                    | Kind::MovedSessionWorktree
+                    | Kind::Tmp
+            )
+            && result.reason.is_none()
+            && !matches_publication(root, &path, meta.len(), snap)
+        {
+            result.stop("changed");
         }
         if path.ends_with(".git") {
             let repo = path

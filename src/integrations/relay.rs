@@ -72,8 +72,7 @@ impl Drop for Lease {
             turn.voice.notify_waiters();
             let mut state = turn.integrations.0.state.lock().unwrap();
             if let Some(n) = turn.display {
-                state.displays.remove(&n);
-                state.sessions.retain(|_, s| s.display != n);
+                state.screen.release_display(n);
             }
             if let Some(call) = &turn.options.voice {
                 state.voice.remove(&(turn.id.clone(), call.clone()));
@@ -161,12 +160,7 @@ impl Integrations {
                 );
             }
             let display = if options.screen {
-                ensure!(state.screen, "screen disabled");
-                let n = (99..=199)
-                    .find(|n| !state.displays.contains(n))
-                    .ok_or_else(|| anyhow::anyhow!("display capacity"))?;
-                state.displays.insert(n);
-                Some(n)
+                Some(state.screen.reserve_display(options.bot.clone())?)
             } else {
                 None
             };

@@ -239,8 +239,11 @@ impl Supervisor {
         let hub = &self.engine.hub;
         let mut full = full;
         self.faults.report(hub).await;
-        if let Some(answer) = self.update.poll(hub).await? {
-            let features = &answer["features"];
+        let desired = self.update.poll(hub).await?;
+        let features = desired
+            .as_ref()
+            .map_or(&Value::Null, |answer| &answer["features"]);
+        if desired.is_some() {
             if self.burst.configure(features) {
                 full = true;
                 polls.hinted(Instant::now());
@@ -436,13 +439,21 @@ impl Supervisor {
             }
         }
         let updates = self.services.tick(&self.assignments).await?;
-        self.engine.integrations.set_screen(local.screen);
-        if let Some(screen) = self.engine.integrations.screen_status() {
-            readiness["screen"] = screen;
+        let screen = self.engine.integrations.managed_screen(
+            local.screen,
+            local.integrations["screen_fixture"] == true,
+            features,
+        );
+        let offers_screen = screen
+            .as_ref()
+            .is_some_and(|report| report["available"] == true);
+        if let Some(report) = screen {
+            readiness["screen"] = report;
         }
         let offers = offers::Enabled {
             logins: logins_enabled,
             claude: self.plans.is_some(),
+            screen: offers_screen,
             plain: self.report_compute && self.jobs.offers_plain(),
             computer,
             inbox: self.inbox.is_some(),
@@ -579,6 +590,11 @@ impl Supervisor {
         let mut tries = 0;
         let heartbeat: Heartbeat = loop {
             tries += 1;
+            if body["readiness"]["screen"]["available"] != true
+                && let Some(names) = body["capabilities"].as_array_mut()
+            {
+                names.retain(|name| name != "screen_v1");
+            }
             match hub.post("runners/heartbeat", &body, "").await {
                 Ok(value) => break serde_json::from_value(value)?,
                 Err(e) => {
@@ -597,6 +613,9 @@ impl Supervisor {
         self.engine
             .integrations
             .accepted_offers(&body["capabilities"]);
+        self.engine
+            .integrations
+            .screen_accepted(&body["capabilities"]);
         let sent = body["agent_instructions"]
             .as_object()
             .map_or(0, |m| m.len());
@@ -901,6 +920,7 @@ impl Supervisor {
                     let hint = match signal {
                         Signal::Dropped => {
                             hints.disconnected();
+                            hints.wake_screen();
                             polls.dropped(Instant::now(), jitter());
                             continue;
                         }

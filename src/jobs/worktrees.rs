@@ -15,6 +15,8 @@ use std::{
 
 mod backlog;
 mod catalog;
+#[cfg(test)]
+mod late;
 mod lifecycle;
 mod memory;
 mod report;
@@ -782,7 +784,45 @@ impl Tree {
         Ok(())
     }
 
+    /// Status may trust cached metadata or index flags. Compare raw files
+    /// against the saved commit, independent of the checkout's index.
+    async fn verify_tracked_bytes(&self, saved: &str) -> Result<()> {
+        let tree = git(&self.dir, &["ls-tree", "-r", "-z", saved]).await?;
+        let mut files = Vec::new();
+        for entry in tree.split_terminator('\0') {
+            let (meta, name) = entry.split_once('\t').context("invalid tree entry")?;
+            let mut fields = meta.split_whitespace();
+            ensure!(
+                matches!(fields.next(), Some("100644" | "100755"))
+                    && fields.next() == Some("blob")
+                    && inside(&self.dir, name)?.is_file(),
+                "unsupported or missing tracked file"
+            );
+            let oid = revision(fields.next().context("missing blob id")?)?;
+            files.push((name, oid));
+        }
+        // Each path is bounded by inside(). Keep each command below 64 KiB.
+        for batch in files.chunks(64) {
+            let mut args = vec!["hash-object", "--no-filters", "--"];
+            args.extend(batch.iter().map(|&(name, _)| name));
+            let actual = git(&self.dir, &args).await?;
+            ensure!(
+                actual.lines().eq(batch.iter().map(|&(_, oid)| oid)),
+                "tracked bytes changed during cleanup"
+            );
+        }
+        Ok(())
+    }
+
     async fn remove(&mut self, row: &Value) -> Result<()> {
+        self.remove_with(row, |_| Ok(())).await
+    }
+
+    async fn remove_with(
+        &mut self,
+        row: &Value,
+        before_byte_check: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
         ensure!(self.known, "unknown checkout");
         let release = row["release"] == true;
         ensure!(
@@ -848,6 +888,8 @@ impl Tree {
         if !ignored.is_empty() {
             self.keep_ignored(&ignored)?;
         }
+        before_byte_check(&self.dir)?;
+        self.verify_tracked_bytes(&saved).await?;
         let current = self.verify().await?;
         ensure!(
             saved == current

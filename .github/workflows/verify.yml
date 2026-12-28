@@ -78,23 +78,3 @@ jobs:
           name: formatting-review
           path: ${{ runner.temp }}/format.patch
           if-no-files-found: ignore
-  resolve-fixture:
-    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Stage the synthetic display transport dependencies for review
-        run: |
-          sed -i 's/^axum = "0.8"$/axum = { version = "0.8", features = ["ws"] }/' Cargo.toml
-          version=0.29.0
-          sed -i "/^axum =/a tokio-tungstenite = \"$version\"" Cargo.toml
-          python3 scripts/sample.py transport cargo tree --depth 1
-          git diff --stat
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: display-dependencies
-          path: |
-            Cargo.toml
-            Cargo.lock

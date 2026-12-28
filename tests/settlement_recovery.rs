@@ -208,7 +208,7 @@ async fn exercise(startup: bool) -> Result<()> {
         assert_eq!(result["text"], "Synthetic reply");
         assert!(store.done("neighbor")?.try_exists()?);
         let db = rusqlite::Connection::open(store.0.join("runner.sqlite"))?;
-        let synced: usize = db.query_row(
+        let synced: i64 = db.query_row(
             "SELECT count(*) FROM attempts WHERE phase='synced' AND id IN ('deferred','neighbor')",
             [],
             |row| row.get(0),

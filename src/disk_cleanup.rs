@@ -310,6 +310,9 @@ impl DiskCleanup {
         );
         let mut live = reading.clone();
         refresh(&mut live);
+        // Refresh may change holds or assignments. It cannot endorse new
+        // file contents on behalf of the original publication check.
+        live.files.clone_from(&reading.files);
         let mut batch = 0;
         let mut maintenance = false;
         for candidate in candidates {
