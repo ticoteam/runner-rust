@@ -413,7 +413,12 @@ impl Worker {
         {
             pairing.observe(store, id, provider)?;
         }
+        let mut tools = Vec::new();
         for effect in fragments::joined(effects) {
+            let grouped = fragments::pi_tool(&effect);
+            if !tools.is_empty() && (!grouped || tools.len() == fragments::TOOL_ROWS) {
+                stream.append_batch(std::mem::take(&mut tools)).await?;
+            }
             match effect {
                 Effect::Write(frame) => self.send(&frame).await?,
                 Effect::Close => {
@@ -542,9 +547,16 @@ impl Worker {
                         }
                         _ => (),
                     }
-                    stream.append(kind, event).await?;
+                    if grouped {
+                        tools.push((kind.to_owned(), event));
+                    } else {
+                        stream.append(kind, event).await?;
+                    }
                 }
             }
+        }
+        if !tools.is_empty() {
+            stream.append_batch(tools).await?;
         }
         Ok(())
     }

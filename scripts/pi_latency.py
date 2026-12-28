@@ -110,6 +110,9 @@ class Sample:
                                          for i in range(0, 8, 2))
             if row.get("mix") == "python-delayed":
                 assert row["pairs_together"] == 0
+                for pairs in self.pairs.values():
+                    # Every start reached the hub before its end was emitted.
+                    assert all(pairs[i][1] < pairs[i + 1][2] for i in range(0, 8, 2))
         row.update(fragments=len(raw), delta_rows=len(samples["row_width"]), uploads=self.uploads)
         for name, values in samples.items():
             values.sort()

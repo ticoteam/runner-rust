@@ -52,3 +52,51 @@ The separate [elapsed benchmark](runtime.md) matched all 824,920 rows across bot
 | Fixed | 1 | 360.00 | 50.09 | 56.01 | 49.86 | 55.63 | 100.11 | 0.0156 | 14,824 |
 | Fixed | 10 | 362.30 | 55.59 | 60.10 | 55.40 | 59.99 | 997.96 | 0.0961 | 25,520 |
 | Fixed | 30 | 149.07 | 182.05 | 233.52 | 181.81 | 232.89 | 2,958.20 | 0.1961 | 64,260 |
+
+## Follow-up with buffered first output and tool traffic
+
+[Run 52377207857](https://github.com/ticoteam/runner-rust/actions/runs/52377207857) at [91fe82e](https://github.com/ticoteam/runner-rust/commit/91fe82eb3de497362e5622a555650724919658ec) passed five rounds. The [measurements](results/runtime-91fe82e.json) include all 105 managed cases, 42 pacing runs, idle and SQLite samples, worker metadata and phase resources. The optimized executable was 28,287,000 bytes. Median version startup took 1.088 ms. This development sample is separate from the fixed comparison revisions.
+
+Each Python Pi process emitted 2,000 numbered markers at 10 ms intervals. The first output can include compatible text already buffered in one pipe read, bounded by 16 KiB. It never waits to gather the next read. A lone first write is checked separately in Rust. Marker order, row sequence and timestamps are checked for every fragment. Across the two series 820,000 text markers and 1,640 tool rows reached the hub.
+
+* **Paced** measures text through HTTP parsing.
+* **Controls** adds four tool start and end pairs before markers 400, 800, 1,200 and 1,600. Receipt is recorded after serialized hub processing of 3 ms per upload plus 15 µs per event. Both service and workload changed. The two series cannot isolate either cost.
+
+Each cell shows the median of five within-round p95 values in ms with the minimum and maximum in parentheses. First text measures the oldest marker even for a multi-marker first row. Queue time starts at durable commit and ends before sending. Send time includes any simulated hub processing.
+
+| Case | Children | First text | All text | Tool | Queue | Send |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| paced | 1 | 2.55 (1.75–2.84) | 52.08 (51.12–52.6) | — | 0.44 (0.31–0.81) | 0.33 (0.3–0.4) |
+| paced | 10 | 36.31 (25.17–56.21) | 502.63 (502.32–503.81) | — | 476.03 (475.38–476.17) | 1.22 (0.73–1.54) |
+| paced | 30 | 65.54 (56.79–78.58) | 977.42 (976.11–978.2) | — | 949.99 (949.21–950.71) | 1.94 (1.66–3.13) |
+| controls | 1 | 5.24 (4.67–5.88) | 55.05 (54.17–55.77) | 8.39 (8.18–9.43) | 0.56 (0.34–7.74) | 3.44 (3.39–3.5) |
+| controls | 10 | 55.81 (46.44–72.98) | 507.02 (504.8–508.23) | 13.01 (12.15–14.08) | 477.46 (475.75–478.05) | 5.38 (4.35–6.05) |
+| controls | 30 | 156.61 (146.87–168.7) | 976.08 (975.81–976.67) | 27.06 (14.39–28.35) | 949.17 (948.84–949.28) | 11.58 (7.64–13.19) |
+
+At 30 children the near-second text tail persists, with about 950 ms of queue time at p95. Tool boundaries reach the receiver much sooner. The first text result is sensitive to the service model. In the controls series the 30-child median first p95 was 156.61 ms, with 17.68 ms before commit. These are separate percentiles over different parts of delivery.
+
+The next table reports medians except for the widest first row, which is the maximum across rounds. RSS is the largest individual process measurement in KiB. The separate hub measurements include analysis. The JSON also records child RSS sums at admission.
+
+| Case | Children | Uploads per turn | Text rows | Wall s | Cores | RSS | Hub cores | Hub RSS | Widest first row |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paced | 1 | 339.00 | 335 | 20.054 | 0.0199 | 21228 | 0.0062 | 22944 | 1 |
+| paced | 10 | 44.40 | 3347 | 20.187 | 0.1067 | 23292 | 0.0134 | 38676 | 6 |
+| paced | 30 | 23.63 | 10021 | 20.532 | 0.2728 | 28508 | 0.0290 | 71856 | 9 |
+| controls | 1 | 343.00 | 336 | 20.057 | 0.0203 | 21200 | 0.0070 | 22992 | 1 |
+| controls | 10 | 47.90 | 3360 | 20.224 | 0.1054 | 22476 | 0.0134 | 38636 | 3 |
+| controls | 30 | 28.13 | 10079 | 20.642 | 0.2791 | 26516 | 0.0295 | 72080 | 8 |
+
+### Separate elapsed scheduler comparison
+
+The scheduler workload retains all 2,012 rows per turn, including the original control and polling schedule. The managed runs above coalesce text and have different polling. These are five-round medians for the scheduler only. The fixed 50 ms policy remains a benchmark control.
+
+| Pacer | Turns | First p95 ms | Control p95 ms | Uploads per turn | Events/s | CPU ms | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| adaptive | 1 | 4.89 | 6.57 | 368 | 100.11 | 418.98 | 15175680 |
+| adaptive | 10 | 14.93 | 31.99 | 51.9 | 997.79 | 1906.89 | 26087424 |
+| adaptive | 30 | 43.87 | 103.39 | 43.63 | 2972.69 | 4650.45 | 63606784 |
+| fixed | 1 | 51.78 | 52.3 | 361 | 100.11 | 418.55 | 15175680 |
+| fixed | 10 | 56.28 | 54.95 | 360.3 | 997.92 | 2786.87 | 26034176 |
+| fixed | 30 | 183.29 | 240.38 | 149.63 | 2959.94 | 5246.62 | 65687552 |
+
+Use the [workload workflow](../.github/workflows/workload.yml) on the trusted development branch. Its managed cases call [turns.py](../scripts/turns.py) with the Python fixture. The archived numeric samples retain the precommit, queue and send intervals. The [checker tests](../scripts/test_pi_latency.py) exercise the marker accounting separately.

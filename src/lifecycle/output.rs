@@ -224,6 +224,7 @@ impl<R: AsyncBufRead + Unpin> Records<R> {
 
 struct Pipe<R, W> {
     lines: Records<R>,
+    pending: Option<io::Result<Option<String>>>,
     activity: Activity,
     input: Option<W>,
 }
@@ -235,6 +236,13 @@ enum Step<W> {
 }
 
 impl<R: AsyncBufRead + Unpin, W> Pipe<R, W> {
+    fn poll_record(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<Option<String>>> {
+        match self.pending.take() {
+            Some(result) => Poll::Ready(result),
+            None => self.lines.poll_record(cx),
+        }
+    }
+
     fn poll_idle(&mut self, cx: &mut std::task::Context<'_>, reclaim: bool) -> Poll<Step<W>> {
         if let Activity::Acp(_, Some(late)) = &mut self.activity
             && let Poll::Ready(frame) = late.poll(cx)
@@ -257,7 +265,7 @@ impl<R: AsyncBufRead + Unpin, W> Pipe<R, W> {
             }
             stopping = park.stopping();
         }
-        let action = match self.lines.poll_record(cx) {
+        let action = match self.poll_record(cx) {
             Poll::Ready(Ok(Some(line))) => self.activity.parked(&line),
             Poll::Ready(_) => Action::Retire,
             // Return the open pair only after all buffered frames are read
@@ -329,6 +337,7 @@ where
         Self {
             active: Some(Pipe {
                 lines,
+                pending: None,
                 activity,
                 input: Some(input),
             }),
@@ -372,10 +381,39 @@ where
         self.next_line().now_or_never()
     }
 
+    /// Only take a complete, already readable Pi tool frame. Keep any
+    /// other record (including EOF or error) for the next active or idle
+    /// read. The split reader retains incomplete input across polls.
+    pub(crate) fn ready_pi_tool(&mut self, remaining: usize) -> Option<String> {
+        let pipe = self.active.as_mut()?;
+        if !matches!(pipe.activity, Activity::Pi) {
+            return None;
+        }
+        let record = poll_fn(|cx| pipe.poll_record(cx)).now_or_never()?;
+        match record {
+            Ok(Some(line))
+                if line.len() <= remaining
+                    && serde_json::from_str::<Value>(&line).is_ok_and(|v| {
+                        matches!(
+                            v["type"].as_str(),
+                            Some("tool_execution_start" | "tool_execution_end")
+                        )
+                    }) =>
+            {
+                pipe.activity.observe(&line);
+                Some(line)
+            }
+            other => {
+                pipe.pending = Some(other);
+                None
+            }
+        }
+    }
+
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.resume();
         let pipe = self.active.as_mut().expect("resumed pipe");
-        let line = poll_fn(|cx| pipe.lines.poll_record(cx)).await?;
+        let line = poll_fn(|cx| pipe.poll_record(cx)).await?;
         if let Some(line) = &line {
             pipe.activity.observe(line);
         }
@@ -504,6 +542,44 @@ where
 mod ready_tests {
     use super::*;
     use tokio::io::{BufReader, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_tool_drain_keeps_boundaries_and_never_waits_for_an_end() -> io::Result<()> {
+        let (mut child, pipe) = duplex(1024);
+        let mut reader = SessionOutput::with_input(BufReader::new(pipe), "pi", sink());
+        let start = r#"{"type":"tool_execution_start"}"#;
+        let end = r#"{"type":"tool_execution_end"}"#;
+        let before = tokio::time::Instant::now();
+        child
+            .write_all(format!("{start}\n{end}\nmessage\n{start}\n{{\"type\":").as_bytes())
+            .await?;
+        assert!(reader.ready_pi_tool(3).is_none());
+        assert_eq!(reader.ready_pi_tool(256).as_deref(), Some(start));
+        assert_eq!(reader.ready_pi_tool(256).as_deref(), Some(end));
+        assert!(reader.ready_pi_tool(256).is_none());
+        assert_eq!(reader.next_line().await?.as_deref(), Some("message"));
+        assert_eq!(reader.ready_pi_tool(256).as_deref(), Some(start));
+        assert!(reader.ready_pi_tool(256).is_none());
+        assert_eq!(tokio::time::Instant::now(), before);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        child.write_all(b"\"tool_execution_end\"}\n").await?;
+        assert_eq!(reader.next_line().await?.as_deref(), Some(end));
+        drop(child);
+        assert!(reader.ready_pi_tool(256).is_none());
+        assert!(reader.next_line().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_different_provider_keeps_its_own_protocol() -> io::Result<()> {
+        let (mut child, pipe) = duplex(128);
+        let mut reader = SessionOutput::with_input(BufReader::new(pipe), "claude", sink());
+        let frame = r#"{"type":"tool_execution_start"}"#;
+        child.write_all(format!("{frame}\n").as_bytes()).await?;
+        assert!(reader.ready_pi_tool(256).is_none());
+        assert_eq!(reader.next_line().await?.as_deref(), Some(frame));
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn ready_drain_stops_at_a_partial_frame_without_advancing_time() -> io::Result<()> {

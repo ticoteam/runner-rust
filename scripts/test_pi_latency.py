@@ -68,6 +68,23 @@ class FirstOutput(unittest.TestCase):
             self.assertEqual(len(controls["samples"]), 8)
         self.assertEqual(row["tool_ms"], [1.0] * 4)
         self.assertEqual(row["tool_from_commit_ms"], [0.5] * 4)
+        self.assertEqual(row["first_pair_together"], 1)
+        self.assertEqual(row["pairs_together"], 4)
+
+        # The same upload was stored, but its receipt never arrived. Keep
+        # the original emission-to-store measurement, never the retry's.
+        sample.expect_retry("job0", {"events": events})
+        trace.seek(0, 2)
+        trace.write(b"PACE " + json.dumps([0, 1_001_700_000, ages]).encode() + b"\n")
+        with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
+            retried = {"round": 1, "turns": 1, "mix": "python-retry"}
+            sample.finish(trace, retried)
+            self.assertEqual(retried["tool_ms"], [1.0] * 4)
+            self.assertEqual(retried["uploads"], 1)
+            trace.seek(0, 2)
+            trace.write(b"PACE " + json.dumps([0, 2_001_700_000, ages]).encode() + b"\n")
+            with self.assertRaises(AssertionError):
+                sample.finish(trace, retried)
         for wrong in (events[1:], [events[0], events[2]], [events[0], events[1], events[1]]):
             with self.assertRaises(AssertionError):
                 Sample(controls=True).accept("job0", {"events": wrong}, 2_000_000)

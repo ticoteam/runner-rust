@@ -45,10 +45,52 @@ pub(super) fn joined(batch: Vec<Effect>) -> Vec<Effect> {
     out
 }
 
+pub(super) const TOOL_ROWS: usize = 64;
+
+pub(super) fn pi_tool(effect: &Effect) -> bool {
+    matches!(effect, Effect::Event(row) if row["kind"] == "tool"
+        && matches!(row["phase"].as_str(),Some("tool_execution_start" | "tool_execution_end"))
+        && row.get("voice_turn").is_none())
+}
+
 impl Worker {
     // Enter only after the outer select has accepted a provider read. A
     // cancelled read must never discard previously parsed output or writes.
     pub(super) async fn gather(
+        &mut self,
+        batch: Vec<Effect>,
+        store: &Store,
+        id: &str,
+        report: &mut Report,
+        control: &mut watch::Receiver<Control>,
+    ) -> Vec<Effect> {
+        let mut batch = self.gather_text(batch, store, id, report, control).await;
+        // A tool can arrive alone or end a text gather. Never wait for
+        // its partner or run the adapter past an unrelated record.
+        if batch.last().is_some_and(pi_tool)
+            && batch.iter().all(|e| pi_tool(e) || fragment(e).is_some())
+        {
+            let mut remaining = 256 * 1024;
+            for _ in 1..TOOL_ROWS {
+                if *control.borrow() != Control::Run {
+                    break;
+                }
+                let Some(line) = self.output.ready_pi_tool(remaining) else {
+                    break;
+                };
+                remaining -= line.len();
+                let next = self.line(store, id, &line);
+                let more = matches!(next.as_slice(), [effect] if pi_tool(effect));
+                batch.extend(next);
+                if !more {
+                    break;
+                }
+            }
+        }
+        batch
+    }
+
+    async fn gather_text(
         &mut self,
         mut batch: Vec<Effect>,
         store: &Store,
