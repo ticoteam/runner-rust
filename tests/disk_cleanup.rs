@@ -700,3 +700,232 @@ fn published_checkout_keeps_equal_length_late_edit_after_mtime_restore() -> std:
     assert_eq!(fs::read(edited)?, b"edited");
     Ok(())
 }
+
+#[cfg(unix)]
+fn checkout_files(data: &mut Snapshot, repo: &str) {
+    for (member, text) in [
+        (".gitignore", "node_modules/\ntarget/\n.env\n"),
+        ("app.log", "before"),
+    ] {
+        let path = std::path::Path::new(repo).join(member);
+        data.tracked.insert(path.clone());
+        data.files.insert(path, text.to_owned());
+    }
+    data.published.insert(repo.into());
+}
+
+#[cfg(unix)]
+#[test]
+fn departed_checkout_rechecks_assignment_open_path_and_git_lock_before_removal()
+-> std::io::Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let mut data = reading(json!({}));
+    let repo = "workspace/bot-qa.data/repo";
+    checkout_files(&mut data, repo);
+    let mut disk = DiskCleanup::with_checkouts(&data, &[repo])?;
+    let folder = disk.root().join("workspace/bot-qa.data");
+    let git = folder.join("repo/.git");
+    let lock = git.join("index.lock");
+    let log = folder.join("repo/app.log");
+    let old = UNIX_EPOCH + Duration::from_secs(NOW - 2 * DAY);
+    let mut open = None;
+    for event in ["reassigned", "opened", "locked", "idle"] {
+        let pass = disk.check_with_refresh(&data, |live| {
+            assert!(git.join("index").is_file());
+            assert!(git.join("refs/remotes/origin/main").is_file());
+            match event {
+                "reassigned" => {
+                    live.assigned.as_mut().unwrap().insert("bot-qa".into());
+                }
+                "opened" => {
+                    open = Some(fs::File::open(&log).unwrap());
+                    let relative = format!("{repo}/app.log");
+                    live.held.as_mut().unwrap().insert(relative.into());
+                }
+                "locked" => {
+                    fs::File::create_new(&lock)
+                        .unwrap()
+                        .set_modified(old)
+                        .unwrap();
+                    fs::File::open(&git).unwrap().set_modified(old).unwrap();
+                }
+                _ => {}
+            }
+        })?;
+        assert_eq!(pass, Some(Sweep::Low));
+        let report = disk.report().unwrap();
+        if event == "idle" {
+            assert!(!folder.exists());
+            assert_eq!(report["classes"][0]["kind"], "orphaned_bot_data");
+            assert!(report["classes"][0]["reclaimed_bytes"].as_u64().unwrap() > 0);
+        } else {
+            assert_eq!(report["blocked"][0]["cause"], "in_use", "{event}");
+            assert_eq!(report["freed_bytes"], 0);
+            assert_eq!(fs::read(&log)?, b"before");
+            assert!(folder.join("repo/.gitignore").is_file());
+        }
+        drop(open.take());
+        if event == "locked" {
+            fs::remove_file(&lock)?;
+            fs::File::open(&git)?.set_modified(old)?;
+        }
+        data.now += 1800;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn task_scratch_requires_a_clean_index_and_only_ignored_build_files() -> std::io::Result<()> {
+    let mut data = reading(json!({}));
+    let repo = "workspace/tasks/closed/repo";
+    checkout_files(&mut data, repo);
+    data.worktrees.push(json!({
+        "path":"tasks/closed/repo","owner":"bot:qa","task_status":"done"
+    }));
+    let vendored = format!("{repo}/node_modules/lib");
+    data.files.insert(vendored.clone().into(), "source".into());
+    data.tracked.insert(vendored.clone().into());
+    let target = format!("{repo}/target");
+    data.files.insert(
+        format!("{target}/CACHEDIR.TAG").into(),
+        "Signature: 8a477f597d28d172789f06886806bc55".into(),
+    );
+    data.files
+        .insert(format!("{target}/output").into(), "before".into());
+    for case in ["ordinary", "ignored", "late", "edited", "clean"] {
+        let mut input = data.clone();
+        if matches!(case, "ordinary" | "ignored") {
+            let name = if case == "ordinary" {
+                "new\nnotes"
+            } else {
+                ".env"
+            };
+            input
+                .files
+                .insert(format!("{repo}/{name}").into(), "draft".into());
+        }
+        let mut disk = DiskCleanup::with_checkouts(&input, &[repo])?;
+        let work = disk.root().join(repo);
+        disk.check_with_refresh(&input, |_| {
+            if case == "late" {
+                fs::write(work.join("draft"), "unsaved").unwrap();
+            }
+            if case == "edited" {
+                let path = work.join("app.log");
+                let stamp = path.metadata().unwrap().modified().unwrap();
+                fs::write(&path, "edited").unwrap();
+                fs::File::open(path).unwrap().set_modified(stamp).unwrap();
+            }
+        })?;
+        assert_eq!(exists(&disk, &target), case != "clean", "{case}");
+        assert!(exists(&disk, &vendored));
+        assert!(work.join(".git/index").is_file());
+        if case == "late" {
+            assert_eq!(fs::read(work.join("draft"))?, b"unsaved");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scratch_registrations_must_stay_inside_the_fixture_and_protect_live_worktrees() {
+    let data = reading(json!({"files":{
+        "workspace/elsewhere/.git":"worktree",
+        "tmp/live/repo/.git/worktrees/id/gitdir":"../../../../../../workspace/elsewhere/.git\n",
+        "tmp/stale/repo/.git/worktrees/id/gitdir":"../../../../../../workspace/gone/.git\n",
+        "tmp/internal/repo/.git/worktrees/id/gitdir":"../../../../sibling/.git\n",
+        "tmp/internal/sibling/.git":"worktree",
+        "tmp/escape/repo/.git/worktrees/id/gitdir":"../../../../../../../gone/.git",
+        "tmp/empty/repo/.git/worktrees/id/gitdir":"",
+        "tmp/mounted/repo/.git/worktrees/id/gitdir":"../../../../../../workspace/mounted/.git",
+        "tmp/unrelated/repo/.git/HEAD":"scratch",
+        "tmp/unrelated/private/credentials.rs":"not in the checkout"
+    },"mounts":["workspace/mounted"]}));
+    let mut disk = DiskCleanup::new().unwrap();
+    disk.check(&data).unwrap();
+    for kept in ["live", "escape", "empty", "mounted", "unrelated"] {
+        assert!(exists(&disk, &format!("tmp/{kept}")), "{kept}");
+    }
+    assert!(exists(&disk, "workspace/elsewhere/.git"));
+    assert!(!exists(&disk, "tmp/stale"));
+    assert!(!exists(&disk, "tmp/internal"));
+}
+
+#[test]
+fn cache_member_edits_with_restored_timestamp_and_size_survive_refresh() -> std::io::Result<()> {
+    let mut disk = DiskCleanup::new()?;
+    let data = reading(json!({"files":{
+        "workspace/tasks/done/node_modules/lib":"before",
+        "home/.cache/pip/output":"before",
+        "home/.cache/uv/output":"before"
+    },"worktrees":[{"path":"tasks/done/app","owner":"bot:qa","task_status":"done"}]}));
+    let changed = [
+        "workspace/tasks/done/node_modules/lib",
+        "home/.cache/pip/output",
+    ]
+    .map(|p| disk.root().join(p));
+    disk.check_with_refresh(&data, |_| {
+        for path in &changed {
+            let old = path.metadata().unwrap().modified().unwrap();
+            fs::write(path, "edited").unwrap();
+            fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+    })?;
+    for path in changed {
+        assert_eq!(fs::read(path)?, b"edited");
+    }
+    assert!(!exists(&disk, "home/.cache/uv"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn departed_checkout_needs_git_evidence_even_when_provider_says_published() -> std::io::Result<()> {
+    let mut data = reading(json!({}));
+    let clean = "workspace/bot-clean.data/app";
+    let dirty = "workspace/bot-dirty.data/app";
+    let ignored = "workspace/bot-ignored.data/app";
+    let lost = "workspace/bot-lost.data/app";
+    let paths = [clean, dirty, ignored, lost];
+    for repo in paths {
+        checkout_files(&mut data, repo);
+        data.files
+            .insert(format!("{repo}/node_modules/build").into(), "cache".into());
+    }
+    data.files
+        .insert(format!("{dirty}/draft").into(), "new".into());
+    data.files
+        .insert(format!("{ignored}/.env").into(), "local".into());
+    let mut disk = DiskCleanup::with_checkouts(&data, &paths)?;
+    let marker = disk.root().join(lost).join(".git");
+    let moved = disk.root().join("saved-index");
+    disk.check_with_refresh(&data, |_| fs::rename(&marker, &moved).unwrap())?;
+    assert!(!exists(&disk, "workspace/bot-clean.data"));
+    assert!(exists(&disk, &format!("{dirty}/draft")));
+    assert!(exists(&disk, &format!("{ignored}/.env")));
+    assert!(exists(&disk, &format!("{lost}/app.log")));
+    assert_eq!(disk.report().unwrap()["classes"][0]["count"], 1);
+    Ok(())
+}
+
+#[test]
+fn checkout_setup_refuses_unmanaged_roots_and_supplied_git_metadata() {
+    for path in [
+        "../workspace/tasks/t",
+        "tmp/scratch",
+        "home/repo",
+        "workspace/repos/base",
+        "workspace/tasks/.locks",
+        "workspace/tasks/t",
+    ] {
+        let mut data = reading(json!({"files":{"workspace/tasks/t/.gitignore":"build/"}}));
+        if path == "workspace/tasks/t" {
+            data.files
+                .insert("workspace/.git/config".into(), "synthetic".into());
+        }
+        assert!(DiskCleanup::with_checkouts(&data, &[path]).is_err());
+    }
+}

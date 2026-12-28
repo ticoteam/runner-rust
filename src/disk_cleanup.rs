@@ -1,10 +1,12 @@
 //! Synthetic disk-pressure lifecycle. The only filesystem authority is a new private
 //! TempDir. Capacity, assignments, process holds and provider results are inputs.
+mod checkout;
 mod folders;
 mod inventory;
 mod safety;
 
 use crate::placement::Lane;
+pub use checkout::Evidence;
 use chrono::{DateTime, Utc};
 use inventory::Kind;
 pub(crate) use inventory::rebuildable;
@@ -60,6 +62,9 @@ pub struct Snapshot {
     /// Fake Git confirms a clean checkout, with all work preserved at origin.
     pub published: BTreeSet<PathBuf>,
     pub tracked: BTreeSet<PathBuf>,
+    /// Only a newly created disposable Git fixture can supply this inventory.
+    #[serde(skip)]
+    pub evidence: Evidence,
     pub sessions: Vec<Session>,
     /// Simulated return values for managed base clone worktree pruning.
     pub git_reclaimed: BTreeMap<PathBuf, u64>,
@@ -262,6 +267,7 @@ pub enum Request {
 pub struct DiskCleanup {
     area: TempDir,
     seeded: bool,
+    evidence: Evidence,
     schedule: Schedule,
     report: Option<Value>,
     pub requests: Vec<Request>,
@@ -270,12 +276,14 @@ pub struct DiskCleanup {
 impl DiskCleanup {
     pub fn new() -> io::Result<Self> {
         let area = tempfile::tempdir()?;
+        fs::File::create_new(area.path().join(".disk-fixture"))?;
         for dir in ["workspace", "tmp", "home"] {
             fs::create_dir(area.path().join(dir))?;
         }
         Ok(Self {
             area,
             seeded: false,
+            evidence: Evidence::default(),
             schedule: Schedule::default(),
             report: None,
             requests: Vec::new(),
@@ -306,6 +314,9 @@ impl DiskCleanup {
         refresh: impl FnOnce(&mut Snapshot),
     ) -> io::Result<Option<Sweep>> {
         reading.validate()?;
+        if !safety::file(&self.root().join(".disk-fixture")) {
+            return Err(io::Error::other("missing disposable disk marker"));
+        }
         if !self.seeded {
             safety::seed(self.root(), reading)?;
             self.seeded = true;
@@ -319,6 +330,9 @@ impl DiskCleanup {
             Sweep::Daily => sweep_mark(reading.total_bytes),
             Sweep::Generated => u64::MAX,
         };
+        let mut observed = reading.clone();
+        observed.evidence.clone_from(&self.evidence);
+        let reading = &observed;
         let mut ledger = Ledger::default();
         let candidates = inventory::plan(
             self.area.path(),
@@ -332,6 +346,7 @@ impl DiskCleanup {
         // Refresh may change holds or assignments. It cannot endorse new
         // file contents on behalf of the original publication check.
         live.files.clone_from(&reading.files);
+        live.evidence.clone_from(&reading.evidence);
         let mut batch = 0;
         let mut maintenance = false;
         for candidate in candidates {

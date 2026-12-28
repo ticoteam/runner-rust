@@ -50,6 +50,7 @@ pub enum Control {
 
 struct Admission {
     gate: Gate,
+    signal: watch::Sender<Control>,
     start: Start,
     resumable: bool,
 }
@@ -861,7 +862,16 @@ impl Engine {
                 }
                 Err(e) => match e.downcast_ref::<Refusal>().map(|r| r.code.as_str()) {
                     Some("start_wait") => {
-                        admission.gate.refused();
+                        if admission.gate.refused() {
+                            admission.signal.send_if_modified(|current| {
+                                if *current != Control::Run {
+                                    return false;
+                                }
+                                *current = Control::Drain { safe: true };
+                                true
+                            });
+                            return Ok(false);
+                        }
                         continue;
                     }
                     Some("payer_wait") => return Err(LeaseLost.into()),
@@ -929,6 +939,7 @@ impl Engine {
         }
         let mut admission = Admission {
             gate,
+            signal: authority.signal.clone(),
             start,
             resumable: false,
         };

@@ -16,34 +16,47 @@ enum Progress {
     Returning,
 }
 
+#[derive(Default)]
+struct State {
+    progress: Progress,
+    closing: bool,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Gate(Arc<Mutex<Progress>>);
+pub(crate) struct Gate(Arc<Mutex<State>>);
 impl Gate {
     pub fn begin(&self, resumable: bool) -> bool {
         let mut state = self.0.lock().unwrap();
-        if *state == Progress::Returning {
+        if state.progress == Progress::Returning {
             return false;
         }
-        *state = if resumable {
+        state.progress = if resumable {
             Progress::Running
         } else {
             Progress::CannotResume
         };
         true
     }
-    pub fn refused(&self) {
+    /// A pending start must resolve. If it was refused after a drain began,
+    /// return the claim immediately, even when the supervisor is asleep.
+    pub fn refused(&self) -> bool {
         let mut state = self.0.lock().unwrap();
-        if *state != Progress::Returning {
-            *state = Progress::Queued;
-        }
+        let returning = state.closing || state.progress == Progress::Returning;
+        state.progress = if returning {
+            Progress::Returning
+        } else {
+            Progress::Queued
+        };
+        returning
     }
     pub fn poll(&self, clock: &Clock, now: Instant) -> Wake {
         let mut state = self.0.lock().unwrap();
-        if *state == Progress::Returning {
+        if state.progress == Progress::Returning {
             return Wake::Idle;
         }
+        state.closing = clock.closed(now);
         let update = clock.updating.and_then(|start| {
-            let default = if *state == Progress::CannotResume {
+            let default = if state.progress == Progress::CannotResume {
                 1200
             } else {
                 300
@@ -53,9 +66,11 @@ impl Gate {
         let stop = clock.stopping.map(|start| start + Duration::from_secs(300));
         let burst = clock.burst.map(|b| b.cutoff);
         let deadline = [update, stop, burst].into_iter().flatten().min();
-        if (*state == Progress::Queued && clock.closed(now)) || deadline.is_some_and(|t| t <= now) {
-            let safe = *state != Progress::CannotResume;
-            *state = Progress::Returning;
+        if (state.progress == Progress::Queued && state.closing)
+            || deadline.is_some_and(|t| t <= now)
+        {
+            let safe = state.progress != Progress::CannotResume;
+            state.progress = Progress::Returning;
             return Wake::Return { safe };
         }
         deadline.map_or(Wake::Idle, Wake::At)
@@ -195,7 +210,12 @@ mod tests {
         assert!(running.begin(true) && unsafe_turn.begin(false) && refused.begin(true));
         clock.update(now);
         clock.update(later(100));
-        refused.refused();
+        assert!(!refused.refused());
+        let pending = Gate::default();
+        assert!(pending.begin(true));
+        assert_eq!(pending.poll(&clock, now), Wake::At(later(300)));
+        assert!(pending.refused());
+        assert!(!pending.begin(true));
         assert_eq!(
             refused.poll(&clock, later(100)),
             Wake::Return { safe: true }

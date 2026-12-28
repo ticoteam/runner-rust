@@ -338,7 +338,12 @@ impl Start {
             }
             if let Some(pct) = engine.pressure.waiting().filter(|_| !self.allocated) {
                 self.release();
-                if !self.report_wait(&engine.hub, &path, pct).await? {
+                let proceed = tokio::select! {
+                    biased;
+                    _ = control.wait_for(|v| *v != Control::Run) => return Ok(false),
+                    reply = self.report_wait(&engine.hub,&path,pct)=>reply?,
+                };
+                if !proceed {
                     return Ok(false);
                 }
             } else {
@@ -358,8 +363,16 @@ impl Start {
                 self.decorate(&mut body);
                 flight::mark(&engine.store, id, "start_asked");
                 let sent = Instant::now();
-                let place: Place =
-                    serde_json::from_value(engine.hub.post(&path, &body, "").await?)?;
+                // A reservation never authorizes execution by itself. We can
+                // abandon its read on drain. The /started decision is distinct.
+                let place: Place = tokio::select! {
+                    biased;
+                    _ = control.wait_for(|v| *v != Control::Run) => {
+                        self.release();
+                        return Ok(false);
+                    }
+                    reply = engine.hub.post(&path,&body,"") => serde_json::from_value(reply?)?,
+                };
                 if place.stop == Some(true) || *control.borrow() != Control::Run {
                     self.release();
                     return Ok(false);

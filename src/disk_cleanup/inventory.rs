@@ -171,7 +171,10 @@ fn departed(path: &Path, snap: &Snapshot) -> bool {
 }
 
 fn published(root: &Path, snap: &Snapshot, checkout: &Path) -> bool {
-    if !snap.published.contains(checkout) || overlaps(checkout, &snap.locked) {
+    if !snap.published.contains(checkout)
+        || overlaps(checkout, &snap.locked)
+        || !snap.evidence.confirms(root, checkout, snap)
+    {
         return false;
     }
     let git = checkout.join(".git");
@@ -179,18 +182,12 @@ fn published(root: &Path, snap: &Snapshot, checkout: &Path) -> bool {
     if !directory {
         return file(&root.join(git));
     }
-    [
-        "index.lock",
-        "MERGE_HEAD",
-        "REVERT_HEAD",
-        "CHERRY_PICK_HEAD",
-        "rebase-apply",
-        "rebase-merge",
-        "BISECT_LOG",
-        "sequencer",
-    ]
-    .iter()
-    .all(|marker| root.join(&git).join(marker).symlink_metadata().is_err())
+    UNFINISHED.iter().all(|marker| {
+        root.join(&git)
+            .join(marker)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 #[derive(Clone)]
@@ -215,6 +212,7 @@ pub(super) struct Candidate {
     policy: Policy,
     newest: u64,
     order: (u8, u64),
+    members: std::collections::BTreeMap<PathBuf, [u8; 32]>,
 }
 
 impl Candidate {
@@ -332,7 +330,9 @@ impl Candidate {
         };
         let checked = inspect(root, &self.rel, self.kind, snap);
         self.eligible(root, snap, sweep, &checked)?;
-        if (checked.newest, checked.bytes) != (self.newest, self.bytes) {
+        if (checked.newest, checked.bytes) != (self.newest, self.bytes)
+            || checked.members != self.members
+        {
             return Err("changed");
         }
         let path = root.join(&self.rel);
@@ -413,16 +413,20 @@ impl Planner<'_> {
             Policy::Orphan(_) if !scan.repos.is_empty() => (1, !scan.bytes),
             _ => (stage, !scan.bytes),
         };
-        let item = Candidate {
+        let mut item = Candidate {
             kind,
             bytes: scan.bytes,
             rel,
             policy,
             newest: scan.newest,
             order,
+            members: Default::default(),
         };
         match item.eligible(self.root, self.snap, self.sweep, &scan) {
-            Ok(()) => self.candidates.push(item),
+            Ok(()) => {
+                item.members = scan.members;
+                self.candidates.push(item);
+            }
             Err(why) => self.tally.retain(kind, why, item.bytes),
         }
     }

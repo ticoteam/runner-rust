@@ -61,13 +61,16 @@ jobs:
         run: |
           set -o pipefail
           export DRAIN_METRICS="$RUNNER_TEMP/update-drain.json"
+          export DRAIN_START_METRICS="$RUNNER_TEMP/start-drain.json"
           python3 scripts/sample.py tests cargo test --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
       - name: Retain managed drain timing samples
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: update-drain
-          path: ${{ runner.temp }}/update-drain.json
+          path: |
+            ${{ runner.temp }}/update-drain.json
+            ${{ runner.temp }}/start-drain.json
           if-no-files-found: error
       - name: Map reference assertions
         if: always() && hashFiles('reference/runner-rs/src/main.rs') != ''

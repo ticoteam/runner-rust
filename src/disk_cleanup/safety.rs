@@ -79,8 +79,24 @@ pub(super) fn file(path: &Path) -> bool {
 }
 
 const PACKAGE_LIMIT: u64 = 1024 * 1024;
+pub(super) const UNFINISHED: &[&str] = &[
+    "index.lock",
+    "HEAD.lock",
+    "config.lock",
+    "packed-refs.lock",
+    "shallow.lock",
+    "locked",
+    "MERGE_HEAD",
+    "REVERT_HEAD",
+    "CHERRY_PICK_HEAD",
+    "rebase-apply",
+    "rebase-merge",
+    "BISECT_LOG",
+    "BISECT_START",
+    "sequencer",
+];
 
-fn contents(path: &Path, limit: u64) -> Option<Vec<u8>> {
+pub(super) fn contents(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     if !file(path) {
         return None;
@@ -299,6 +315,7 @@ pub(super) struct Scan {
     pub repos: Vec<PathBuf>,
     pub bare: bool,
     pub shared: bool,
+    pub members: std::collections::BTreeMap<PathBuf, [u8; 32]>,
 }
 
 impl Scan {
@@ -314,9 +331,45 @@ fn matches_publication(root: &Path, path: &Path, len: u64, snap: &Snapshot) -> b
         return false;
     };
     let Some(expected) = snap.files.get(rel) else {
-        return false;
+        return snap.evidence.git_file_matches(root, rel);
     };
     len == expected.len() as u64 && contents(path, len).as_deref() == Some(expected.as_bytes())
+}
+
+// Resolve only inside the disposable fixture, inspecting components in order.
+// A missing .git target can be a stale registration. Malformed records,
+// symlinks, and references outside the fixture never establish that.
+fn scratch_registration(root: &Path, top: &Path, entry: &Path, snap: &Snapshot) -> bool {
+    let Some(record) = text(&entry.join("gitdir")) else {
+        return false;
+    };
+    let target = Path::new(record.trim());
+    if !target.ends_with(".git") {
+        return false;
+    }
+    let joined = entry.join(target);
+    let Ok(relative) = joined.strip_prefix(root) else {
+        return false;
+    };
+    let mut at = PathBuf::new();
+    let mut missing = false;
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => at.push(name),
+            Component::CurDir => continue,
+            Component::ParentDir if !missing && at.pop() => continue,
+            _ => return false,
+        }
+        if snap.mounts.iter().any(|m| at.starts_with(m)) {
+            return false;
+        }
+        match root.join(&at).symlink_metadata() {
+            Ok(m) if m.is_dir() || m.is_file() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing = true,
+            _ => return false,
+        }
+    }
+    missing || root.join(at).starts_with(top)
 }
 
 pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> Scan {
@@ -334,6 +387,10 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
     }
     if overlaps(rel, &snap.keep) {
         result.stop("credential_name");
+        return result;
+    }
+    if snap.evidence.lost_checkout(root, rel) {
+        result.stop("changed");
         return result;
     }
     if overlaps(rel, &snap.locked) || snap.held.as_ref().is_some_and(|h| overlaps(rel, h)) {
@@ -400,6 +457,21 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
             result.stop("credential_name");
         }
         if meta.is_file()
+            && result.reason.is_none()
+            && matches!(
+                kind,
+                Kind::FinishedTaskCache | Kind::MigratedCache | Kind::HomeCache
+            )
+        {
+            if let Some(bytes) = contents(&path, 8 * 1024 * 1024) {
+                result
+                    .members
+                    .insert(path.clone(), Sha256::digest(bytes).into());
+            } else {
+                result.stop("unreadable");
+            }
+        }
+        if meta.is_file()
             && matches!(
                 kind,
                 Kind::OrphanedBotData
@@ -433,14 +505,21 @@ pub(super) fn inspect(root: &Path, rel: &Path, kind: Kind, snap: &Snapshot) -> S
         if path
             .parent()
             .is_some_and(|parent| parent.ends_with(".git/worktrees"))
+            && !(kind == Kind::Tmp
+                && meta.is_dir()
+                && scratch_registration(root, &top, &path, snap))
         {
             result.stop("linked_worktree");
         }
-        if path.ends_with(".git/index.lock")
-            || path.ends_with(".git/MERGE_HEAD")
-            || path.ends_with(".git/rebase-merge")
+        if path.parent().is_some_and(|p| p.ends_with(".git"))
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| UNFINISHED.contains(&name))
         {
-            result.stop("in_use");
+            // A new lock is also a change to the publication manifest.
+            // The live hold is the actionable reason to retain the checkout.
+            result.reason = Some("in_use");
         }
         if meta.is_dir() {
             let Ok(entries) = path.read_dir() else {

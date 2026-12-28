@@ -139,6 +139,7 @@ struct Supervisor {
     report_compute: bool,
     disk: Option<crate::disk_cleanup::DiskCleanup>,
     disk_details: bool,
+    departed: crate::jobs::SessionSweep,
     clock: Clock,
     start: Instant,
     limit: usize,
@@ -298,7 +299,9 @@ impl Supervisor {
             mem_pct: pressure["mem_pct"].as_f64(),
             psi_some10: pressure["psi_some10"].as_f64(),
         });
+        self.departed.observe();
         let refreshed = if full && let Ok(rows) = hub.get("runners/assignments").await {
+            self.departed.answer(&rows);
             polls.synced(Instant::now());
             self.assignments = offers::candidates(rows);
             self.burst.refresh(hub).await;
@@ -380,6 +383,25 @@ impl Supervisor {
         if let Some(fixture) = local.integrations.get("disk").filter(|v| v.is_object()) {
             let mut reading = crate::disk_cleanup::Snapshot::from_fixture(fixture)?;
             reading.protect_lanes(self.active.values().map(|active| &active.lane));
+            if local.integrations["departed_sessions"] == true
+                && self.active.is_empty()
+                && !self.engine.has_kept()
+                && !self.update.draining()
+                && !self.jobs.busy()
+                && reading.mounts.is_empty()
+                && reading.locked.is_empty()
+                && reading.keep.is_empty()
+                && reading.busy_tasks.is_empty()
+                && reading.busy_bots.is_empty()
+            {
+                self.departed.schedule(
+                    &self.jobs,
+                    reading.held.clone(),
+                    reading.free_bytes < crate::disk_cleanup::low_mark(reading.total_bytes),
+                );
+            } else {
+                self.departed.protect();
+            }
             let owner = self.disk.take();
             let (owner, report) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                 let mut owner = match owner {
@@ -400,6 +422,7 @@ impl Supervisor {
                 };
             }
         } else {
+            self.departed.protect();
             self.disk = None;
         }
         let work = self.jobs.report();
@@ -740,6 +763,7 @@ impl Supervisor {
         let id = id.to_owned();
         attempt["bot"] = json!(lane_info.bot);
         attempt["lane"] = json!(lane_info.name);
+        self.departed.protect();
         let gate = Gate::default();
         let (control, _) = watch::channel(Control::Run);
         let wake = Arc::new(Notify::new());
@@ -820,6 +844,7 @@ impl Supervisor {
             }
             if self.closing && !*self.report_shutdown.borrow() {
                 self.report_shutdown.send_replace(true);
+                self.departed.protect();
                 self.services.cancel_watchers();
                 if let Some(inbox) = &mut self.inbox {
                     inbox.close();
@@ -966,6 +991,7 @@ impl Supervisor {
                         }
                         Signal::Frame(hint) => hint,
                     };
+                    if matches!(hint.kind.as_str(),"ready"|"reset"|"assignments"){self.departed.wake();}
                     if hint.kind == "ready" {
                         polls.ready();
                         hints.stream_ready(&hint.data["release"]);
@@ -1057,6 +1083,7 @@ pub async fn run_with_stops(
         report_compute: false,
         disk: None,
         disk_details: false,
+        departed: Default::default(),
         clock,
         start: Instant::now(),
         claims: placement::Claims::default(),
@@ -1069,6 +1096,7 @@ pub async fn run_with_stops(
         assignments: json!([]),
     };
     let result = runner.drive(once, stops).await;
+    runner.departed.finish().await;
     runner.report_shutdown.send_replace(true);
     runner.side.stop().await;
     runner.faults.report(&runner.engine.hub).await;

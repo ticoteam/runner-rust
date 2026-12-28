@@ -1535,6 +1535,18 @@ relate("follow", sidecar, "failed_save_retries_and_bad_or_unremovable_holds_stay
 relate("follow", sidecar, "no_hold_keeps_claims_open_on_unavailable_or_failed_sidecar",
        "a_docker_runner_whose_updater_does_not_answer_keeps_claiming")
 
+departed_sessions = "src/jobs/worktrees/session/departed/tests"
+relate("sessions", departed_sessions, "fresh_answers_and_live_holds_protect_sessions_across_batches "
+       "managed_departure_uses_only_the_normal_assignment_poll",
+       "low_disk_and_wake_evict_departed_bot_worktrees_in_batches")
+relate("disk_clean", "tests/disk_cleanup",
+       "departed_checkout_rechecks_assignment_open_path_and_git_lock_before_removal",
+       "a_departed_bot_that_returns_or_starts_a_git_step_during_the_check_keeps_its_checkout")
+relate("execute/tests","tests/drain_start",
+       "restart_returns_pending_places_but_waits_for_the_start_decision",
+       "planned_drain_resolves_the_in_flight_start_before_deciding_to_hand_back",
+       "drain_execute_returns_workers_waiting_for_initial_or_renewed_start_places")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

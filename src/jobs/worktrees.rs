@@ -23,6 +23,7 @@ mod memory;
 mod report;
 mod retired;
 mod session;
+pub(crate) use session::departed::SessionSweep;
 mod turn;
 pub(crate) use turn::{Checkout, Checkouts};
 
@@ -54,6 +55,8 @@ struct Marker {
     expected_head: String,
     checkout_target: String,
     checkout_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_bot: Option<String>,
     backup_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     starting_head: Option<String>,
@@ -78,7 +81,7 @@ struct Tree {
     recovery: Option<retired::Request>,
 }
 
-fn generated(path: &str) -> bool {
+pub(crate) fn generated(path: &str) -> bool {
     let mut parent = "";
     for part in path.split('/') {
         if matches!(
@@ -184,6 +187,7 @@ impl Tree {
             expected_head: String::new(),
             checkout_target: String::new(),
             checkout_state: "queued".into(),
+            session_bot: None,
             backup_head: None,
             starting_head: None,
             recovery_from: None,
@@ -428,6 +432,7 @@ impl Tree {
         let fields = out.as_object_mut().unwrap();
         fields.remove("report");
         fields.remove("parking");
+        fields.remove("session_bot");
         if fields.remove("recovery_from").is_some() {
             out["recovery_branch_missing"] = json!(true);
         }

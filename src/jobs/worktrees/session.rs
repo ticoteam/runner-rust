@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod departed;
 mod snapshot;
 use snapshot::Snapshot;
 
@@ -142,6 +143,23 @@ pub(super) async fn open(
     repo.verify()?;
     let mut session = claim(root, repo, task).await?;
     let tree = &mut session.tree;
+    // A session seen under multiple owners is never a departure candidate.
+    if let Some(bot) = input["bot"]
+        .as_str()
+        .map(|name| name.trim_start_matches("bot:"))
+        && key(bot).is_ok()
+    {
+        let owner = match &tree.marker.session_bot {
+            Some(prior) if prior != bot => "",
+            _ => bot,
+        };
+        if tree.marker.session_bot.as_deref() != Some(owner) {
+            tree.marker.session_bot = Some(owner.into());
+            if tree.known {
+                super::save(&tree.file, &tree.marker)?;
+            }
+        }
+    }
     if tree.marker.parking.is_some() {
         tree.resume_parking().await?;
     }
@@ -228,18 +246,20 @@ impl Tree {
         format!("refs/tico/session-wip/{}", self.marker.task_id)
     }
 
-    fn check_age(&self) -> Result<()> {
+    fn last_use(&self) -> Result<std::time::SystemTime> {
         let admin = self.registration()?;
-        for path in [
-            self.dir.clone(),
-            inside(&admin, "index")?,
-            inside(&admin, "logs/HEAD")?,
-        ] {
-            ensure!(
-                path.metadata()?.modified()?.elapsed()? >= Duration::from_secs(86400),
-                "recent session activity"
-            );
+        let mut latest = self.dir.metadata()?.modified()?;
+        for name in ["index", "logs/HEAD"] {
+            latest = latest.max(inside(&admin, name)?.metadata()?.modified()?);
         }
+        Ok(latest)
+    }
+
+    fn check_age(&self) -> Result<()> {
+        ensure!(
+            self.last_use()?.elapsed()? >= Duration::from_secs(86400),
+            "recent session activity"
+        );
         Ok(())
     }
 
@@ -300,6 +320,16 @@ impl Tree {
     }
 
     async fn park(&mut self, root: &Path, prune: bool) -> Result<()> {
+        self.park_with(root, prune, |from, to| Ok(fs::rename(from, to)?))
+            .await
+    }
+
+    async fn park_with(
+        &mut self,
+        root: &Path,
+        prune: bool,
+        move_dir: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
         self.save_session(root, prune).await?;
         let parking = self.check_archive().await?;
         let head = parking.data.head.clone();
@@ -315,7 +345,12 @@ impl Tree {
                 && Snapshot::capture(self).await? == parking.data,
             "session ownership changed"
         );
-        fs::rename(&self.dir, &slot)?;
+        if let Err(error) = move_dir(&self.dir, &slot) {
+            // Keep the checkout in place. Recovery compares its bytes to the
+            // archive before retiring the provisional marker.
+            self.resume_parking().await?;
+            return Err(error);
+        }
         self.finish_park().await?;
         if identity(&slot)? == original {
             plain_folder(&slot)?;
