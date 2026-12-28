@@ -2,6 +2,7 @@ use super::*;
 
 #[cfg(test)]
 mod frames;
+mod retry;
 mod windows;
 pub(crate) use windows::CodexPlan;
 
@@ -9,6 +10,7 @@ pub(crate) use windows::CodexPlan;
 pub(super) struct Session {
     children: HashSet<String>,
     pub(super) ended: HashSet<String>,
+    retries: retry::Retries,
     tokens: Option<[u64; 3]>,
     limits: CodexPlan,
     delivered: Vec<Value>,
@@ -38,10 +40,17 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| error["message"].as_str())
+        .or_else(|| error["message"].as_str().filter(|s| !s.is_empty()))
         .or_else(|| error.as_str())
         .map(str::to_owned)
-        .unwrap_or_else(|| error.to_string().replace("\":", "\": "));
+        .unwrap_or_else(|| {
+            error
+                .to_string()
+                .replace("\":", "\": ")
+                .chars()
+                .take(500)
+                .collect()
+        });
     let info = &error["codexErrorInfo"];
     let kind = info
         .as_str()
@@ -52,9 +61,14 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
         .to_ascii_lowercase()
         .replace('_', "");
     let quota = kind.contains("ratelimit") || kind.contains("usagelimit");
+    // Workspace discovery returns an I/O error with no structured status.
+    let routing_refused = ["message", "additionalDetails"]
+        .iter()
+        .any(|key| string(&error[*key]).contains("workspace routing discovery unauthorized (401)"));
     let code = match string(info) {
         "usageLimitExceeded" | "rateLimitExceeded" => Some(429),
         "unauthorized" => Some(401),
+        _ if routing_refused => Some(401),
         _ => info
             .as_object()
             .and_then(|o| o.values().find_map(|v| v["httpStatusCode"].as_u64())),
@@ -62,7 +76,7 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
     let lower = text.to_ascii_lowercase();
     let login_changed = lower.contains("since logged out or signed in to another account");
     if terminal
-        && (code == Some(401) || lower.contains("401 unauthorized"))
+        && (code == Some(401) || kind == "unauthorized" || lower.contains("401 unauthorized"))
         && !login_changed
         && failure(&text)["auth_rejected"] != true
     {
@@ -72,15 +86,18 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
         // even when its own message suggests a short retry.
         text.push_str(" (usage limit)");
     } else if !is_limit(&text) {
-        if code == Some(429) {
-            text.push_str(" (status 429)");
-        } else if kind.contains("overloaded") {
+        if kind.contains("overloaded") {
             text.push_str(" (overloaded)");
+        } else if code == Some(429) {
+            text.push_str(" (status 429)");
         } else if code == Some(503) {
             text.push_str(" (status 503)");
         }
     }
     let mut fields = json!({"error":text,"limit":is_limit(&text)});
+    if terminal && !login_changed && failure(&text)["auth_rejected"] == true {
+        fields["auth_rejected"] = json!(true);
+    }
     if terminal && code == Some(429) {
         fields["code"] = json!("api_error_429");
         fields["class"] = json!("usage_limit");
@@ -139,7 +156,11 @@ impl Adapter {
     }
 
     pub(super) fn codex_begin(&mut self) {
-        if self.settings["require_existing_session"] == true
+        if self.connected && self.codex.retries.stalled() {
+            self.fail(failure(
+                "Codex has not finished interrupting a stalled turn",
+            ));
+        } else if self.settings["require_existing_session"] == true
             && (self.thread.is_none() || self.thread_id() != self.settings["thread_id"].as_str())
         {
             self.fail(failure("Codex continuation requires its original thread"));
@@ -424,7 +445,10 @@ impl Adapter {
             return;
         }
         let child = tid.filter(|v| self.codex.children.contains(*v));
-        if child.is_some() {
+        if let Some(thread) = child {
+            if let Some(key) = turn {
+                self.observe_codex_retry(thread, key, method, p);
+            }
             if matches!(method, "item/completed" | "item/started") {
                 self.codex_item(&p["item"], method == "item/completed", child);
             }
@@ -432,6 +456,12 @@ impl Adapter {
         }
         if tid.is_some() && self.thread.is_some() && tid != self.thread_id() {
             return;
+        }
+        if let (Some(thread), Some(key)) = (tid, turn)
+            && self.thread_id() == Some(thread)
+            && (self.turn_id() == Some(key) || method == "turn/completed")
+        {
+            self.observe_codex_retry(thread, key, method, p);
         }
         if turn.is_some_and(|v| self.codex.ended.contains(v)) {
             return;
@@ -615,6 +645,9 @@ impl Adapter {
         }
         if kind == "subAgentActivity" {
             let child = string(&item["agentThreadId"]);
+            if child.trim().is_empty() || self.thread_id() == Some(child) {
+                return;
+            }
             self.codex.children.insert(child.to_owned());
             let status = &item["kind"];
             self.emit("tool",json!({"item_id":format!("agent:{child}"),"parent_id":parent,"tool":"subagent","status":status,

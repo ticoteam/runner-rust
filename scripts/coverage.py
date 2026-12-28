@@ -1714,6 +1714,54 @@ relate("worktrees", conflicts, "ambiguous_merged_names_keep_the_merge",
 relate("worktrees", conflicts, "only_safe_unrelated_edits_are_saved_with_the_task_side",
        "an_unrelated_unstaged_edit_that_is_not_utf8_is_saved_and_removed")
 
+relate("execute/tests", "tests/runner",
+       "a_held_primary_never_starts_and_unavailable_fallback_matches_the_shared_fixture",
+       "a_held_logins_fallback_that_fails_before_it_starts_ends_the_turn_unstarted_on_the_hold")
+relate("execute/tests", "tests/runner", "repeated_start_wait_does_not_requeue_a_held_login_for_quota",
+       "a_held_logins_fallback_whose_start_is_refused_stays_interrupted_so_the_server_skips_it")
+preparation_cases = "tests/preparation_races"
+relate("execute/tests", preparation_cases,
+       "immediate_and_short_preparation_keep_the_claim_grant "
+       "blocked_lane_progresses_during_release_then_waits_for_a_fresh_grant",
+       "preparation_keeps_a_place_and_only_a_blocked_lane_releases_it",
+       "preparation_inside_the_grace_keeps_its_place_and_longer_work_gives_it_back")
+relate("execute/tests", preparation_cases,
+       "refused_release_finishes_failed_preparation_before_returning",
+       "failed_start_place_release_finishes_inflight_preparation_before_returning")
+relate("execute/tests", preparation_cases,
+       "stop_interrupts_checkout_without_waiting_for_the_release_reply "
+       "a_stop_in_the_release_response_prevents_more_preparation",
+       "a_stop_ends_a_wait_for_the_checkout_and_begins_no_further_preparation")
+relate("execute/tests", preparation_cases, "drain_returns_a_blocked_task_or_a_pending_regrant_once",
+       "drain_cancels_the_fresh_start_grant_after_placement_finishes")
+
+relate("execute/tests", preparation_cases, "owner_limit_below_and_above_capacity_gates_the_next_request",
+       "the_owners_turn_limit_decides_how_many_starts_this_computer_admits")
+relate("hosts/claude", "tests/failed_tools", "pinned_claude_failure_details_follow_the_two_failed_calls",
+       "a_failed_bash_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing")
+supplement("hosts/claude", "tests/failed_tools", "only_the_terminal_notification_reports_a_background_failure",
+           "a_subagent_a_steer_moved_runs_on_until_it_ends_and_keeps_its_failure")
+retry_tests = "tests/codex_retry"
+relate("hosts/codex", retry_tests, "first_notice_fixes_the_deadline_and_last_notice_decides_the_failure",
+       "a_retry_loop_that_never_recovers_fails_the_turn_ten_minutes_after_its_first_notice",
+       "a_subagent_ending_on_a_retrying_turn_does_not_put_its_deadline_off",
+       "a_401_codex_kept_retrying_ends_as_a_refused_sign_in",
+       "retry_stalled_keeps_turn_running_until_turn_completed")
+relate("hosts/codex", retry_tests, "only_model_progress_or_a_terminal_frame_cancels_a_run",
+       "model_output_after_a_retry_notice_ends_its_deadline")
+relate("hosts/codex", retry_tests, "parent_and_child_progress_are_independent "
+       "managed_expiry_interrupts_only_the_stalled_turn_and_persists_a_refusal",
+       "a_subagent_turn_that_keeps_retrying_is_ended_too")
+relate("hosts/codex", retry_tests, "additional_details_and_structured_limits_apply_to_both_terminal_paths",
+       "a_structured_overload_is_capacity_and_a_quota_stays_a_quota",
+       "a_rate_limit_is_a_usage_limit_that_holds_the_plan",
+       "an_errors_additional_details_are_its_text")
+relate("hosts/codex", retry_tests, "only_terminal_refusals_suspend_the_matching_synthetic_login",
+       "a_401_on_a_codex_login_of_its_own_is_a_rejected_sign_in",
+       "a_401_from_workspace_routing_is_a_refused_sign_in")
+supplement("hosts/codex", retry_tests, "managed_expiry_interrupts_only_the_stalled_turn_and_persists_a_refusal",
+           "a_401_from_workspace_routing_is_a_refused_sign_in")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

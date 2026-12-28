@@ -294,7 +294,7 @@ async fn route(
         ["attempts", id, "started"] => {
             hub.start_keys.push(k.clone());
             hub.start_bodies.push(body.clone());
-            if *id == "wait" && k == "started:wait" {
+            if (*id == "wait" && k == "started:wait") || *id == "held-refused" {
                 return bad(StatusCode::CONFLICT, "start_wait");
             }
             hub.starts.push(id.to_string());
@@ -588,6 +588,76 @@ async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
         assert_eq!(body["outcome"], "completed");
         assert_eq!(body["text"], "Synthetic reply");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_primary_never_starts_and_unavailable_fallback_matches_the_shared_fixture()
+-> Result<()> {
+    let Some(root) = std::env::var_os("TICO_FIXTURES") else {
+        return Ok(());
+    };
+    let expected: Value = serde_json::from_slice(&std::fs::read(
+        std::path::PathBuf::from(root).join("held_fallback_unstarted.json"),
+    )?)?;
+    let mut missing = attempt("held-missing", "claude", "ok");
+    missing["config"] = expected["config"].clone();
+    let mut none = attempt("held-none", "claude", "ok");
+    none["config"]["primary_held"] = expected["config"]["primary_held"].clone();
+    none["config"]["fallback"] = json!(false);
+    let mut pick = attempt("held-pick", "claude", "ok");
+    pick["config"]["primary_held"] = expected["config"]["primary_held"].clone();
+    pick["config"]["fallback"] = json!({"harness":"codex","model":"synthetic"});
+    let fixture = Fixture::new(vec![missing, none, pick]).await?;
+    fixture.run(true).await?;
+    let h = fixture.hub.lock().unwrap();
+    assert_eq!(h.starts, ["held-pick"]);
+    let actual: Vec<_> = h.events["held-missing"]
+        .iter()
+        .map(|event| json!({"kind":event["kind"],"payload":event["payload"]}))
+        .collect();
+    assert_eq!(json!(actual), expected["events"]);
+    let body = &h.saved["complete:held-missing"];
+    for (field, value) in expected["completion"].as_object().unwrap() {
+        assert_eq!(&body[field], value, "{field}");
+    }
+    assert!(body.get("fallback").is_none());
+    let body = &h.saved["complete:held-none"];
+    assert_eq!(body["outcome"], "failed");
+    assert_eq!(body["limited"], true);
+    assert_eq!(body["primary_held"], true);
+    assert!(body.get("fallback").is_none());
+    assert_eq!(h.events["held-none"].len(), 1);
+    assert_eq!(h.events["held-none"][0]["kind"], "error");
+    let body = &h.saved["complete:held-pick"];
+    assert_eq!(body["outcome"], "completed");
+    assert_eq!(body["primary_held"], true);
+    assert_eq!(body["fallback"], "codex");
+    assert!(body.get("primary_limited").is_none());
+    assert_eq!(h.events["held-pick"][0]["payload"]["fallback"], "codex");
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_start_wait_does_not_requeue_a_held_login_for_quota() -> Result<()> {
+    let mut row = attempt("held-refused", "claude", "ok");
+    row["config"]["primary_held"] = json!("2099-01-01T02:40:00Z");
+    row["config"]["fallback"] = json!({"harness":"codex","model":"synthetic"});
+    let fixture = Fixture::new(vec![row]).await?;
+    fixture.run(true).await?;
+    let h = fixture.hub.lock().unwrap();
+    assert_eq!(h.start_keys.len(), 5);
+    assert!(h.starts.is_empty());
+    assert!(
+        h.start_bodies
+            .windows(2)
+            .all(|pair| pair[0]["thread_id"] == pair[1]["thread_id"])
+    );
+    let body = &h.saved["complete:held-refused"];
+    assert_eq!(body["outcome"], "interrupted");
+    assert_eq!(body["primary_held"], true);
+    assert_eq!(body["last_seq"], 0);
+    assert!(body.get("fallback").is_none() && body.get("limited").is_none());
     Ok(())
 }
 

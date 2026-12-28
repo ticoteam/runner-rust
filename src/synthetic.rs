@@ -142,6 +142,23 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
+                if matches!(case, "retry-child" | "retry-refused") {
+                    let (target, key) = if case == "retry-child" {
+                        send(json!({"method":"thread/started","params":{"thread":{
+                            "id":"child","parentThreadId":thread}}}))?;
+                        send(json!({"method":"turn/started","params":{"threadId":"child",
+                            "turn":{"id":"work"}}}))?;
+                        ("child", "work")
+                    } else {
+                        (thread.as_str(), turn.as_str())
+                    };
+                    send(
+                        json!({"method":"error","params":{"threadId":target,"turnId":key,
+                        "willRetry":true,"error":{"message":"Reconnecting","codexErrorInfo":"other",
+                        "additionalDetails":"workspace routing discovery unauthorized (401)"}}}),
+                    )?;
+                    continue;
+                }
                 if case.starts_with("busy-") {
                     anyhow::ensure!(p["threadId"] == thread, "busy retry changed threads");
                     let input = p["input"].as_array().expect("turn input");
@@ -370,6 +387,25 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
             }
             ("codex", "turn/interrupt" | "turn/steer") => {
+                if case == "retry-child" {
+                    anyhow::ensure!(method == "turn/interrupt");
+                    anyhow::ensure!(p["threadId"] == "child" && p["turnId"] == "work");
+                    send(answer(json!({})))?;
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":"child",
+                        "turn":{"id":"work","status":"interrupted"}}}),
+                    )?;
+                    send(
+                        json!({"method":"item/completed","params":{"threadId":thread,
+                        "turnId":turn,"item":{"id":"a","type":"agentMessage",
+                        "phase":"final_answer","text":"Parent continued"}}}),
+                    )?;
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":thread,
+                        "turn":{"id":turn,"status":"completed"}}}),
+                    )?;
+                    continue;
+                }
                 if case == "goal-drain" {
                     anyhow::ensure!(method == "turn/interrupt");
                     anyhow::ensure!(p["turnId"] == turn && p["threadId"] == thread);
@@ -449,6 +485,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("claude" | "claude-code", "user") => {
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                if case == "claude-failed-tool" {
+                    send(json!({"type":"assistant","message":{"id":"test","content":[
+                            {"type":"tool_use","id":"check","name":"Bash",
+                             "input":{"command":"DEMO_TOKEN=private-sample-one cargo test"}}]}}))?;
+                    send(json!({"type":"user","message":{"content":[
+                            {"type":"tool_result","tool_use_id":"check","is_error":true,
+                             "content":"Exit code 2\nBearer private-sample-two\nOne case failed"}]}}))?;
+                }
                 if case == "claude-background" {
                     if frame["priority"].is_null() {
                         send(

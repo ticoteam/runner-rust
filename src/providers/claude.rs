@@ -2,6 +2,8 @@ use super::*;
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod failures;
+
 #[derive(Default)]
 pub(super) struct Stream {
     tools: HashMap<String, Call>,
@@ -53,6 +55,8 @@ impl Stream {
 struct Call {
     fields: Value,
     awaiting_input: bool,
+    command: String,
+    omit_output: bool,
 }
 
 // Claude 5.1+ can place an introduction immediately after a thinking block.
@@ -447,10 +451,11 @@ impl Adapter {
                 .claude
                 .tools
                 .iter()
-                .filter(|(_, call)| {
+                .filter(|(key, call)| {
                     call.fields["subagent"].is_object()
                         && call.fields["parent_id"].is_null()
                         && call.fields["background"] != true
+                        && call.fields["item_id"] == key.as_str()
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -582,9 +587,13 @@ impl Adapter {
                 let results = list(&msg["content"])
                     .iter()
                     .filter(|b| b["type"] == "tool_result");
-                let launched = results.clone().count() == 1
-                    && (result["status"] == "async_launched"
-                        || result["backgroundTaskId"].is_string());
+                let result = if results.clone().count() == 1 {
+                    result
+                } else {
+                    &Value::Null
+                };
+                let launched =
+                    result["status"] == "async_launched" || result["backgroundTaskId"].is_string();
                 for b in results {
                     let key = string(&b["tool_use_id"]);
                     let failed = b["is_error"] == true || result["interrupted"] == true;
@@ -597,7 +606,8 @@ impl Adapter {
                         .get(key)
                         .is_some_and(|call| call.fields["background"] != true)
                     {
-                        self.end_tool(key, if failed { "failed" } else { "completed" }, result);
+                        let status = if failed { "failed" } else { "completed" };
+                        self.end_tool(key, status, result, &b["content"], false);
                     }
                 }
             }
@@ -738,7 +748,7 @@ impl Adapter {
                     "error" | "failed" => "failed",
                     _ => "interrupted",
                 };
-                self.end_tool(key, status, &frame["usage"]);
+                self.end_tool(key, status, &frame["usage"], &frame["summary"], true);
             }
             _ => {}
         }
@@ -754,7 +764,11 @@ impl Adapter {
         if key.is_empty() {
             return;
         }
-        let name = string(&block["name"]);
+        let name = block["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("tool");
+        let label = self.tool_label(name);
         let first = self.turn.seen.insert(key.to_owned());
         let was_background = if first {
             // A streamed tool can be the last frame before a result. Do not
@@ -780,40 +794,48 @@ impl Adapter {
             let Some(call) = self.turn.claude.tools.get(key) else {
                 return;
             };
-            if early || !call.awaiting_input || call.fields["tool"] != name {
+            if early || !call.awaiting_input || call.fields["tool"] != label {
                 return;
             }
             call.fields["background"] == true
         };
         let input = if early { &Value::Null } else { &block["input"] };
-        let mut fields = json!({"tool":name,"parent_id":parent,"item_id":key,"status":"started"});
+        let parent = parent.map(|id| self.tool_label(id));
+        let item = self.tool_label(key);
+        let mut fields = json!({"tool":label,"parent_id":parent,"item_id":item,"status":"started"});
         let background = name == "Monitor" || input["run_in_background"] == true;
         if background || was_background {
             fields["background"] = json!(true);
         }
         if matches!(name, "Task" | "Agent") {
-            fields["subagent"] = json!({"id":key,"parent_id":parent,"type":input["subagent_type"],
-                "model":input["model"],"status":"started"});
+            let field = |key: &str| input[key].as_str().map(|s| self.tool_label(s));
+            fields["subagent"] = json!({"id":item,"parent_id":parent,"type":field("subagent_type"),
+                "model":field("model"),"status":"started"});
         }
-        self.turn.claude.tools.insert(
-            key.to_owned(),
-            Call {
-                fields: fields.clone(),
-                awaiting_input: early,
-            },
-        );
+        let command = self.tool_command(name, input);
+        let call = Call {
+            fields: fields.clone(),
+            awaiting_input: early,
+            command: command.chars().take(300).collect(),
+            omit_output: name.starts_with("mcp__") || name == "Skill",
+        };
+        self.turn.claude.tools.insert(key.to_owned(), call);
         if name == "Bash" {
             if let Value::Object(labels) = shell_fields(string(&input["command"])) {
                 fields.as_object_mut().unwrap().extend(labels);
             }
+            fields["summary"] = json!(self.tool_label(string(&fields["summary"])));
         } else {
-            fields["summary"] = if early || name.starts_with("mcp__") || name == "Skill" {
-                json!("")
+            fields["summary"] = if name == "Monitor" {
+                shell_fields(&command)["summary"].clone()
             } else {
-                json!(tool_summary(input))
+                json!(command.chars().take(120).collect::<String>())
             };
-            if name == "Skill" && skill_label(string(&input["skill"])) {
-                fields["skill"] = input["skill"].clone();
+            if name == "Skill" {
+                let skill = self.tool_label(string(&input["skill"]));
+                if skill_label(&skill) {
+                    fields["skill"] = json!(skill);
+                }
             }
             if !first && fields["summary"] == "" && (!background || was_background) {
                 return;
@@ -834,7 +856,7 @@ impl Adapter {
         }
     }
 
-    fn end_tool(&mut self, key: &str, status: &str, usage: &Value) {
+    fn end_tool(&mut self, key: &str, status: &str, usage: &Value, output: &Value, notice: bool) {
         let Some(call) = self.turn.claude.tools.remove(key) else {
             return;
         };
@@ -856,7 +878,17 @@ impl Adapter {
                 }
             }
         }
+        let output = if call.omit_output {
+            &Value::Null
+        } else {
+            output
+        };
+        let detail =
+            (status == "failed").then(|| self.tool_failure(&tool, call.command, output, notice));
         self.emit("tool", tool);
+        if let Some(failed) = detail {
+            self.emit("diagnostic", json!({"failed_tool":failed}));
+        }
     }
 
     fn claude_limits(&mut self, info: &Value) {

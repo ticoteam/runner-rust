@@ -398,8 +398,10 @@ async fn a_parked_grant_stops_on_definitive_lease_loss() -> Result<()> {
     assert!(f.engine.store.done("parked")?.exists());
     assert!(!f.engine.store.pending("parked")?.exists());
     let trace = f.trace.lock().unwrap();
-    assert_eq!(trace.posts.len(), 2);
-    assert_eq!(trace.posts[0].path, "attempts/parked/start-place");
-    assert_eq!(trace.posts[1].path, "attempts/parked/renew");
+    let paths: Vec<_> = trace.posts.iter().map(|post| post.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["attempts/parked/start-place", "attempts/parked/renew"]
+    );
     Ok(())
 }

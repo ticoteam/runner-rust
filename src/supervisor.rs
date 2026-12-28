@@ -586,6 +586,17 @@ impl Supervisor {
         }
         if !self.closing && !self.update.draining() {
             if retry_files {
+                if features["run_diagnostics"] == true {
+                    let engine = self.engine.clone();
+                    let mut stop = self.report_shutdown.subscribe();
+                    self.publications.spawn(async move {
+                        tokio::select! {
+                            _=stop.wait_for(|closed| *closed) => (),
+                            _=engine.upload_failed_tools(None) => (),
+                        }
+                        Ok(())
+                    });
+                }
                 let files = self.engine.integrations.clone();
                 let mut shutdown = self.report_shutdown.subscribe();
                 self.publications.spawn(async move {

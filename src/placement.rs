@@ -250,6 +250,18 @@ pub struct Start {
     validity: Duration,
 }
 
+fn stop(signal: &watch::Sender<Control>, reason: Option<String>) {
+    signal.send_if_modified(|v| {
+        if *v != Control::Run {
+            return false;
+        }
+        *v = reason
+            .filter(|s| !s.is_empty())
+            .map_or(Control::Interrupt, Control::Stop);
+        true
+    });
+}
+
 impl Start {
     pub fn new(attempt: &Value, managed: bool) -> Self {
         let seconds = attempt["start_reservation_seconds"].as_f64().unwrap_or(30.);
@@ -278,12 +290,27 @@ impl Start {
         self.grant = None;
     }
 
-    pub(crate) async fn defer_preparation(&mut self, hub: &Hub, id: &str) -> Result<()> {
+    pub(crate) async fn defer_preparation(
+        &mut self,
+        hub: &Hub,
+        id: &str,
+        signal: &watch::Sender<Control>,
+    ) -> Result<()> {
         self.release();
         if self.managed {
             let path = format!("attempts/{}/start-place", segment(id)?);
-            hub.post(&path, &json!({"waiting":"pre-start requirements"}), "")
-                .await?;
+            let waiting = json!({"waiting":"pre-start requirements"});
+            let mut control = signal.subscribe();
+            // This request can only relinquish a reservation. A pending
+            // response must never delay a stop or a planned handback.
+            let reply = tokio::select! {
+                biased;
+                _ = control.wait_for(|v| *v != Control::Run) => return Ok(()),
+                reply = hub.post(&path, &waiting, "") => reply?,
+            };
+            if reply["stop"] == true {
+                stop(signal, reply["stop_reason"].as_str().map(str::to_owned));
+            }
         }
         Ok(())
     }
@@ -428,14 +455,7 @@ pub async fn renew(hub: Hub, id: String, control: watch::Sender<Control>, lease:
                 };
                 deadline = sent + lifetime(answer.lease_seconds.unwrap_or(60.), 10.);
                 if answer.stop == Some(true) {
-                    let reason = answer.stop_reason.filter(|s| !s.is_empty());
-                    control.send_if_modified(|v| {
-                        if *v != Control::Run {
-                            return false;
-                        }
-                        *v = reason.map_or(Control::Interrupt, Control::Stop);
-                        true
-                    });
+                    stop(&control, answer.stop_reason);
                 }
             }
             Ok(Err(e)) if e.downcast_ref::<Refusal>().is_some_and(Refusal::retry) => (),

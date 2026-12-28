@@ -93,3 +93,42 @@ impl Worker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        state::Config,
+        turn::{Engine, LeaseLost},
+    };
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_cancelled_placement_cannot_return_an_already_lost_claim() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let path = dir.path().join("runner.json");
+        std::fs::write(
+            &path,
+            json!({"synthetic":true,"url":format!("http://{}",socket.local_addr()?)}).to_string(),
+        )?;
+        let engine = Engine::new(&Config::open(&path)?)?;
+        let (sender, control) = watch::channel(Control::Run);
+        sender.send_replace(Control::Lost);
+        let finish = async {
+            for held in [true, false] {
+                let err = engine
+                    .unstarted("cancelled", &control, held)
+                    .await
+                    .unwrap_err();
+                assert!(err.is::<LeaseLost>());
+            }
+            assert!(!engine.store.pending("cancelled")?.exists());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result=finish=>result,
+            _=socket.accept()=>panic!("sent a request after losing the lease"),
+        }
+    }
+}

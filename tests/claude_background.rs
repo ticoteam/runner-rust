@@ -166,12 +166,15 @@ fn a_steer_moves_only_open_main_agents_and_notifications_end_them_once() {
         let notice = json!({"type":"system","subtype":"task_notification","task_id":task,
             "status":"error","usage":{"tool_uses":3,"duration_ms":25}});
         let done = events(a.receive(notice.clone()));
-        assert_eq!(done.len(), 1);
+        assert_eq!(done.len(), 2);
         assert_eq!(done[0]["item_id"], id);
         assert_eq!(done[0]["status"], "failed");
         assert_eq!(done[0]["background"], true);
         assert_eq!(done[0]["subagent"]["tool_uses"], 3);
         assert_eq!(done[0]["subagent"]["duration_ms"], 25);
+        assert_eq!(done[1]["kind"], "diagnostic");
+        assert_eq!(done[1]["failed_tool"]["item_id"], id);
+        assert_eq!(done[1]["failed_tool"]["output_tail"], "");
         assert!(a.receive(notice).is_empty());
     }
     assert!(a.receive(result("done")).is_empty());

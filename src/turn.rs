@@ -1,9 +1,11 @@
 mod authority;
 mod capacity;
 mod capture;
+mod failed_tools;
 mod fragments;
 mod grant;
 mod handoff;
+mod held;
 mod inputs;
 mod leases;
 mod observations;
@@ -300,6 +302,15 @@ impl Worker {
                     let _ = self.child.kill().await;
                 }
                 Effect::Event(mut event) => {
+                    if event["kind"] == "diagnostic" && event["failed_tool"].is_object() {
+                        failed_tools::record(store, id, event["failed_tool"].take()).await;
+                        continue;
+                    }
+                    if event["kind"] == "turn_failed" && self.adapter.codex_child_event(&event) {
+                        // A subagent's interrupt still goes to the server.
+                        // Its failure cannot settle or suspend the parent.
+                        continue;
+                    }
                     if event["kind"] == "turn_failed"
                         && event["capacity"] == true
                         && event["limit"] == true
@@ -467,6 +478,7 @@ impl Report {
 pub struct Engine {
     pub diagnostics: crate::perf::Diagnostics,
     pub(crate) usage_features: Arc<Mutex<crate::meter::Features>>,
+    run_diagnostics: Arc<std::sync::atomic::AtomicBool>,
     pub notes_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub session_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub snapshot_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -486,7 +498,7 @@ pub struct Engine {
     synthetic_faults: bool,
     pub(crate) attempt_grants: bool,
     pub(crate) burst_fence: watch::Sender<bool>,
-    capacity_delay: Duration,
+    fast_capacity_fixture: bool,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
@@ -502,6 +514,7 @@ impl Engine {
         Ok(Self {
             diagnostics: Default::default(),
             usage_features: Default::default(),
+            run_diagnostics: Default::default(),
             notes_enabled: Default::default(),
             session_enabled: Default::default(),
             snapshot_enabled: Default::default(),
@@ -515,11 +528,7 @@ impl Engine {
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
             bot_workspaces: config.integrations["bot_workspaces"] == true,
-            capacity_delay: if config.integrations["fast_capacity_fixture"] == true {
-                Duration::from_millis(2)
-            } else {
-                Duration::from_secs(2)
-            },
+            fast_capacity_fixture: config.integrations["fast_capacity_fixture"] == true,
             synthetic_faults: config.integrations["faults"]["synthetic"] == true,
             catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
@@ -532,6 +541,10 @@ impl Engine {
         })
     }
     pub(crate) fn thread_features(&self, flags: &Value) {
+        self.run_diagnostics.store(
+            flags["run_diagnostics"] == true,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         *self.threads.lock().unwrap() = handoff::Features {
             thread: flags["attempt_thread"] == true,
             source: flags["source_continue"] == true,
@@ -887,11 +900,24 @@ impl Engine {
         Ok(false)
     }
 
-    async fn unstarted(&self, id: &str, control: &watch::Receiver<Control>) -> Result<()> {
+    async fn unstarted(
+        &self,
+        id: &str,
+        control: &watch::Receiver<Control>,
+        held: bool,
+    ) -> Result<()> {
+        // Renewal can publish the loss between the outer select's first
+        // poll and the parked placement's wakeup. No claim remains to return.
+        if *control.borrow() == Control::Lost {
+            return Err(LeaseLost.into());
+        }
         if *self.burst_fence.borrow() || matches!(*control.borrow(), Control::Drain { .. }) {
             return self.hand_back(id).await;
         }
         let mut body = self.snapshot(json!({"outcome":"interrupted","text":"","last_seq":0}));
+        if held {
+            body["primary_held"] = json!(true);
+        }
         if let Control::Stop(reason) = &*control.borrow() {
             body["text"] = json!(reason);
         }
@@ -932,11 +958,16 @@ impl Engine {
         let grant = match grant::bind(attempt) {
             Ok(None) => None,
             Ok(Some(value)) if self.attempt_grants => Some(value),
-            _ => return self.unstarted(id, &control).await,
+            _ => return self.unstarted(id, &control, false).await,
+        };
+        let mut held = if grant.is_none() {
+            held::Hold::read(&attempt["config"])
+        } else {
+            None
         };
         let mut start = Start::new(attempt, places);
         if !start.acquire(self, id, &mut control).await? {
-            return self.unstarted(id, &control).await;
+            return self.unstarted(id, &control, held.is_some()).await;
         }
         let mut admission = Admission {
             gate,
@@ -985,19 +1016,21 @@ impl Engine {
             attempt,
             self.bot_workspaces && !self.python_pi,
         )?;
-        let placement = if space.scratch() {
+        let placement = if space.scratch() || *control.borrow() != Control::Run {
             Ok(None)
         } else {
+            let preparing = control.clone();
             let checkout = async {
-                let mut prepared = self.catalog.prepare(attempt, control.clone()).await?;
+                let mut prepared = self.catalog.prepare(attempt, preparing.clone()).await?;
                 if space.personal() {
                     prepared.to_mut()["worktree"] = Value::Null;
                 }
                 let selected = self
                     .checkouts
-                    .wait(&self.store.0, &prepared, control.clone())
+                    .wait(&self.store.0, &prepared, preparing.clone())
                     .await?;
-                if let Some(checkout) = &selected {
+                let running = *preparing.borrow() == Control::Run;
+                if running && let Some(checkout) = &selected {
                     space.prepare_copy(checkout).await?;
                 }
                 Ok::<_, anyhow::Error>(selected)
@@ -1006,17 +1039,25 @@ impl Engine {
             match tokio::time::timeout(Duration::from_millis(1500), &mut checkout).await {
                 Ok(ready) => ready,
                 Err(_) => {
-                    let deferred = admission.start.defer_preparation(&self.hub, id).await;
-                    // Let any Git operation finish with its locks in scope.
-                    let ready = checkout.await;
+                    // Keep polling Git with its locks in scope, even if the
+                    // release is slow or fails. A release failure takes priority.
+                    let release =
+                        admission
+                            .start
+                            .defer_preparation(&self.hub, id, &admission.signal);
+                    let (deferred, ready) = tokio::join!(release, checkout);
                     deferred?;
+                    if ready.is_ok() && !admission.start.acquire(self, id, &mut control).await? {
+                        stream.abort().await;
+                        return self.unstarted(id, &control, held.is_some()).await;
+                    }
                     ready
                 }
             }
         };
         if *control.borrow() != Control::Run {
             stream.abort().await;
-            return self.unstarted(id, &control).await;
+            return self.unstarted(id, &control, held.is_some()).await;
         }
         let checkout = match placement {
             Ok(placement) => placement,
@@ -1045,7 +1086,15 @@ impl Engine {
                 .map(|selected| selected.directory.as_path()),
             placed.to_mut(),
         );
-        let mut options = providers.into_iter().enumerate().peekable();
+        if let Some(hold) = &mut held {
+            hold.choose(attempt, &mut providers);
+        }
+        // Preserve original indices so a held primary never owns the fallback's binding.
+        let mut options = providers
+            .into_iter()
+            .enumerate()
+            .skip(usize::from(held.is_some()))
+            .peekable();
         while let Some((index, mut settings)) = options.next() {
             let account = match self
                 .accounts
@@ -1114,7 +1163,7 @@ impl Engine {
             flight::mark(&self.store, id, "skills_ready");
             if first && !admission.start.acquire(self, id, &mut control).await? {
                 stream.abort().await;
-                return self.unstarted(id, &control).await;
+                return self.unstarted(id, &control, held.is_some()).await;
             }
             let paths = space.paths(
                 &key,
@@ -1182,7 +1231,7 @@ impl Engine {
                         .await?
                     {
                         stream.abort().await;
-                        return self.unstarted(id, &control).await;
+                        return self.unstarted(id, &control, held.is_some()).await;
                     }
                     acknowledged = true;
                 }
@@ -1244,7 +1293,7 @@ impl Engine {
                 match result {
                     None => {
                         stream.abort().await;
-                        return self.unstarted(id, &control).await;
+                        return self.unstarted(id, &control, held.is_some()).await;
                     }
                     Some(Ok(Ok(()))) => compacted = true,
                     Some(_) if settings["require_existing_session"] == true => {
@@ -1284,7 +1333,7 @@ impl Engine {
                 }
                 if first && !admission.start.acquire(self, id, &mut control).await? {
                     stream.abort().await;
-                    return self.unstarted(id, &control).await;
+                    return self.unstarted(id, &control, held.is_some()).await;
                 }
             }
             worker.skills = skill_dir;
@@ -1304,7 +1353,7 @@ impl Engine {
             let mut effects = match prepared {
                 None => {
                     stream.abort().await;
-                    return self.unstarted(id, &control).await;
+                    return self.unstarted(id, &control, held.is_some()).await;
                 }
                 Some(Ok(Ok(effects))) => effects,
                 Some(_) if !acknowledged && settings["require_existing_session"] == true => {
@@ -1340,9 +1389,12 @@ impl Engine {
                         .await?
                 {
                     stream.abort().await;
-                    return self.unstarted(id, &control).await;
+                    return self.unstarted(id, &control, held.is_some()).await;
                 }
                 acknowledged = true;
+                if let Some(hold) = &held {
+                    hold.announce(&stream).await?;
+                }
                 stream.append("status", json!({"waiting":""})).await?;
                 if self.synthetic_faults && settings["synthetic_case"] == "worker-panic" {
                     panic!("synthetic worker fault");
@@ -1513,6 +1565,7 @@ impl Engine {
             if !lost
                 && keep
                 && (report.outcome == "completed" || ended_interrupt)
+                && !worker.adapter.codex_retry_pending()
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
             {
@@ -1578,10 +1631,19 @@ impl Engine {
         flight::mark(&self.store, id, "model_done");
         // Ordinary preparation failures return the unstarted grant.
         if !acknowledged {
-            report.outcome = "interrupted";
+            if let Some(hold) = &held
+                && *control.borrow() == Control::Run
+            {
+                hold.unavailable(&stream, &mut report).await?;
+            } else {
+                report.outcome = "interrupted";
+            }
         }
         let usage = std::mem::take(&mut report.meter).finish(*self.usage_features.lock().unwrap());
         let mut body = report.completion();
+        if held.is_some() {
+            body["primary_held"] = json!(true);
+        }
         if let Some(usage) = usage {
             body["usage"] = usage;
         }
@@ -1650,6 +1712,9 @@ impl Engine {
         flight::mark(&self.store, id, "flushed");
         state::write(&pending, &body)?;
         let can_upload = *control.borrow() != Control::Lost;
+        if can_upload {
+            self.upload_failed_tools(Some(id)).await;
+        }
         if can_upload && let Some(trace) = capture {
             trace.upload(&self.hub, id).await;
         }
@@ -1692,6 +1757,12 @@ impl Engine {
         // One in-flight request, owned by this turn. Provider output and
         // interrupts remain readable while a quiet hub holds the response.
         let mut inputs = FuturesUnordered::new();
+        let capacity_delay = if self.fast_capacity_fixture {
+            worker.adapter.accelerate_codex_retry_fixture();
+            Duration::from_millis(2)
+        } else {
+            Duration::from_secs(2)
+        };
         let mut overloads = 0;
         let mut grace = None;
         let mut started = false;
@@ -1786,13 +1857,7 @@ impl Engine {
                 let running = grace.is_none() && *control.borrow() == Control::Run;
                 if running
                     && let Some(retry) = worker
-                        .capacity_retry(
-                            &mut overloads,
-                            self.capacity_delay,
-                            report,
-                            stream,
-                            control,
-                        )
+                        .capacity_retry(&mut overloads, capacity_delay, report, stream, control)
                         .await?
                 {
                     effects = retry;
@@ -1846,7 +1911,11 @@ impl Engine {
             }
             let claude_due = worker.adapter.claude_deadline();
             let acp_due = worker.adapter.acp_silence_deadline();
+            let codex_due = worker.adapter.codex_retry_deadline();
             effects = tokio::select! {
+                _=async{if let Some(at)=codex_due{sleep_until(at).await}},if grace.is_none() && codex_due.is_some()=>{
+                    worker.adapter.expire_codex_retries()
+                },
                 _=async{if let Some(at)=acp_due{sleep_until(at).await}},if grace.is_none() && acp_due.is_some()=>{
                     worker.adapter.acp_silence()
                 },
