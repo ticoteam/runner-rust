@@ -1,0 +1,486 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Session {
+    children: HashSet<String>,
+    ended: HashSet<String>,
+    tokens: Option<[u64; 3]>,
+    limits: Value,
+    unarchived: bool,
+}
+
+fn policy() -> Value {
+    json!({"granular":{"mcp_elicitations":true,"request_permissions":false,
+        "rules":false,"sandbox_approval":false,"skill_approval":false}})
+}
+
+fn error_fields(error: &Value, terminal: bool) -> Value {
+    let mut text = error["additionalDetails"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| error["message"].as_str())
+        .or_else(|| error.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string().replace("\":", "\": "));
+    let info = &error["codexErrorInfo"];
+    let code = match string(info) {
+        "usageLimitExceeded" | "rateLimitExceeded" => Some(429),
+        "unauthorized" => Some(401),
+        _ => info
+            .as_object()
+            .and_then(|o| o.values().find_map(|v| v["httpStatusCode"].as_u64())),
+    };
+    let lower = text.to_ascii_lowercase();
+    let login_changed = lower.contains("since logged out or signed in to another account");
+    if terminal
+        && (code == Some(401) || lower.contains("401 unauthorized"))
+        && !login_changed
+        && failure(&text)["auth_rejected"] != true
+    {
+        text.push_str(" (authentication_error)");
+    } else if !is_limit(&text) {
+        if code == Some(429) {
+            text.push_str(" (usage limit)");
+        } else if code == Some(503) || info == "serverOverloaded" {
+            text.push_str(" (overloaded)");
+        }
+    }
+    let mut fields = json!({"error":text,"limit":is_limit(&text)});
+    if terminal && code == Some(429) {
+        fields["code"] = json!("api_error_429");
+        fields["class"] = json!("usage_limit");
+    } else if terminal && code == Some(401) && !login_changed {
+        fields["code"] = json!("api_error_401");
+        fields["class"] = json!("permission_error");
+    }
+    fields
+}
+
+impl Adapter {
+    pub(super) fn codex_begin(&mut self) {
+        if self.connected {
+            self.codex_prompt();
+        } else {
+            self.codex = Session::default();
+            self.request("initialize",json!({
+                "clientInfo":{"name":"tico-keeper","title":"Tico keeper","version":"0.1"},
+                "capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}
+            }));
+        }
+    }
+
+    fn codex_open(&mut self) {
+        let limit = count(&self.settings["compact_at"]);
+        let mut params = json!({
+            "cwd":self.setting("cwd","."),"approvalPolicy":policy(),"approvalsReviewer":"user",
+            "sandbox":"danger-full-access",
+            "config":{"features.memories":false,"shell_environment_policy":{"inherit":"core","set":{}},
+                "model_auto_compact_token_limit":if limit > 0 { limit } else { 250_000 }}
+        });
+        copy_nonempty(&mut params, "model", &self.settings["model"]);
+        copy_nonempty(
+            &mut params["config"],
+            "model_verbosity",
+            &self.settings["verbosity"],
+        );
+        if !self.effort().is_empty() {
+            params["config"]["model_reasoning_effort"] = json!(self.effort());
+        }
+        if let Some(saved) = &self.thread {
+            params["threadId"] = json!(saved);
+            params["excludeTurns"] = json!(true);
+            self.request("thread/resume", params);
+        } else {
+            self.request("thread/start", params);
+        }
+    }
+
+    fn codex_prompt(&mut self) {
+        let text = self.turn.prompt.trim();
+        let thread = json!({"threadId":self.thread});
+        let (command, arg) = text.split_once(' ').unwrap_or((text, ""));
+        match command {
+            "/compact" => self.request("thread/compact/start", thread),
+            "/review" => {
+                let target = if arg.is_empty() {
+                    json!({"type":"uncommittedChanges"})
+                } else {
+                    json!({"type":"custom","instructions":arg})
+                };
+                self.request(
+                    "review/start",
+                    json!({"threadId":self.thread,"target":target}),
+                );
+            }
+            "/goal" if arg == "clear" => self.request("thread/goal/clear", thread),
+            "/goal" if arg == "pause" => self.request(
+                "thread/goal/set",
+                json!({"threadId":self.thread,"status":"paused"}),
+            ),
+            "/goal" if !arg.is_empty() => {
+                self.request(
+                    "thread/goal/set",
+                    json!({"threadId":self.thread,"status":"active","objective":arg}),
+                );
+            }
+            _ => self.codex_send(),
+        }
+    }
+
+    fn codex_send(&mut self) {
+        let prompt = self
+            .turn
+            .prompt
+            .strip_prefix("/goal ")
+            .unwrap_or(&self.turn.prompt);
+        let input = if prompt.is_empty() {
+            json!([])
+        } else {
+            json!([{"type":"text","text":prompt}])
+        };
+        let mut params = json!({"threadId":self.thread,"input":input,"approvalPolicy":policy(),
+            "approvalsReviewer":"user","summary":"auto","sandboxPolicy":{"type":"dangerFullAccess"}});
+        copy_nonempty(&mut params, "cwd", &self.settings["cwd"]);
+        if !self.effort().is_empty() {
+            params["effort"] = json!(self.effort());
+        }
+        if let Some(model) = self.settings["model"].as_str().filter(|s| !s.is_empty()) {
+            let mut mode = json!({"model":model});
+            copy_nonempty(&mut mode, "reasoning_effort", &params["effort"]);
+            params["model"] = json!(model);
+            params["collaborationMode"] = json!({"mode":"default","settings":mode});
+        }
+        self.request("turn/start", params);
+    }
+
+    fn codex_response(&mut self, msg: &Value) {
+        let Some(key) = msg["id"].as_u64() else {
+            return;
+        };
+        let Some(method) = self.pending.remove(&key) else {
+            return;
+        };
+        if !msg["error"].is_null() && method != "skills/extraRoots/set" {
+            let fields = error_fields(&msg["error"], true);
+            let text = string(&fields["error"]).to_ascii_lowercase();
+            match method {
+                "thread/resume" if text.contains("archived") && !self.codex.unarchived => {
+                    self.codex.unarchived = true;
+                    self.request("thread/unarchive", json!({"threadId":self.thread}));
+                }
+                "thread/resume"
+                    if self.settings["require_existing_session"] != true
+                        && (text.contains("not found") || text.contains("no rollout")) =>
+                {
+                    self.thread = None;
+                    self.confirmed = false;
+                    self.codex_open();
+                }
+                "turn/steer" => self.emit("steer_refused", fields),
+                "turn/interrupt" => self.emit("error", fields),
+                "thread/goal/set" if self.turn.prompt == "/goal pause" => {
+                    self.request("thread/goal/clear", json!({"threadId":self.thread}))
+                }
+                _ => self.fail(fields),
+            }
+            return;
+        }
+        let result = &msg["result"];
+        match method {
+            "initialize" => {
+                self.write(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+                if list(&self.settings["skill_roots"]).is_empty() {
+                    self.codex_open();
+                } else {
+                    self.request(
+                        "skills/extraRoots/set",
+                        json!({"extraRoots":self.settings["skill_roots"]}),
+                    );
+                }
+            }
+            "thread/unarchive" | "skills/extraRoots/set" => self.codex_open(),
+            "thread/start" | "thread/resume" => {
+                if let Some(tid) = result["thread"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.thread = Some(tid.to_owned());
+                    self.connected = true;
+                    self.codex_prompt();
+                } else {
+                    self.fail(failure("Codex returned no thread id"));
+                }
+            }
+            "turn/start" | "review/start" => {
+                if let Some(turn) = result["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.turn.id = Some(turn.to_owned());
+                } else {
+                    self.fail(failure("Codex returned no turn id"));
+                }
+            }
+            "thread/goal/set" if self.turn.prompt != "/goal pause" => self.codex_send(),
+            "thread/goal/clear" | "thread/goal/set" | "thread/compact/start" => {
+                self.turn.id = Some(id());
+                self.finish(json!({"status":"completed"}));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn codex_receive(&mut self, msg: &Value) {
+        let Some(method) = msg["method"].as_str() else {
+            self.codex_response(msg);
+            return;
+        };
+        let p = &msg["params"];
+        if !msg["id"].is_null() {
+            // Keep human questions out of the unattended approval path.
+            let result = match method {
+                "mcpServer/elicitation/request" => json!({"action":"cancel","content":null}),
+                "item/tool/requestUserInput" => json!({"answers":{}}),
+                "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    json!({"decision":"decline"})
+                }
+                _ => {
+                    self.write(json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}}));
+                    return;
+                }
+            };
+            self.write(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}));
+            return;
+        }
+        let tid = p["threadId"].as_str();
+        let turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
+        if method == "thread/started" {
+            let thread = &p["thread"];
+            let parent = thread["parentThreadId"].as_str().or_else(|| {
+                thread
+                    .pointer("/source/subAgent/thread_spawn/parent_thread_id")
+                    .and_then(Value::as_str)
+            });
+            if let Some(key) = thread["id"].as_str() {
+                if parent
+                    .is_some_and(|v| self.thread_id() == Some(v) || self.codex.children.contains(v))
+                {
+                    self.codex.children.insert(key.to_owned());
+                } else if self.thread.is_none() && parent.is_none() {
+                    self.thread = Some(key.to_owned());
+                }
+            }
+            return;
+        }
+        let child = tid.filter(|v| self.codex.children.contains(*v));
+        if child.is_some() {
+            if matches!(method, "item/completed" | "item/started") {
+                self.codex_item(&p["item"], method == "item/completed", child);
+            }
+            return;
+        }
+        if tid.is_some() && self.thread.is_some() && tid != self.thread_id() {
+            return;
+        }
+        if turn.is_some_and(|v| self.codex.ended.contains(v)) {
+            return;
+        }
+        if self.active() && self.turn.id.is_some() && turn.is_some() && turn != self.turn_id() {
+            return;
+        }
+        match method {
+            "turn/started" => {
+                if !self.active() {
+                    self.turn = Turn {
+                        active: true,
+                        ..Default::default()
+                    };
+                }
+                self.thread = tid.map(str::to_owned).or_else(|| self.thread.take());
+                self.turn.id = turn.map(str::to_owned);
+                self.emit("status", json!({"state":"active","tool_events":true}));
+                if !self.confirmed {
+                    self.confirmed = true;
+                    self.emit("thread_confirmed", json!({"session_id":self.thread}));
+                }
+            }
+            "thread/status/changed" => self.out.push(event(
+                "status",
+                tid,
+                None,
+                json!({"state":p["status"]["type"]}),
+            )),
+            "item/agentMessage/delta" => self.emit("delta", json!({"text":p["delta"]})),
+            "item/started" | "item/completed" => {
+                self.codex_item(&p["item"], method == "item/completed", None)
+            }
+            "thread/tokenUsage/updated" => self.codex_tokens(&p["tokenUsage"]),
+            "account/rateLimits/updated" => self.codex_limits(&p["rateLimits"]),
+            "thread/goal/updated" => {
+                let goal = &p["goal"];
+                let status = match string(&goal["status"]) {
+                    "completed" => "met",
+                    "active" | "paused" => string(&goal["status"]),
+                    _ => "stopped",
+                };
+                self.out.push(event("goal",tid,None,json!({"status":status,"objective":goal["objective"],"note":string(&goal["note"])})));
+            }
+            "error" if p["willRetry"] == true || turn.is_none() => {
+                self.out
+                    .push(event("error", tid, turn, error_fields(&p["error"], false)));
+            }
+            "turn/completed" | "error" => {
+                if let Some(key) = turn {
+                    self.codex.ended.insert(key.to_owned());
+                    self.turn.id = Some(key.to_owned());
+                }
+                self.turn.active = true;
+                if method == "error" {
+                    self.fail(error_fields(&p["error"], true));
+                } else if p["turn"]["status"] == "failed" {
+                    self.fail(error_fields(&p["turn"]["error"], true));
+                } else {
+                    self.finish(
+                        json!({"status":p["turn"]["status"].as_str().unwrap_or("completed")}),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn codex_tokens(&mut self, usage: &Value) {
+        let fields = |v: &Value| {
+            [
+                count(&v["inputTokens"]),
+                count(&v["cachedInputTokens"]),
+                count(&v["outputTokens"]),
+            ]
+        };
+        let total = &usage["total"];
+        let numbers = fields(total);
+        let added = match self.codex.tokens.replace(numbers) {
+            Some(prev) => [0, 1, 2].map(|i| numbers[i].saturating_sub(prev[i])),
+            None => fields(&usage["last"]),
+        };
+        self.emit("tokens",json!({"input":total["inputTokens"],"output":total["outputTokens"],
+            "total":total["totalTokens"],"usage":{"input":added[0],"cached":added[1],"output":added[2]}}));
+    }
+
+    fn codex_limits(&mut self, update: &Value) {
+        if update["limitId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s != "codex")
+        {
+            return;
+        }
+        let snapshot = &mut self.codex.limits;
+        let old = snapshot.clone();
+        for field in ["planType", "primary", "secondary"] {
+            if let Some(value) = update.get(field).filter(|v| !v.is_null()) {
+                if let (Some(prev), Some(new)) =
+                    (snapshot[field].as_object_mut(), value.as_object())
+                {
+                    prev.extend(new.clone());
+                } else {
+                    snapshot[field] = value.clone();
+                }
+            }
+        }
+        for key in ["primary", "secondary"] {
+            let window = &snapshot[key];
+            if window.is_object()
+                && (window != &old[key] || snapshot["planType"] != old["planType"])
+            {
+                self.out.push(event("rate_limits",None,None,json!({
+                    "used_percent":window["usedPercent"],"window_minutes":window["windowDurationMins"],
+                    "resets_at":iso(&window["resetsAt"]),"plan_type":snapshot["planType"]
+                })));
+            }
+        }
+    }
+
+    fn codex_item(&mut self, item: &Value, done: bool, parent: Option<&str>) {
+        let kind = string(&item["type"]);
+        let item_id = string(&item["id"]);
+        if !item_id.is_empty()
+            && !self
+                .turn
+                .seen
+                .insert(format!("{parent:?}/{item_id}/{done}"))
+        {
+            return;
+        }
+        if kind == "agentMessage" {
+            if done && parent.is_none() {
+                let mut message = json!({"item_id":item_id,"text":item["text"],"final":item["phase"]=="final_answer"});
+                if item["phase"] == "commentary" {
+                    message["progress"] = json!(true);
+                }
+                self.emit("message", message);
+            }
+            return;
+        }
+        if kind == "subAgentActivity" {
+            let child = string(&item["agentThreadId"]);
+            self.codex.children.insert(child.to_owned());
+            let status = &item["kind"];
+            self.emit("tool",json!({"item_id":format!("agent:{child}"),"parent_id":parent,"tool":"subagent","status":status,
+                "subagent":{"id":child,"parent_id":parent,"type":item["agentPath"],"model":item["model"],"status":status}}));
+            return;
+        }
+        let tool = match kind {
+            "" | "reasoning" | "userMessage" | "contextCompaction" | "plan" => return,
+            "commandExecution" => "shell".to_owned(),
+            "fileChange" => "apply_patch".to_owned(),
+            "mcpToolCall" => format!(
+                "mcp__{}__{}",
+                string(&item["server"]),
+                string(&item["tool"])
+            ),
+            "collabAgentToolCall" => {
+                self.codex.children.extend(
+                    list(&item["receiverThreadIds"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+                string(&item["tool"]).to_owned()
+            }
+            "functionCall" | "functionCallOutput" => {
+                let name = string(&item["name"]);
+                item["namespace"]
+                    .as_str()
+                    .map_or_else(|| name.into(), |ns| format!("{ns}__{name}"))
+            }
+            _ => kind.to_owned(),
+        };
+        let status = if !done {
+            "started"
+        } else if item["status"] == "declined" {
+            "declined"
+        } else if item["status"] == "failed"
+            || item["exitCode"].as_i64().is_some_and(|n| n != 0)
+            || !item["error"].is_null()
+        {
+            "failed"
+        } else {
+            "completed"
+        };
+        let mut fields = json!({"item_id":item_id,"parent_id":parent,"status":status,"tool":tool});
+        if kind == "commandExecution" {
+            let labels = shell_fields(string(&item["command"]));
+            fields["reads_only"] = labels["reads_only"].clone();
+            fields["outside_actions"] = labels["outside_actions"].clone();
+            if !done {
+                fields["summary"] = labels["summary"].clone();
+            }
+        } else if !done {
+            fields["summary"] = if kind == "fileChange" {
+                let paths: Vec<_> = list(&item["changes"])
+                    .iter()
+                    .filter_map(|v| v["path"].as_str())
+                    .collect();
+                json!(paths.join(" ").chars().take(120).collect::<String>())
+            } else {
+                json!("")
+            };
+        }
+        self.emit("tool", fields);
+    }
+}

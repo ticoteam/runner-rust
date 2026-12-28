@@ -1,0 +1,375 @@
+//! Protocol state machines for synthetic CLIs. Callers own the child and its
+//! pipes. Every input produces an ordered list, so backpressure, persistence
+//! and cancellation can all be handled by the same driver.
+mod acp;
+mod claude;
+mod codex;
+mod failure;
+mod pi;
+mod routing;
+mod tools;
+
+pub use failure::{failure, is_limit};
+pub use routing::{Cooldowns, choices, history};
+pub use tools::{shell_fields, tool_summary};
+
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Debug, PartialEq)]
+pub enum Effect {
+    Write(Value),
+    Event(Value),
+    Close,
+    Terminate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Runtime {
+    Claude,
+    Codex,
+    Antigravity,
+    Pi,
+}
+
+fn runtime(name: &str) -> Option<Runtime> {
+    match name {
+        "claude" | "claude-code" => Some(Runtime::Claude),
+        "codex" => Some(Runtime::Codex),
+        "antigravity" | "agy" => Some(Runtime::Antigravity),
+        "pi" => Some(Runtime::Pi),
+        _ => None,
+    }
+}
+
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn count(v: &Value) -> u64 {
+    v.as_u64().or_else(|| string(v).parse().ok()).unwrap_or(0)
+}
+
+fn iso(v: &Value) -> Value {
+    v.as_i64()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map_or(Value::Null, |t| json!(t.to_rfc3339()))
+}
+
+fn copy_nonempty(to: &mut Value, key: &str, from: &Value) {
+    if !string(from).trim().is_empty() {
+        to[key] = from.clone();
+    }
+}
+
+fn event(kind: &str, thread: Option<&str>, turn: Option<&str>, mut fields: Value) -> Effect {
+    fields["kind"] = json!(kind);
+    fields["thread_id"] = json!(thread);
+    fields["turn_id"] = json!(turn);
+    Effect::Event(fields)
+}
+
+#[derive(Default)]
+struct Turn {
+    id: Option<String>,
+    prompt: String,
+    reply: String,
+    active: bool,
+    interrupt: Option<String>,
+    seen: HashSet<String>,
+    error: Option<Value>,
+    claude: claude::Stream,
+    acp: acp::Stream,
+    pi: pi::Stream,
+}
+
+pub struct Adapter {
+    runtime: Runtime,
+    settings: Value,
+    thread: Option<String>,
+    confirmed: bool,
+    connected: bool,
+    turn: Turn,
+    codex: codex::Session,
+    next: u64,
+    pending: HashMap<u64, &'static str>,
+    out: Vec<Effect>,
+}
+
+impl Adapter {
+    pub fn new(name: &str, settings: Value) -> Result<Self> {
+        let Some(runtime) = runtime(name) else {
+            bail!("unsupported provider");
+        };
+        ensure!(settings.is_object(), "expected provider settings");
+        let resume = string(&settings["thread_id"]).trim();
+        ensure!(
+            resume.len() <= 256
+                && resume
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+                && !matches!(resume, "." | "..")
+                && !resume.starts_with('-'),
+            "invalid provider session identifier"
+        );
+        let thread = if !resume.is_empty() {
+            Some(resume.to_owned())
+        } else if matches!(runtime, Runtime::Pi | Runtime::Claude) {
+            Some(id())
+        } else {
+            None
+        };
+        Ok(Self {
+            runtime,
+            confirmed: !resume.is_empty(),
+            thread,
+            settings,
+            connected: false,
+            turn: Turn::default(),
+            codex: codex::Session::default(),
+            pending: HashMap::new(),
+            next: 0,
+            out: Vec::new(),
+        })
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+
+    pub fn turn_id(&self) -> Option<&str> {
+        self.turn.id.as_deref()
+    }
+
+    pub fn active(&self) -> bool {
+        self.turn.active
+    }
+
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        match self.runtime {
+            Runtime::Codex => ["app-server", "-c", "thread_unload_delay_secs=0"]
+                .map(str::to_owned)
+                .to_vec(),
+            Runtime::Claude => self.claude_args(),
+            Runtime::Antigravity => [
+                "acp",
+                "--gemini-dir",
+                self.setting("home", "."),
+                "--app-data-dir",
+                "antigravity-cli",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            Runtime::Pi => self.pi_args(),
+        }
+    }
+
+    fn setting<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.settings[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default)
+    }
+
+    fn effort(&self) -> &str {
+        self.setting("reasoning_effort", self.setting("effort", ""))
+    }
+
+    fn emit(&mut self, kind: &str, fields: Value) {
+        self.out.push(event(
+            kind,
+            self.thread.as_deref(),
+            self.turn.id.as_deref(),
+            fields,
+        ));
+    }
+
+    fn write(&mut self, msg: Value) {
+        self.out.push(Effect::Write(msg));
+    }
+
+    fn request(&mut self, method: &'static str, params: Value) {
+        self.next += 1;
+        self.pending.insert(self.next, method);
+        self.write(json!({"jsonrpc":"2.0","id":self.next,"method":method,"params":params}));
+    }
+
+    fn drain(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// Start a turn. Repeated calls on the same connected adapter reuse its
+    /// process. After exit a newly spawned child resumes the saved session.
+    pub fn begin(&mut self, prompt: &str) -> Vec<Effect> {
+        if self.active() {
+            self.emit(
+                "error",
+                json!({"error":"provider already has an active turn","limit":false}),
+            );
+            return self.drain();
+        }
+        self.pending.clear();
+        self.turn = Turn {
+            prompt: prompt.to_owned(),
+            active: true,
+            id: (self.runtime != Runtime::Codex).then(id),
+            ..Default::default()
+        };
+        match self.runtime {
+            Runtime::Claude => self.claude_begin(prompt),
+            Runtime::Codex => self.codex_begin(),
+            Runtime::Antigravity => self.acp_begin(),
+            Runtime::Pi => self.pi_begin(prompt),
+        }
+        self.drain()
+    }
+
+    pub fn receive(&mut self, frame: Value) -> Vec<Effect> {
+        if !frame.is_object() || (!self.active() && self.runtime != Runtime::Codex) {
+            return vec![];
+        }
+        match self.runtime {
+            Runtime::Codex => self.codex_receive(&frame),
+            Runtime::Antigravity => self.acp_receive(&frame),
+            Runtime::Claude => self.claude_receive(&frame),
+            Runtime::Pi => self.pi_receive(&frame),
+        }
+        self.drain()
+    }
+
+    /// Invalid stdout is diagnostic text only. Never interpret it as a reply.
+    pub fn line(&mut self, line: &str) -> Vec<Effect> {
+        match serde_json::from_str(line) {
+            Ok(frame) => self.receive(frame),
+            Err(_) => {
+                if self.runtime == Runtime::Antigravity && self.active() {
+                    self.turn.acp.note(line);
+                }
+                vec![]
+            }
+        }
+    }
+
+    /// Empty means that no input was written and the caller can queue a turn.
+    pub fn steer(&mut self, text: &str) -> Vec<Effect> {
+        if !self.active() || self.turn.interrupt.is_some() || text.trim().is_empty() {
+            return vec![];
+        }
+        match self.runtime {
+            Runtime::Codex if self.turn.id.is_some() => {
+                self.request("turn/steer", json!({
+                    "threadId":self.thread,"expectedTurnId":self.turn.id,"clientUserMessageId":id(),
+                    "input":[{"type":"text","text":text}]
+                }));
+            }
+            Runtime::Claude => self.claude_input(text, true),
+            Runtime::Antigravity if self.connected => self.acp_prompt(text),
+            Runtime::Pi => self.pi_steer(text),
+            _ => {}
+        }
+        self.drain()
+    }
+
+    pub fn interrupt(&mut self) -> Vec<Effect> {
+        if !self.active() || self.turn.interrupt.is_some() {
+            return vec![];
+        }
+        self.turn.interrupt = Some(id());
+        match self.runtime {
+            Runtime::Claude => self.write(
+                json!({"type":"control_request","request_id":self.turn.interrupt,
+                "request":{"subtype":"interrupt","cancel_queued":true}}),
+            ),
+            Runtime::Codex if self.turn.id.is_some() => {
+                self.request(
+                    "turn/interrupt",
+                    json!({"threadId":self.thread,"turnId":self.turn.id}),
+                );
+            }
+            Runtime::Antigravity if self.connected => {
+                self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.thread}}));
+            }
+            Runtime::Pi => self.pi_interrupt(),
+            _ => return self.shutdown(),
+        }
+        self.drain()
+    }
+
+    /// Called once the driver's interrupt grace expires, or during teardown.
+    pub fn shutdown(&mut self) -> Vec<Effect> {
+        self.out.push(Effect::Close);
+        if self.runtime != Runtime::Claude || self.active() {
+            self.out.push(Effect::Terminate);
+        }
+        self.drain()
+    }
+
+    pub fn exit(&mut self, code: i32, stderr: &str) -> Vec<Effect> {
+        self.connected = false;
+        self.pending.clear();
+        self.next = 0;
+        if self.active() {
+            if self.runtime == Runtime::Claude {
+                self.claude_exit();
+            }
+            if self.active() && self.turn.interrupt.is_some() {
+                self.finish(json!({"status":"interrupted"}));
+            } else if self.active() {
+                let detail = if self.turn.acp.junk.is_empty() {
+                    stderr.trim()
+                } else {
+                    self.turn.acp.junk.trim()
+                };
+                let mut reason = format!("Process exited (exit code {code})");
+                if !detail.is_empty() {
+                    reason.push_str(": ");
+                    reason.extend(detail.chars().take(1000));
+                }
+                let mut error = failure(&reason);
+                error["exit_code"] = json!(code);
+                error["process_exit"] = json!(true);
+                self.fail(error);
+            }
+        }
+        self.drain()
+    }
+
+    fn fail(&mut self, fields: Value) {
+        self.terminal("turn_failed", fields);
+    }
+
+    fn finish(&mut self, fields: Value) {
+        self.terminal("turn_completed", fields);
+    }
+
+    fn terminal(&mut self, kind: &str, fields: Value) {
+        if self.turn.active {
+            self.turn.active = false;
+            self.emit(kind, fields);
+            if self.runtime != Runtime::Codex {
+                self.emit("status", json!({"state":"idle"}));
+            }
+        }
+    }
+
+    fn answer(&mut self) {
+        if !self.turn.reply.trim().is_empty() {
+            self.emit("message", json!({"text":self.turn.reply,"final":true}));
+        }
+    }
+}

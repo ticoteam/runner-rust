@@ -1,0 +1,499 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Stream {
+    tools: HashMap<String, Value>,
+    tasks: HashSet<String>,
+    follow_up: bool,
+    awaiting_echo: Option<String>,
+    last_message: Option<(String, String)>,
+    rejected: bool,
+    usage: Usage,
+}
+
+#[derive(Default)]
+struct Usage {
+    requests: Vec<[u64; 5]>,
+    positions: HashMap<String, usize>,
+    streams: HashMap<String, usize>,
+    billed: usize,
+    totals: [u64; 4],
+    hour: Option<u64>,
+    unsplit: bool,
+    cost: Value,
+}
+
+fn amounts(u: &Value) -> [u64; 4] {
+    let writes = count(&u["cache_creation_input_tokens"]);
+    [
+        count(&u["input_tokens"]).saturating_add(writes),
+        count(&u["cache_read_input_tokens"]),
+        count(&u["output_tokens"]),
+        writes,
+    ]
+}
+
+impl Usage {
+    // Several blocks for one message may repeat the running counts. The
+    // final delta has no message id, so associate it with its parent stream.
+    fn record(&mut self, frame: &Value) {
+        let parent = string(&frame["parent_tool_use_id"]);
+        let msg = match (string(&frame["type"]), string(&frame["event"]["type"])) {
+            ("assistant", _) => &frame["message"],
+            ("stream_event", "message_start") => &frame["event"]["message"],
+            ("stream_event", "message_delta") => &frame["event"],
+            _ => return,
+        };
+        if !msg["usage"].is_object() {
+            return;
+        }
+        let tokens = amounts(&msg["usage"]);
+        if let Some(mid) = msg["id"].as_str() {
+            let index = self.positions.entry(mid.into()).or_insert_with(|| {
+                self.requests
+                    .push([0, 0, 0, 0, u64::from(parent.is_empty())]);
+                self.requests.len() - 1
+            });
+            self.streams.insert(parent.into(), *index);
+        }
+        if let Some(&i) = self.streams.get(parent) {
+            for (before, n) in self.requests[i].iter_mut().zip(tokens) {
+                *before = (*before).max(n);
+            }
+        }
+    }
+
+    fn bill(&mut self, result: &Value) {
+        let u = &result["usage"];
+        let tokens = amounts(u);
+        for (sum, n) in self.totals.iter_mut().zip(tokens) {
+            *sum = sum.saturating_add(n);
+        }
+        if let Some(w) = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64() {
+            self.hour = Some(self.hour.unwrap_or_default().saturating_add(w));
+        } else if tokens[3] != 0 {
+            self.unsplit = true;
+        }
+        self.billed = self.requests.len();
+        // Unlike the per-result usage object this field is cumulative.
+        self.cost = result["total_cost_usd"].clone();
+    }
+
+    fn event(&self) -> Option<Value> {
+        let mut totals = self.totals;
+        let partial = self.billed < self.requests.len();
+        for request in &self.requests[self.billed..] {
+            for (sum, n) in totals.iter_mut().zip(request) {
+                *sum = sum.saturating_add(*n);
+            }
+        }
+        let [plain, cached, output, writes] = totals;
+        let input = plain.saturating_add(cached);
+        let total = input.saturating_add(output);
+        if total == 0 {
+            return None;
+        }
+        let requests: Vec<_> = self
+            .requests
+            .iter()
+            .map(|t| [t[0], t[1], t[2], t[4]])
+            .collect();
+        let mut fields = json!({"input":input,"output":output,"total":total,
+            "cost_usd": if partial {Value::Null} else {self.cost.clone()},
+            "usage":{"input":input,"cached":cached,"cache_write":writes,"output":output,"requests":requests}});
+        if let Some(hour) = self.hour.filter(|_| !self.unsplit && !partial) {
+            fields["usage"]["cache_write_1h"] = json!(hour);
+        }
+        Some(fields)
+    }
+}
+
+impl Adapter {
+    pub(super) fn claude_args(&self) -> Vec<String> {
+        let mut args = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--replay-user-messages",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--setting-sources",
+            "project,local",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if self.settings["managed_mcp"] != true {
+            args.push("--strict-mcp-config".into());
+        }
+        args.extend(
+            [
+                "--permission-mode",
+                self.setting("permission_mode", "bypassPermissions"),
+                "--disallowedTools",
+                "AskUserQuestion",
+            ]
+            .map(str::to_owned),
+        );
+        for dir in list(&self.settings["add_dirs"])
+            .iter()
+            .filter_map(Value::as_str)
+        {
+            args.extend(["--add-dir".into(), dir.into()]);
+        }
+        let model = self.setting("model", "default");
+        if model != "default" && !model.to_ascii_lowercase().starts_with("gpt-") {
+            args.extend(["--model".into(), model.into()]);
+        }
+        let effort = self.effort().to_ascii_lowercase();
+        if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+            && self.settings["supports_effort"] != false
+        {
+            args.extend(["--effort".into(), effort]);
+        }
+        if self.settings["thinking_display"] == true {
+            args.extend(["--thinking-display".into(), "summarized".into()]);
+        }
+        let mut flags = json!({"showThinkingSummaries":true});
+        copy_nonempty(&mut flags, "outputStyle", &self.settings["output_style"]);
+        copy_nonempty(
+            &mut flags,
+            "autoMemoryDirectory",
+            &self.settings["memory_dir"],
+        );
+        args.extend(["--settings".into(), flags.to_string()]);
+        if !self.confirmed
+            && let Some(source) = self.settings["fork_from"].as_str()
+        {
+            args.extend(["--resume".into(), source.into(), "--fork-session".into()]);
+        }
+        args.push(
+            if self.confirmed {
+                "--resume"
+            } else {
+                "--session-id"
+            }
+            .into(),
+        );
+        args.push(self.thread.clone().unwrap_or_default());
+        args
+    }
+
+    pub(super) fn claude_begin(&mut self, prompt: &str) {
+        let mut status = json!({"state":"active","tool_events":true,"warm":self.connected});
+        if !self.connected {
+            status["warm_miss"] = json!("not_reused");
+        }
+        self.emit("status", status);
+        self.claude_input(prompt, false);
+        self.connected = true;
+    }
+
+    pub(super) fn claude_input(&mut self, prompt: &str, steer: bool) {
+        let uuid = id();
+        let mut frame = json!({"type":"user","uuid":uuid,"message":{"role":"user","content":[{"type":"text","text":prompt}]}});
+        if steer {
+            frame["priority"] = json!("next");
+        } else if self.connected {
+            self.turn.claude.awaiting_echo = Some(uuid);
+        }
+        self.write(frame);
+    }
+
+    pub(super) fn claude_receive(&mut self, frame: &Value) {
+        if let Some(expected) = &self.turn.claude.awaiting_echo {
+            if frame["type"] != "user" || frame["uuid"].as_str() != Some(expected.as_str()) {
+                return;
+            }
+            self.turn.claude.awaiting_echo = None;
+        }
+        self.turn.claude.usage.record(frame);
+        let main = frame["parent_tool_use_id"].is_null();
+        let msg = &frame["message"];
+        match string(&frame["type"]) {
+            "system" => self.claude_system(frame),
+            "stream_event" if main => {
+                let delta = &frame["event"]["delta"];
+                match string(&delta["type"]) {
+                    "text_delta" => {
+                        self.emit("delta", json!({"delta_kind":"text","text":delta["text"]}))
+                    }
+                    "thinking_delta" => self.emit(
+                        "delta",
+                        json!({"delta_kind":"thought","text":delta["thinking"]}),
+                    ),
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let blocks = list(&msg["content"]);
+                for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                    self.claude_tool(block, &frame["parent_tool_use_id"]);
+                }
+                if main {
+                    let start = blocks
+                        .iter()
+                        .rposition(|b| b["type"] == "tool_use")
+                        .map_or(0, |i| i + 1);
+                    let mut text: String =
+                        blocks[start..].iter().map(|b| string(&b["text"])).collect();
+                    let progress = start > 0 && text.is_empty();
+                    if progress {
+                        text = blocks[..start].iter().map(|b| string(&b["text"])).collect();
+                    }
+                    if start > 0 {
+                        self.turn.reply.clear();
+                    }
+                    if frame["error"] == "rate_limit" || frame["api_error"] == "usage_limit_reached"
+                    {
+                        self.claude_limits(&frame["api_error_params"]["rate_limit_info"]);
+                        self.turn.claude.rejected = true;
+                    }
+                    if !text.is_empty() {
+                        let key = (string(&msg["id"]).to_owned(), text.clone());
+                        if self.turn.claude.last_message.as_ref() != Some(&key) {
+                            self.turn.claude.last_message = Some(key);
+                            let mut fields = json!({"text":text,"item_id":msg["id"],"final":false});
+                            if progress {
+                                fields["progress"] = json!(true);
+                            } else {
+                                self.turn.reply = text.clone();
+                            }
+                            self.emit("message", fields);
+                        }
+                        if !frame["error"].is_null() {
+                            self.turn.error = Some(failure(&text));
+                        }
+                    }
+                }
+            }
+            "user" => {
+                let result = &frame["tool_use_result"];
+                for b in list(&msg["content"])
+                    .iter()
+                    .filter(|b| b["type"] == "tool_result")
+                {
+                    let key = string(&b["tool_use_id"]);
+                    if result["status"] == "async_launched"
+                        || result["backgroundTaskId"].is_string()
+                    {
+                        self.background_tool(key);
+                    } else {
+                        let failed = b["is_error"] == true || result["interrupted"] == true;
+                        self.end_tool(key, if failed { "failed" } else { "completed" }, result);
+                    }
+                }
+            }
+            "rate_limit_event" => self.claude_limits(&frame["rate_limit_info"]),
+            "result" if main => self.claude_result(frame),
+            "control_response"
+                if self.turn.interrupt.is_some()
+                    && frame["response"]["request_id"].as_str()
+                        == self.turn.interrupt.as_deref() =>
+            {
+                self.claude_exit()
+            }
+            _ => {}
+        }
+    }
+
+    fn claude_system(&mut self, frame: &Value) {
+        let key = string(&frame["tool_use_id"]);
+        match string(&frame["subtype"]) {
+            "init" => {
+                if let Some(sid) = frame["session_id"].as_str().filter(|sid| !sid.is_empty()) {
+                    self.thread = Some(sid.to_owned());
+                    self.confirmed = true;
+                    self.emit("thread_confirmed", json!({"session_id":sid}));
+                }
+                self.turn.claude.follow_up = false;
+            }
+            "background_tasks_changed" => {
+                self.turn.claude.tasks = list(&frame["tasks"])
+                    .iter()
+                    .filter(|task| task["ambient"] != true && task["awaited"] != true)
+                    .map(|task| string(&task["task_id"]).to_owned())
+                    .collect();
+            }
+            "task_started" if frame["is_backgrounded"] == true => {
+                self.turn
+                    .claude
+                    .tasks
+                    .insert(string(&frame["task_id"]).to_owned());
+                self.background_tool(key);
+            }
+            "task_notification" => {
+                if self.turn.claude.tasks.remove(string(&frame["task_id"])) {
+                    self.turn.claude.follow_up = true;
+                }
+                self.end_tool(key, string(&frame["status"]), &frame["usage"]);
+            }
+            _ => {}
+        }
+    }
+
+    fn claude_tool(&mut self, block: &Value, parent: &Value) {
+        let key = string(&block["id"]);
+        if key.is_empty() || !self.turn.seen.insert(key.to_owned()) {
+            return;
+        }
+        let name = string(&block["name"]);
+        let input = &block["input"];
+        let mut fields = json!({"tool":name,"parent_id":parent,"item_id":key,"status":"started"});
+        if input["run_in_background"] == true {
+            fields["background"] = json!(true);
+        }
+        if matches!(name, "Task" | "Agent") {
+            fields["subagent"] = json!({"id":key,"parent_id":parent,"type":input["subagent_type"],
+                "model":input["model"],"status":"started"});
+        }
+        self.turn
+            .claude
+            .tools
+            .insert(key.to_owned(), fields.clone());
+        if name == "Bash" {
+            if let Value::Object(labels) = shell_fields(string(&input["command"])) {
+                fields.as_object_mut().unwrap().extend(labels);
+            }
+        } else {
+            fields["summary"] = if name.starts_with("mcp__") {
+                json!("")
+            } else {
+                json!(tool_summary(input))
+            };
+        }
+        self.emit("tool", fields);
+    }
+
+    fn background_tool(&mut self, key: &str) {
+        if let Some(tool) = self.turn.claude.tools.get_mut(key)
+            && tool["background"] != true
+        {
+            tool["background"] = json!(true);
+            let mut fields = tool.clone();
+            fields.as_object_mut().unwrap().remove("subagent");
+            fields["status"] = json!("backgrounded");
+            self.emit("tool", fields);
+        }
+    }
+
+    fn end_tool(&mut self, key: &str, status: &str, usage: &Value) {
+        let Some(mut tool) = self.turn.claude.tools.remove(key) else {
+            return;
+        };
+        tool["status"] = json!(status);
+        if tool["subagent"].is_object() {
+            let agent = &mut tool["subagent"];
+            agent["status"] = json!(status);
+            for (field, alt) in [
+                ("tool_uses", "totalToolUseCount"),
+                ("duration_ms", "totalDurationMs"),
+            ] {
+                if let Some(value) = usage
+                    .get(field)
+                    .or_else(|| usage.get(alt))
+                    .filter(|x| x.is_number())
+                {
+                    agent[field] = value.clone();
+                }
+            }
+        }
+        self.emit("tool", tool);
+    }
+
+    fn claude_limits(&mut self, info: &Value) {
+        if info["status"] == "rejected"
+            && info["isUsingOverage"] != true
+            && info["overageInUse"] != true
+            && !string(&info["overageStatus"]).starts_with("allowed")
+        {
+            self.turn.claude.rejected = true;
+        }
+        for (window, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
+            let named = info["rateLimitType"] == window;
+            let limits = &info["unifiedWindows"][window];
+            if !named && !limits.is_object() {
+                continue;
+            }
+            let own = if named { info } else { &Value::Null };
+            let used = limits["utilization"]
+                .as_f64()
+                .or_else(|| own["utilization"].as_f64())
+                .filter(|n| (0.0..=1.0).contains(n))
+                .map(|n| (n * 10000.0).round() / 100.0);
+            self.emit("rate_limits",json!({"status":own["status"],"window_minutes":minutes,
+                "used_percent":used,"resets_at":iso(limits.get("resetsAt").unwrap_or(&own["resetsAt"]))}));
+        }
+    }
+
+    fn claude_result(&mut self, result: &Value) {
+        self.turn.claude.usage.bill(result);
+        if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
+            let error = result["result"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| result["errors"][0].as_str())
+                .unwrap_or("Claude turn failed");
+            let mut fields = failure(error);
+            if let Some(code) = result["api_error_status"].as_u64() {
+                fields["code"] = json!(format!("api_error_{code}"));
+                if matches!(code, 429 | 529) {
+                    self.turn.claude.rejected = true;
+                } else if code == 413 {
+                    fields["class"] = json!("validation_error");
+                    fields["code"] = json!("request_too_large");
+                    fields["retryable"] = json!(false);
+                    fields["limit"] = json!(false);
+                }
+            }
+            self.turn.error = Some(fields);
+        } else if self.turn.interrupt.is_none() {
+            if !self.turn.claude.tasks.is_empty() || self.turn.claude.follow_up {
+                return;
+            }
+            self.turn.error = None;
+            if let Some(text) = result["result"].as_str().filter(|s| !s.is_empty()) {
+                self.turn.reply = text.to_owned();
+            }
+        }
+        self.claude_settle(Some(result));
+    }
+
+    pub(super) fn claude_exit(&mut self) {
+        if self.turn.error.is_none() && self.turn.claude.rejected {
+            self.turn.error = Some(failure("Claude usage limit reached"));
+        }
+        self.claude_settle(None);
+    }
+
+    fn claude_settle(&mut self, result: Option<&Value>) {
+        if let Some(usage) = self.turn.claude.usage.event() {
+            self.emit("tokens", usage);
+        }
+        if self.turn.interrupt.is_some() {
+            self.finish(json!({"status":"interrupted"}));
+        } else if let Some(mut error) = self.turn.error.take() {
+            if self.turn.claude.rejected && error["retryable"] != false {
+                error["class"] = json!("usage_limit");
+                error["limit"] = json!(true);
+                error["retryable"] = json!(true);
+                if error["code"].is_null() {
+                    error["code"] = json!("api_error_429");
+                }
+            }
+            let message = string(&error["error"]).to_lowercase();
+            error["auth_retry"] = json!(
+                error["retryable"] != false
+                    && (message.contains("refresh oauth")
+                        || message.contains("lock_busy")
+                        || message.contains("lock_timeout")
+                        || message.contains("unexpected status 401"))
+            );
+            self.fail(error);
+        } else if let Some(result) = result {
+            self.answer();
+            self.finish(json!({"status":"completed","stop_reason":result["stop_reason"]}));
+        }
+    }
+}
