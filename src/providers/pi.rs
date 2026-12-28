@@ -3,13 +3,37 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Stream {
     prompt: String,
-    steering: HashSet<String>,
+    prompt_accepted: bool,
+    steering: Option<Steer>,
     queued: Vec<String>,
     clearing: Option<String>,
     acknowledged: bool,
     cut_off: bool,
     gateway: bool,
     manual: bool,
+}
+
+// The driver serializes person inputs. An automatic context restore is a
+// separate RPC and must never serve as proof of delivery for one of these.
+struct Steer {
+    request: String,
+    message: String,
+    text: String,
+    phase: Phase,
+}
+
+enum Phase {
+    Running,
+    Settled { aborted: bool },
+    Clearing { aborted: bool },
+}
+
+fn queue_text(item: &Value) -> String {
+    match item {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        _ => item.to_string(),
+    }
 }
 
 fn model(name: &str) -> String {
@@ -226,13 +250,90 @@ impl Adapter {
 
     pub(super) fn pi_steer(&mut self, text: &str) {
         if !self.turn.pi.manual {
-            let key = id();
-            self.turn.pi.steering.insert(key.clone());
-            self.write(json!({"type":"steer","message":text,"id":key}));
+            self.write(json!({"type":"steer","message":text,"id":id()}));
         }
     }
 
+    pub(super) fn pi_steer_message(&mut self, message: &str, text: &str) {
+        if self.turn.pi.manual || self.pi_steer_pending() {
+            return;
+        }
+        let request = id();
+        self.write(json!({"type":"steer","message":text,"id":request}));
+        self.turn.pi.steering = Some(Steer {
+            request,
+            message: message.to_owned(),
+            text: text.to_owned(),
+            phase: Phase::Running,
+        });
+    }
+
+    pub(super) fn pi_steer_pending(&self) -> bool {
+        self.turn.pi.steering.is_some()
+    }
+
+    pub(super) fn pi_prompt_accepted(&self) -> bool {
+        self.turn.pi.prompt_accepted
+    }
+
+    fn pi_steer_response(&mut self, msg: &Value) -> bool {
+        let Some(mut steer) = self
+            .turn
+            .pi
+            .steering
+            .take_if(|s| msg["id"] == s.request.as_str())
+        else {
+            return false;
+        };
+        match steer.phase {
+            Phase::Clearing { aborted } => {
+                // After settlement the queue is the only witness. If Pi
+                // hands the exact text back, leave its hub id for carry.
+                let taken = msg["data"]["steering"]
+                    .as_array()
+                    .is_some_and(|items| !items.iter().any(|item| queue_text(item) == steer.text));
+                if taken {
+                    self.turn.recorded_inputs.insert(steer.message);
+                } else {
+                    self.emit("steer_refused", json!({"error":"the pi turn has ended"}));
+                }
+                self.pi_settle(aborted);
+            }
+            _ if msg["success"] != true => {
+                // Stop still needs its clear and abort if the model is live.
+                if self.turn.interrupt.is_none() || matches!(steer.phase, Phase::Settled { .. }) {
+                    let detail = queue_text(&msg["error"]);
+                    let error = format!("pi refused the message: {detail}");
+                    self.turn.error = Some(model_error(&error, false));
+                    self.pi_settle(false);
+                }
+            }
+            Phase::Running => {
+                self.turn.recorded_inputs.insert(steer.message);
+            }
+            Phase::Settled { aborted } => {
+                steer.request = id();
+                steer.phase = Phase::Clearing { aborted };
+                self.write(json!({"type":"clear_queue","id":steer.request}));
+                self.turn.pi.steering = Some(steer);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn pi_extension_reply(frame: &Value) -> Option<Value> {
+        (frame["type"] == "extension_ui_request"
+            && matches!(
+                string(&frame["method"]),
+                "input" | "editor" | "select" | "confirm"
+            ))
+        .then(|| json!({"type":"extension_ui_response","id":frame["id"],"cancelled":true}))
+    }
+
     pub(super) fn pi_interrupt(&mut self) {
+        if self.pi_waiting_after_settlement() {
+            return;
+        }
         self.turn.pi.clearing = Some(id());
         self.write(json!({"type":"clear_queue","id":self.turn.pi.clearing}));
     }
@@ -245,8 +346,28 @@ impl Adapter {
         }
     }
 
+    fn pi_waiting_after_settlement(&self) -> bool {
+        self.turn
+            .pi
+            .steering
+            .as_ref()
+            .is_some_and(|s| !matches!(s.phase, Phase::Running))
+    }
+
     pub(super) fn pi_receive(&mut self, msg: &Value) {
         let kind = string(&msg["type"]);
+        if kind == "extension_ui_request" {
+            if let Some(reply) = Self::pi_extension_reply(msg) {
+                self.write(reply);
+            }
+            return;
+        }
+        if kind == "response" && self.pi_steer_response(msg) {
+            return;
+        }
+        if self.pi_waiting_after_settlement() {
+            return;
+        }
         let body = &msg["message"];
         match kind {
             "response"
@@ -272,32 +393,31 @@ impl Adapter {
                         .unwrap_or_else(|| format!("pi refused the {}", string(&msg["command"])));
                     self.turn.error = Some(model_error(&reason, false));
                     self.pi_settle(false);
-                } else if !self.turn.pi.manual && msg["data"]["disposition"] == "handled" {
-                    self.pi_settle(false);
                 } else if !self.turn.pi.manual {
-                    self.pi_confirm();
+                    self.turn.pi.prompt_accepted = true;
+                    if msg["data"]["disposition"] == "handled" {
+                        self.pi_settle(false);
+                    } else {
+                        self.pi_confirm();
+                    }
                 }
             }
             "response"
-                if self.turn.pi.steering.remove(string(&msg["id"])) && msg["success"] != true =>
+                if msg["success"] != true
+                    && self
+                        .turn
+                        .restore_key
+                        .take_if(|key| msg["id"] == key.as_str())
+                        .is_some() =>
             {
                 self.emit("steer_refused", json!({"error":msg["error"]}));
-            }
-            "extension_ui_request"
-                if matches!(
-                    string(&msg["method"]),
-                    "input" | "editor" | "select" | "confirm"
-                ) =>
-            {
-                self.write(json!({"type":"extension_ui_response","id":msg["id"],"cancelled":true}));
             }
             "queue_update" => {
                 self.turn.pi.queued = ["steering", "followUp"]
                     .into_iter()
                     .flat_map(|key| list(&msg[key]))
-                    .filter_map(Value::as_str)
+                    .map(queue_text)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
                     .collect();
             }
             "message_update" => {
@@ -420,6 +540,15 @@ impl Adapter {
     }
 
     fn pi_settle(&mut self, aborted: bool) {
+        // Retain exclusive use of this process until a late reply is
+        // resolved. No subsequent turn may have its queue cleared here.
+        if self.turn.interrupt.is_none()
+            && let Some(steer) = self.turn.pi.steering.as_mut()
+        {
+            steer.phase = Phase::Settled { aborted };
+            return;
+        }
+        self.turn.pi.steering = None;
         if self.turn.interrupt.is_some() {
             self.finish(json!({"status":"interrupted"}));
         } else if let Some(fields) = self.turn.error.take() {
@@ -436,6 +565,64 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_persons_steer_acknowledges_their_input() {
+        let mut pi = Adapter::new("pi", json!({})).unwrap();
+        pi.begin("test");
+        pi.refresh_after_compaction("keep this".into());
+        pi.steer_message("person", "hello");
+        let key = pi.turn.pi.steering.as_ref().unwrap().request.clone();
+        pi.receive(json!({"type":"compaction_end","result":{"estimatedTokensAfter":5}}));
+        let restore = pi.turn.restore_key.clone().unwrap();
+        assert_ne!(restore, key);
+        let ack = |id: &str| json!({"type":"response","command":"steer","success":true,"id":id});
+        pi.receive(ack(&restore));
+        assert!(pi.restored());
+        assert!(pi.steer_pending());
+        assert!(!pi.input_recorded("person"));
+        pi.receive(ack(&key));
+        assert!(!pi.steer_pending());
+        assert!(pi.input_recorded("person"));
+        assert!(!pi.prompt_accepted());
+    }
+
+    #[test]
+    fn a_handled_prompt_is_accepted_without_confirming_a_session() {
+        let mut pi = Adapter::new("pi", json!({})).unwrap();
+        pi.begin("handled");
+        let request = pi.turn.pi.prompt.clone();
+        pi.receive(json!({"type":"response","id":request,"success":true,
+            "data":{"disposition":"handled"}}));
+        assert!(!pi.active());
+        assert!(!pi.confirmed());
+        assert!(pi.prompt_accepted());
+        pi.begin("new");
+        assert!(!pi.prompt_accepted());
+    }
+
+    #[test]
+    fn a_late_steer_is_recorded_only_if_absent_from_the_returned_queue() {
+        for (data, delivered) in [
+            (json!({"steering":[]}), true),
+            (json!({"steering":["first"],"followUp":["late"]}), true),
+            (json!({"steering":["first","late"]}), false),
+            (json!({"steering":"late"}), false),
+            (Value::Null, false),
+        ] {
+            let mut pi = Adapter::new("pi", json!({})).unwrap();
+            pi.begin("test");
+            pi.steer_message("second", "late");
+            let request = pi.turn.pi.steering.as_ref().unwrap().request.clone();
+            pi.receive(json!({"type":"agent_settled"}));
+            pi.receive(json!({"type":"response","id":request,"success":true}));
+            let clear = pi.turn.pi.steering.as_ref().unwrap().request.clone();
+            assert!(!pi.input_recorded("second"));
+            pi.receive(json!({"type":"response","id":clear,"success":true,"data":data}));
+            assert_eq!(pi.input_recorded("second"), delivered);
+            assert!(!pi.active());
+        }
+    }
 
     #[test]
     fn context_uses_last_request_with_cache_and_survives_unpriced_messages() {

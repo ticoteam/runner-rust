@@ -64,6 +64,9 @@ jobs:
         run: |
           python3 scripts/sample.py proof_setup npm install --prefix "$RUNNER_TEMP/proofs" --ignore-scripts --no-audit --no-fund everystate@0.4.14
           PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/sample.py proofs python3 scripts/proof.py
+      - name: Validate CI report controls
+        if: always()
+        run: python3 scripts/sample.py report_checks python3 scripts/test_ci_report.py
       - name: Clippy
         run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets -- -D warnings
       - name: Formatting

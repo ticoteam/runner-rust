@@ -72,7 +72,7 @@ def main():
             continue
         assert frame["id"] and frame["message"]
         if held:
-            assert op == "steer" and frame["message"] == "continue"
+            assert op == "steer" and frame["message"].endswith("\n\n: continue")
             held = False
         else:
             assert op == "prompt"

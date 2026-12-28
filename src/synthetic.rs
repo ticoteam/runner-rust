@@ -189,6 +189,22 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 {
                     continue;
                 }
+                if case == "batch-refuse" {
+                    let Some(_) = followup.take() else {
+                        continue;
+                    };
+                    let body = p["input"][0]["text"].as_str().unwrap_or_default();
+                    let second = "human:first: revise June";
+                    let last = "human:second: add July";
+                    anyhow::ensure!(
+                        !body.contains("already read")
+                            && !body.contains("duplicate")
+                            && body.matches(second).count() == 1
+                            && body.matches(last).count() == 1
+                            && body.find(second) < body.find(last),
+                        "wrong carried batch"
+                    );
+                }
                 if matches!(case, "steer" | "unread" | "carry" | "refuse") {
                     let Some(expected) = followup.take() else {
                         continue;
@@ -352,6 +368,19 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         send(answer(json!({"turnId":turn})))?;
                         continue;
                     }
+                    if case == "batch-refuse" {
+                        match p["clientUserMessageId"].as_str() {
+                            Some("m-read") => {
+                                send(answer(json!({"turnId":turn})))?;
+                                send(
+                                    json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":item}}),
+                                )?;
+                                continue;
+                            }
+                            Some("m-first") => anyhow::ensure!(followup.is_none()),
+                            _ => anyhow::bail!("steer overtook refused input"),
+                        }
+                    }
                     if case == "steer" {
                         for kind in ["item/started", "item/completed"] {
                             send(
@@ -367,7 +396,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                             json!({"method":"item/started","params":{"threadId":"sub","turnId":turn,"item":item}}),
                         )?;
                     } else {
-                        followup = p["input"][0]["text"].as_str().map(str::to_owned);
+                        followup = p["input"][0]["text"]
+                            .as_str()
+                            .and_then(|s| s.split_once("\n\n"))
+                            .map(|(_, body)| body.to_owned());
                     }
                 }
                 if method == "turn/interrupt" && case == "cut-late" {
@@ -376,7 +408,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":item}}),
                     )?;
                 }
-                if method == "turn/steer" && case == "refuse" {
+                if method == "turn/steer" && matches!(case, "refuse" | "batch-refuse") {
                     send(
                         json!({"jsonrpc":"2.0","id":id,"error":{"message":"turn already ended"}}),
                     )?;
@@ -523,11 +555,55 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     json!({"type":"compaction_end","reason":"manual","result":{"summary":"Synthetic summary"}}),
                 )?;
             }
+            ("pi", "steer") if case.starts_with("pi-ack-") => {
+                anyhow::ensure!(pi_round == 1 && followup.is_none(), "repeated Pi steer");
+                let supplied = frame["message"].as_str().unwrap_or_default();
+                anyhow::ensure!(supplied.ends_with(": continue"));
+                followup = Some(supplied.to_owned());
+                if case == "pi-ack-reject" {
+                    send(
+                        json!({"type":"response","command":"steer","id":id,"success":false,"error":"fixture refusal"}),
+                    )?;
+                } else {
+                    send(
+                        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Before settlement"}],"stopReason":"stop"}}),
+                    )?;
+                    send(json!({"type":"agent_end"}))?;
+                    send(json!({"type":"agent_settled"}))?;
+                    send(json!({"type":"response","command":"steer","id":id,"success":true}))?;
+                }
+            }
+            ("pi", "clear_queue") if case.starts_with("pi-ack-") => {
+                anyhow::ensure!(pi_round == 1 && !id.is_null());
+                let queued = followup.take().expect("cleared before steer");
+                let steering = if case == "pi-ack-return" {
+                    vec![queued]
+                } else {
+                    vec![]
+                };
+                send(
+                    json!({"type":"response","command":"clear_queue","id":id,"success":true,"data":{"steering":steering}}),
+                )?;
+            }
             ("pi", "clear_queue") if !id.is_null() => {
                 send(json!({"type":"response","command":"clear_queue","id":id,"success":true}))?;
             }
             ("pi", "prompt" | "steer" | "abort") => {
                 send(json!({"type":"response","command":method,"id":id,"success":true}))?;
+                if case.starts_with("pi-ack-") && method == "prompt" {
+                    pi_round += 1;
+                    if pi_round == 1 {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        case == "pi-ack-return"
+                            && pi_round == 2
+                            && followup.is_none()
+                            && frame["message"]
+                                .as_str()
+                                .is_some_and(|text| text.ends_with(": continue"))
+                    );
+                }
                 if case == "hang" && method == "prompt" {
                     continue;
                 }
@@ -539,7 +615,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         continue;
                     }
                     anyhow::ensure!(
-                        method == "steer" && frame["message"] == "continue",
+                        method == "steer"
+                            && frame["message"]
+                                .as_str()
+                                .is_some_and(|s| s.ends_with("\n\n: continue")),
                         "missing barrier release"
                     );
                 }

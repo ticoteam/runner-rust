@@ -161,3 +161,80 @@ fn interrupted_request_invalidates_only_the_unknown_cache_split() {
         assert_eq!(split, (writes == 0).then_some(&json!(4)));
     }
 }
+
+fn resumed(snapshot: String) -> Adapter {
+    let mut settings = json!({"thread_id":"demo"});
+    settings["synthetic_integrations"]["claude_transcripts"]["demo"] = Value::String(snapshot);
+    Adapter::new("claude", settings).unwrap()
+}
+
+#[test]
+fn saved_checkpoint_recovers_a_cold_compaction_then_expires() {
+    let record = json!({"type":"cost-state","totalCostUSD":1.5,
+        "modelUsage":{"a":{"inputTokens":2,"outputTokens":3,"cacheReadInputTokens":12}}});
+    let mut a = resumed(record.to_string());
+    let compact = json!({"type":"result","total_cost_usd":1.75,
+        "modelUsage":{"a":{"inputTokens":3,"outputTokens":5,"cacheReadInputTokens":16}}});
+    let event = turn(&mut a, compact);
+    assert_eq!(event["cost_usd"], 0.25);
+    assert_eq!(event["input"], 5);
+    assert_eq!(event["output"], 2);
+    assert_eq!(event["usage"]["cached"], 4);
+    a.exit(0, "");
+    assert_eq!(turn(&mut a, result(2.0))["cost_usd"], Value::Null);
+}
+
+#[test]
+fn fork_uses_the_parent_once_then_resumes_its_own_session() {
+    let parent = json!({"type":"cost-state","totalCostUSD":2.0}).to_string();
+    let child = json!({"type":"cost-state","totalCostUSD":3.0}).to_string();
+    let settings = json!({"fork_from":"source","synthetic_integrations":{
+        "claude_transcripts":{"source":parent,"child":child}}});
+    let mut a = Adapter::new("claude", settings).unwrap();
+    begin(&mut a);
+    a.receive(json!({"type":"system","subtype":"init","session_id":"child"}));
+    assert_eq!(tokens(a.receive(result(2.25)))["cost_usd"], 0.25);
+    assert_eq!(turn(&mut a, result(2.75))["cost_usd"], 0.5);
+    a.exit(0, "");
+    assert_eq!(turn(&mut a, result(3.125))["cost_usd"], 0.125);
+}
+
+#[test]
+fn newest_checkpoint_wins_across_large_rows_and_unrelated_mentions() {
+    let old = json!({"type":"cost-state","totalCostUSD":1.0});
+    let latest = json!({"type":"cost-state","totalCostUSD":2.0});
+    let huge = json!({"type":"assistant","text":"x".repeat(300_000)});
+    let note = json!({"type":"user","text":"cost-state"});
+    let transcript = format!("{old}\n{huge}\n{latest}\r\n{huge}\n{note}\n");
+    let mut a = resumed(transcript);
+    assert_eq!(turn(&mut a, result(2.5))["cost_usd"], 0.5);
+}
+
+#[test]
+fn corrupt_or_inconsistent_checkpoint_never_falls_back_to_old_spend() {
+    let old = json!({"type":"cost-state","totalCostUSD":1.0});
+    let missing = json!({"type":"cost-state","totalCostUSD":1.5,
+        "modelUsage":{"missing":{"outputTokens":4}}});
+    for last in [
+        r#"{"type":"cost-state","totalCostUSD":"#.to_owned(),
+        json!({"type":"cost-state","totalCostUSD":-1}).to_string(),
+        json!({"type":"cost-state","totalCostUSD":3}).to_string(),
+        missing.to_string(),
+    ] {
+        let mut a = resumed(format!("{old}\n{last}"));
+        let event = turn(&mut a, result(2.0));
+        assert_eq!(event["cost_usd"], Value::Null);
+        assert_eq!(event["total"], 4);
+    }
+}
+
+#[test]
+fn absent_checkpoint_means_zero_only_for_a_complete_transcript() {
+    let mut complete = resumed(json!({"type":"assistant"}).to_string());
+    assert_eq!(turn(&mut complete, result(0.5))["cost_usd"], 0.5);
+    let mut partial = resumed("x".repeat((8 << 20) + 1));
+    assert_eq!(turn(&mut partial, result(0.5))["cost_usd"], Value::Null);
+    let record = json!({"type":"cost-state","totalCostUSD":0.25});
+    let mut long = resumed(format!("{}\n{record}", "x".repeat(8 << 20)));
+    assert_eq!(turn(&mut long, result(0.5))["cost_usd"], 0.25);
+}

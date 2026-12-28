@@ -33,6 +33,23 @@ async fn send(out: &mut DuplexStream, frame: Value) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn parked_pi_cancels_a_dialog_without_starting_another_turn() -> Result<()> {
+    let (mut session, mut out, mut input) = parked("pi", 4096);
+    send(
+        &mut out,
+        json!({"type":"extension_ui_request","id":"a","method":"confirm"}),
+    )
+    .await?;
+    assert_eq!(
+        answer(&mut input).await?,
+        json!({"type":"extension_ui_response","id":"a","cancelled":true})
+    );
+    session.resume();
+    assert!(session.open());
+    Ok(())
+}
+
 async fn answer(input: &mut BufReader<DuplexStream>) -> Result<Value> {
     let mut line = String::new();
     timeout(Duration::from_secs(2), input.read_line(&mut line)).await??;

@@ -22,6 +22,7 @@ enum Activity {
     Codex(HashSet<String>),
     Acp(HashSet<String>),
     Claude,
+    Pi,
     Quiet,
 }
 
@@ -29,7 +30,7 @@ impl Activity {
     fn busy(&self) -> bool {
         match self {
             Self::Codex(open) | Self::Acp(open) => !open.is_empty(),
-            Self::Claude | Self::Quiet => false,
+            Self::Claude | Self::Pi | Self::Quiet => false,
         }
     }
 
@@ -38,7 +39,7 @@ impl Activity {
         let relevant = match self {
             Self::Codex(_) => line.contains("item/started") || line.contains("item/completed"),
             Self::Acp(_) => line.contains("tool_call"),
-            Self::Claude | Self::Quiet => return,
+            Self::Claude | Self::Pi | Self::Quiet => return,
         };
         if !relevant && !line.contains('\\') {
             return;
@@ -117,6 +118,10 @@ impl Activity {
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
             return Action::Ignore;
         };
+        if matches!(self, Self::Pi) {
+            return crate::providers::Adapter::pi_extension_reply(&frame)
+                .map_or(Action::Ignore, Action::Reply);
+        }
         if matches!(self, Self::Claude) {
             return match frame["type"].as_str() {
                 Some("assistant" | "stream_event" | "user" | "result") => Action::Retire,
@@ -270,6 +275,7 @@ where
             "codex" => Activity::Codex(HashSet::new()),
             "antigravity" | "agy" => Activity::Acp(HashSet::new()),
             "claude" | "claude-code" => Activity::Claude,
+            "pi" => Activity::Pi,
             _ => Activity::Quiet,
         };
         Self {

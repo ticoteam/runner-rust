@@ -3,6 +3,7 @@ mod capacity;
 mod capture;
 mod grant;
 mod handoff;
+mod inputs;
 mod leases;
 mod process;
 mod settlement;
@@ -403,6 +404,7 @@ struct Report {
     yielded: bool,
     refused: bool,
     undelivered: Vec<(String, String)>,
+    inputs_seen: HashSet<String>,
 }
 impl Report {
     fn completion(self) -> Value {
@@ -1292,6 +1294,7 @@ impl Engine {
             report = Report {
                 meter: std::mem::take(&mut report.meter),
                 account: Some(account),
+                inputs_seen: std::mem::take(&mut report.inputs_seen),
                 undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
@@ -1584,7 +1587,7 @@ impl Engine {
         report: &mut Report,
     ) -> Result<()> {
         let (id, mut effects, authority) = request;
-        let mut sent = HashSet::new();
+        let mut inbox = inputs::Inbox::default();
         let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
         let mut carrying = false;
         let mut poll = Instant::now() + Duration::from_secs(1);
@@ -1617,7 +1620,7 @@ impl Engine {
             }
             // A steer response is not proof of delivery. The matching main-thread
             // userMessage may arrive before that response or during interruption.
-            let carried = carrying && worker.adapter.turn_id().is_some() && worker.adapter.active();
+            let carried = carrying && worker.adapter.prompt_accepted();
             let mut next = 0;
             let mut refused = None;
             while next < report.undelivered.len() {
@@ -1641,6 +1644,11 @@ impl Engine {
             if carried {
                 carrying = false;
             }
+            inbox.update(
+                &worker.adapter,
+                report,
+                grace.is_none() && *control.borrow() == Control::Run,
+            );
             if grace.is_none()
                 && *control.borrow() == Control::Run
                 && let Some(batch) = worker.adapter.advance_goal(report.outcome == "completed")
@@ -1675,9 +1683,12 @@ impl Engine {
                     let followup = report
                         .undelivered
                         .iter()
-                        .map(|(mid, text)| format!("Follow-up [{mid}]\n{text}"))
+                        .map(|(_, text)| text.as_str())
                         .collect::<Vec<_>>()
                         .join("\n\n");
+                    for (mid, _) in &report.undelivered {
+                        shared::input_phase(&self.store, id, mid, "dispatching")?;
+                    }
                     carrying = true;
                     report.refused = false;
                     report.provider_ended = false;
@@ -1698,10 +1709,24 @@ impl Engine {
             let watching = grace.is_none() && worker.adapter.goal_running();
             let can_poll = grace.is_none()
                 && !carrying
+                && !inbox.waiting()
                 && !report.refused
                 && worker.adapter.pause_note().is_none()
                 && !worker.adapter.goal_controlled();
+            if inbox.waiting()
+                && !worker.adapter.steer_pending()
+                && grace.is_none()
+                && *control.borrow() == Control::Run
+            {
+                inbox.dispatch(self, id, worker, stream, report).await?;
+                effects = Vec::new();
+                continue;
+            }
             effects = tokio::select! {
+                _=inbox.timeout(),if grace.is_none() && worker.adapter.steer_pending()=>{
+                    let _=worker.child.kill().await;
+                    worker.adapter.exit(-1,"Provider steer response timed out")
+                },
                 result=worker.receive(&self.store,id)=>match result? {
                     Some(effects)=>effects,
                     None=>worker.finish_exit().await?,
@@ -1730,25 +1755,7 @@ impl Engine {
                     if answer.as_ref().is_err_and(|e| e.downcast_ref::<Refusal>().is_some_and(Refusal::lost)) {
                         authority.signal.send_replace(Control::Lost);
                     } else if let Ok(body)=answer{
-                        for message in body["messages"].as_array().into_iter().flatten(){
-                            let mid=segment(message["id"].as_str().context("missing input id")?)?;
-                            if report.undelivered.len() >= 100 {break;}
-                            if sent.contains(mid){continue;}
-                            if *control.borrow() != Control::Run {break;}
-                            worker.adapter.goal_person(message);
-                            let text = message["body"].as_str().unwrap_or_default();
-                            let apply=worker.adapter.steer_message(mid, text);
-                            if apply.is_empty(){break;}
-                            shared::input_phase(&self.store, id, mid, "dispatching")?;
-                            worker.apply(apply,stream,report,&self.store,id).await?;
-                            sent.insert(mid.to_owned());
-                            if worker.adapter.needs_input_record() {
-                                report.undelivered.push((mid.to_owned(), text.to_owned()));
-                                continue;
-                            }
-                            shared::input_phase(&self.store, id, mid, "applied")?;
-                            self.acknowledge_input(id, mid).await?;
-                        }
+                        inbox.receive(&body,&mut worker.adapter,report)?;
                     }
                     Vec::new()
                 },

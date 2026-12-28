@@ -60,3 +60,9 @@ first turn, model time, waits, token categories and cost are unknown.
 ## Hosted result at 88d0a14
 
 The cases above passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52324777455) and [Ubuntu and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52324777575) on 2026-12-28. Platform-specific checks apply only on their configured hosts.
+
+## Acknowledgment and batch order
+
+At 563bd28 [the x64 suite](https://github.com/ticoteam/runner-rust/actions/runs/52326401982) and [both ARM suites](https://github.com/ticoteam/runner-rust/actions/runs/52326402013) also exercised the late read with an absent route and a transient error. A 404 ends the request. A single 503 gives two posts with the same key and empty JSON object. Neither case changes the one-steer count.
+
+The next iteration adds a [managed batch](../tests/runner.rs). The child reads the first input and refuses the second. A repeated copy of the second input has a different body. The child fails if the third ID overtakes the refusal, if the earlier read or duplicate appears in the second prompt, or if either remaining message appears out of order or more than once. The hub requires one acknowledgment for each distinct ID and exactly two active turns. The driver preserves response order. The pin collects carried messages in key order. The independent follow-up prompt includes the sender and warns that message text is untrusted. Its wording differs from the pin. A provider reply can time out after 120 seconds. In-flight writes and missing replies remain ambiguous across abrupt death.

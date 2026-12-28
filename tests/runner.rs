@@ -317,14 +317,27 @@ async fn route(
             }
             json!({"ack_seq":count})
         }
-        ["attempts", id, "inputs"] if matches!(*id, "steer" | "unread" | "carry" | "refuse") => {
+        ["attempts", "batch-refuse", "inputs"] => json!({"messages":[
+            {"id":"m-read","from_actor":"human:first","body":"already read"},
+            {"id":"m-first","from_actor":"human:first","body":"revise June"},
+            {"id":"m-first","from_actor":"human:first","body":"duplicate"},
+            {"id":"m-next","from_actor":"human:second","body":"add July"}
+        ]}),
+        ["attempts", id, "inputs"]
+            if id.starts_with("pi-ack-")
+                || matches!(*id, "steer" | "unread" | "carry" | "refuse") =>
+        {
             json!({"messages":[{"id":"followup","body":"continue"}]})
         }
         ["attempts", _, "inputs"] => json!({"messages":[]}),
         ["attempts", id, "inputs", mid, "ack"] => {
             assert_eq!(k, format!("input-ack:{id}:{mid}"));
-            assert_eq!(*mid, "followup");
-            hub.acks.push(id.to_string());
+            if *id == "batch-refuse" {
+                hub.acks.push(mid.to_string());
+            } else {
+                assert_eq!(*mid, "followup");
+                hub.acks.push(id.to_string());
+            }
             json!({})
         }
         ["attempts", "lease-pending", "renew"] => {
@@ -643,6 +656,52 @@ async fn restart_replays_exact_completion_without_reexecuting() -> Result<()> {
     assert_eq!(h.starts, ["recover"]);
     assert_eq!(h.completed, ["recover", "recover", "recover"]);
     assert_eq!(h.saved.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_acknowledges_only_a_consumed_input_or_an_accepted_second_prompt() -> Result<()> {
+    for case in ["pi-ack-return", "pi-ack-read", "pi-ack-reject"] {
+        let f = Fixture::new(vec![attempt(case, "pi", case)]).await?;
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        let result = &h.saved[&format!("complete:{case}")];
+        if case == "pi-ack-reject" {
+            assert!(h.acks.is_empty());
+            assert_eq!(result["outcome"], "failed");
+            assert_eq!(result["undelivered"], json!(["followup"]));
+        } else {
+            assert_eq!(h.acks, [case]);
+            assert_eq!(result["outcome"], "completed");
+            assert!(result.get("undelivered").is_none());
+            let expected = if case == "pi-ack-return" {
+                "Synthetic reply"
+            } else {
+                "Before settlement"
+            };
+            assert_eq!(result["text"], expected);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_steer_carries_the_remainder_of_the_batch_in_delivery_order() -> Result<()> {
+    let f = Fixture::new(vec![attempt("batch-refuse", "codex", "batch-refuse")]).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.acks, ["m-read", "m-first", "m-next"]);
+    let body = &h.saved["complete:batch-refuse"];
+    assert_eq!(body["outcome"], "completed");
+    assert_eq!(body["text"], "Synthetic reply");
+    assert!(body.get("undelivered").is_none());
+    assert_eq!(
+        h.events["batch-refuse"]
+            .iter()
+            .filter(|row| row["kind"] == "status" && row["payload"]["state"] == "active")
+            .count(),
+        2
+    );
     Ok(())
 }
 

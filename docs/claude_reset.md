@@ -18,6 +18,35 @@ The [counter checks](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2
 | `empty_result_settles_only_new_requests_and_a_reset_taints_the_turn` | A child stream supplies missing counts without duplicating earlier work. A later result preserves the unknown price. |
 | `interrupted_request_invalidates_only_the_unknown_cache_split` | Exit after a priced result, with and without further writes |
 
+## Cold resumes and forks
+
+Assignment 100 continued with the same delegated agent from approximately 15:29 to 15:31 UTC on 2026-12-28. Five additional tests await hosted CI. No local checks ran. Separate usage and cost are unknown.
+
+The [pinned transcript reader](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/claude.rs#L1201-L1258) starts a resumed session from its saved balance and a fork from its parent's. The synthetic adapter accepts a disposable JSONL string for each session through the existing integration settings. For example, this fixture gives a resumed child a starting balance of 1.5 USD.
+
+```json
+{
+  "thread_id": "demo",
+  "synthetic_integrations": {
+    "claude_transcripts": {
+      "demo": "{\"type\":\"cost-state\",\"totalCostUSD\":1.5}\n"
+    }
+  }
+}
+```
+
+Each cold launch consumes the matching snapshot once. Warm turns retain the child's own readings. Another cold launch requires a new snapshot to avoid using a stale starting balance. The reverse scan considers whole rows up to 256 KiB within the final 8 MiB. A complete snapshot with no checkpoint starts at zero. A missing snapshot, a truncated search without a checkpoint or an invalid latest checkpoint leaves the price unknown. The first usable result then establishes a baseline.
+
+| Test | Evidence requested |
+| --- | --- |
+| `saved_checkpoint_recovers_a_cold_compaction_then_expires` | Model counts, single row without newline, recovered price and spent snapshot |
+| `fork_uses_the_parent_once_then_resumes_its_own_session` | Parent and child balances, warm reuse, exit and child resume |
+| `newest_checkpoint_wins_across_large_rows_and_unrelated_mentions` | Repeated checkpoints, oversized messages, CRLF and a mention in user text |
+| `corrupt_or_inconsistent_checkpoint_never_falls_back_to_old_spend` | Malformed, negative, declining or model-inconsistent balances |
+| `absent_checkpoint_means_zero_only_for_a_complete_transcript` | Short history, over-limit search and reachable checkpoint in long history |
+
 ## Remaining gaps
 
-The [pinned transcript reader](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/claude.rs#L1201-L1258) can recover a saved starting balance on a cold resume or fork. This adapter has no transcript input. Its first result in either case cannot supply a reliable price or recover unstreamed compaction tokens from session growth. The tests exercise frames directly. They do not establish subprocess replacement detection, persisted restart behavior or hub-side pricing.
+The tests exercise frames and disposable in-memory snapshots directly. No machine paths, file lookup, live transcript import or credential handling are supported. This approach scans a bounded slice of a supplied string. It does not exercise disk errors, file changes during reading or chunk allocation. Subprocess replacement detection, persisted restart behavior and hub-side pricing remain unproved.
+
+The first seven meter cases passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52326401982) and [both ARM workers](https://github.com/ticoteam/runner-rust/actions/runs/52326402013) at 563bd28. The five cold transcript cases were introduced afterward.

@@ -61,3 +61,5 @@ clock observation was 2026-12-28 15:23:13 UTC. Test handoff was at 15:25
 UTC. No local build, formatting, lint or test ran. Hosted verification
 is pending at handoff. Exact start, first compile, first working turn,
 waits, model time, token categories and cost are unknown.
+
+The [563bd28 Ubuntu x64 job](https://github.com/ticoteam/runner-rust/actions/runs/52326401982) and [both ARM jobs](https://github.com/ticoteam/runner-rust/actions/runs/52326402013) passed this regression on 2026-12-28. The same jobs checked a missing acknowledgment route, a transient refusal with identical retry, ownership conflicts and pruning. The fixture compares the durable completion with the wire for outcome, sequence and undelivered IDs. The local restart marker becomes wire text.

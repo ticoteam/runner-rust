@@ -331,6 +331,11 @@ impl Adapter {
     }
 
     pub fn receive(&mut self, frame: Value) -> Vec<Effect> {
+        if self.runtime == Runtime::Pi && !self.active() && frame["type"] == "extension_ui_request"
+        {
+            self.pi_receive(&frame);
+            return self.drain();
+        }
         if !frame.is_object() || (!self.active() && self.runtime != Runtime::Codex) {
             return vec![];
         }
@@ -381,9 +386,23 @@ impl Adapter {
         self.steer_message(&id(), text)
     }
 
-    /// Codex can accept a steer and still drop it before recording the input.
     pub(crate) fn needs_input_record(&self) -> bool {
-        self.runtime == Runtime::Codex
+        matches!(self.runtime, Runtime::Codex | Runtime::Pi)
+    }
+
+    pub(crate) fn steer_pending(&self) -> bool {
+        match self.runtime {
+            Runtime::Codex => !self.turn.steering.is_empty(),
+            Runtime::Pi => self.pi_steer_pending(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn prompt_accepted(&self) -> bool {
+        match self.runtime {
+            Runtime::Pi => self.pi_prompt_accepted(),
+            _ => self.active() && self.turn_id().is_some(),
+        }
     }
 
     pub(crate) fn accepted_steers(&mut self) -> Vec<String> {
@@ -408,7 +427,7 @@ impl Adapter {
             }
             Runtime::Claude => self.claude_input(text, true),
             Runtime::Antigravity if self.connected && self.acp_steers => self.acp_prompt(text),
-            Runtime::Pi => self.pi_steer(text),
+            Runtime::Pi => self.pi_steer_message(message, text),
             _ => {}
         }
         self.drain()

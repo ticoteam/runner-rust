@@ -33,8 +33,15 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    fn read(result: &Value) -> Self {
-        let usd = result["total_cost_usd"]
+    fn zero() -> Self {
+        Self {
+            usd: Some(0.0),
+            ..Default::default()
+        }
+    }
+
+    fn read(result: &Value, price_key: &str) -> Self {
+        let usd = result[price_key]
             .as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0);
         let mut models = HashMap::new();
@@ -51,6 +58,36 @@ impl Meter {
             }
         }
         Self { usd, models }
+    }
+
+    fn restore(settings: &mut Value, source: &str) -> Option<Self> {
+        // Consume a synthetic snapshot once. A later process needs a new
+        // snapshot even if it resumes the same session. Never resolve paths.
+        let snapshot = settings
+            .get_mut("synthetic_integrations")?
+            .get_mut("claude_transcripts")?
+            .as_object_mut()?
+            .remove(source)?;
+        let bytes = snapshot.as_str()?.as_bytes();
+        let start = bytes.len().saturating_sub(8 << 20);
+        let mut tail = &bytes[start..];
+        if start > 0 {
+            // The tail may begin inside a line or a multi-byte character.
+            let newline = tail.iter().position(|&byte| byte == b'\n')?;
+            tail = &tail[newline + 1..];
+        }
+        for line in std::str::from_utf8(tail).ok()?.lines().rev() {
+            if line.len() > 256 << 10 || !line.contains("cost-state") {
+                continue;
+            }
+            let record: Value = serde_json::from_str(line).ok()?;
+            if record["type"] == "cost-state" {
+                return Some(Self::read(&record, "totalCostUSD"));
+            }
+        }
+        // A complete transcript without a checkpoint starts from zero.
+        // An incomplete tail may hide an earlier checkpoint.
+        (start == 0).then(Self::zero)
     }
 
     fn growth(&self, previous: &Self, used: u64) -> Option<(f64, [u64; 4])> {
@@ -137,7 +174,7 @@ impl Usage {
         let u = &result["usage"];
         let reported = amounts(u);
         let used = total(reported);
-        let previous = std::mem::replace(meter, Meter::read(result));
+        let previous = std::mem::replace(meter, Meter::read(result, "total_cost_usd"));
         let growth = meter.growth(&previous, used);
         if let Some((price, _)) = growth {
             self.cost = Some(self.cost.unwrap_or_default() + price);
@@ -273,12 +310,14 @@ impl Adapter {
         let mut status = json!({"state":"active","tool_events":true,"warm":self.connected});
         if !self.connected {
             status["warm_miss"] = json!("not_reused");
-            // A resumed or forked session can carry spend from another
-            // process. Only a new session has a known zero starting point.
-            let fresh = !self.confirmed && !self.settings["fork_from"].is_string();
-            self.claude_meter = Meter {
-                usd: fresh.then_some(0.0),
-                ..Default::default()
+            let source = if self.confirmed {
+                self.thread.clone()
+            } else {
+                self.settings["fork_from"].as_str().map(str::to_owned)
+            };
+            self.claude_meter = match source {
+                Some(id) => Meter::restore(&mut self.settings, &id).unwrap_or_default(),
+                None => Meter::zero(),
             };
         }
         self.emit("status", status);

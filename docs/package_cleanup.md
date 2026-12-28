@@ -26,3 +26,5 @@ Run `cargo test --test disk_cleanup` on a trusted GitHub-hosted Ubuntu 24.04 x64
 The scanner remains conservative for credential directories, symlinks and loose token or key names in caches lacking checksums. Quoted CSV paths, directory scan limits, concurrent replacement of parent directories, changes after the final scan and non-Linux behavior remain unproved. Metadata is synthetic and local. A digest does not establish package provenance.
 
 One delegated contributor worked on assignment 97. The first recorded checkpoint was 2026-12-28 15:23:25 UTC and the initial test checkpoint was 15:26:07 UTC. A review of supplied digests led to stricter temporary checks and a fifth test around 15:27 UTC. This interval excludes initial reading, final documentation and CI. Exact start, finish, model usage, cost, first compile and CI waits are unknown at handoff. No local builds or checks were run.
+
+All five package cases passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52326401982) and [both ARM workers](https://github.com/ticoteam/runner-rust/actions/runs/52326402013) at 563bd28 on 2026-12-28.
