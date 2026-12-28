@@ -203,6 +203,12 @@ impl Stream {
     /// committing. The commit owns the writer lock through enqueue, so cancelling
     /// the caller mid-fsync cannot leave a sequence hole.
     pub async fn append_batch(&self, events: Vec<(String, Value)>) -> Result<u64> {
+        Ok(self.append_timed(events).await?.0)
+    }
+
+    /// Return the exact publication timestamp after fsync, before waking the
+    /// uploader. Measuring when the producer resumes could understate latency.
+    pub async fn append_timed(&self, events: Vec<(String, Value)>) -> Result<(u64, Instant)> {
         ensure!(
             (1..=LIMIT).contains(&events.len()),
             "invalid event batch length"
@@ -236,8 +242,9 @@ impl Stream {
             let Entry::Append(rows) = entry else {
                 unreachable!()
             };
-            permit.send(Command::Rows(rows, Instant::now()));
-            Ok(last)
+            let committed = Instant::now();
+            permit.send(Command::Rows(rows, committed));
+            Ok((last, committed))
         })
         .await?
     }

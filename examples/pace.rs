@@ -208,8 +208,7 @@ async fn emit(stream: &Stream, steps: Arc<Vec<Step>>, mode: Mode) -> Result<Vec<
                 (kind, payload)
             })
             .collect();
-        let last = stream.append_batch(events).await?;
-        let written = Instant::now();
+        let (last, written) = stream.append_timed(events).await?;
         stamps.extend(
             emitted
                 .into_iter()
@@ -388,6 +387,8 @@ async fn measure(args: &Args, turns: usize, round: usize, startup: Option<Wall>)
         "pacer":if args.fixed {"fixed"} else {"adaptive"},
         "round":round, "turns":turns, "deltas_per_turn":args.deltas,
         "events":events, "uploads":stats.uploads.len(),
+        "input_polls":stats.polls.len(), "first_samples":latency.first.len(),
+        "control_samples":latency.control.len(),
         "uploads_per_turn":stats.uploads.len() as f64 / turns as f64,
         "upload_p95_ms":percentile(&mut stats.uploads,95),
         "input_p95_ms":percentile(&mut stats.polls,95),

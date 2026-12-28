@@ -26,5 +26,6 @@ jobs:
         env:
           ROUND: ${{ matrix.round }}
         run: |
+          cargo test --locked --release --lib shared::tests::observe_projected_lifecycle -- --nocapture
           target/release/examples/import
           python3 scripts/workload.py

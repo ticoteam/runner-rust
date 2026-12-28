@@ -1,0 +1,247 @@
+//! The updater observes active turns through runner.sqlite. The journal owns
+//! event durability. An ownership table separates local rows from imported data.
+use crate::{
+    hub::segment,
+    state::{self, Store},
+};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::{fs, path::Path, time::Duration};
+
+pub(crate) fn open(root: &Path) -> Result<Connection> {
+    let root = state::temporary(root)?;
+    let path = root.join("runner.sqlite");
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = root.join(format!("runner.sqlite{suffix}"));
+        {
+            let metadata = match fs::symlink_metadata(candidate) {
+                Ok(info) => info,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(metadata.is_file(), "unexpected shared state");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(metadata.nlink() == 1, "linked state file");
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    db.execute_batch("
+        PRAGMA trusted_schema=OFF;
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=FULL;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS attempts (
+            id TEXT PRIMARY KEY, payload TEXT NOT NULL, phase TEXT NOT NULL,
+            completion TEXT, ack INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1)
+            WHERE phase NOT IN ('synced','historical');
+        CREATE TABLE IF NOT EXISTS events (
+            attempt_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY(attempt_id,seq)
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            bot TEXT NOT NULL, conversation TEXT NOT NULL, runtime TEXT NOT NULL,
+            thread TEXT NOT NULL, PRIMARY KEY(bot,conversation,runtime)
+        );
+        CREATE TABLE IF NOT EXISTS inputs (
+            attempt_id TEXT NOT NULL, message_id TEXT NOT NULL, phase TEXT NOT NULL,
+            PRIMARY KEY(attempt_id,message_id)
+        );
+        CREATE TABLE IF NOT EXISTS session_epochs (
+            bot TEXT NOT NULL, conversation_id TEXT NOT NULL, session TEXT NOT NULL,
+            epoch INTEGER NOT NULL, PRIMARY KEY(bot,conversation_id,session)
+        );
+        CREATE TABLE IF NOT EXISTS session_cursors (thread TEXT PRIMARY KEY, message TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS session_repo_rules (thread TEXT PRIMARY KEY, digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS import_cursors (source TEXT PRIMARY KEY,cursor TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS imports (
+            source TEXT NOT NULL,external_id TEXT NOT NULL,phase TEXT NOT NULL,meeting_id TEXT,
+            PRIMARY KEY(source,external_id)
+        );
+        CREATE TABLE IF NOT EXISTS left_out_reported (
+            bot TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(bot,path)
+        );
+        CREATE TABLE IF NOT EXISTS close_transcript_pending (
+            resource_type TEXT NOT NULL, external_id TEXT NOT NULL,
+            created TEXT NOT NULL, last_checked TEXT NOT NULL, PRIMARY KEY(resource_type,external_id)
+        );
+        CREATE TABLE IF NOT EXISTS journal_owners (id TEXT PRIMARY KEY);
+        COMMIT;")?;
+    Ok(db)
+}
+
+fn marker(store: &Store, id: &str) -> Result<()> {
+    let file = store.pending(id)?;
+    if !file.try_exists()? {
+        state::write(
+            &file,
+            &json!({"outcome":"interrupted","text":"","error":"runner restarted during turn"}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Publish the claim before passing it to an asynchronous worker. The window
+/// before the pending file is durable is covered by restore().
+pub(crate) fn claim(store: &Store, id: &str, attempt: &Value) -> Result<()> {
+    segment(id)?;
+    let mut db = open(&store.0)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Only synthetic routing fields are needed by this projection.
+    let payload = json!({"id":id,"bot":attempt["bot"],"lane":attempt["lane"]});
+    let added = tx.execute(
+        "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?1,?2,'claimed')",
+        params![id, payload.to_string()],
+    )?;
+    if added == 1 {
+        tx.execute("INSERT INTO journal_owners VALUES(?1)", [id])?;
+    } else {
+        ensure!(
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal_owners WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "unexpected attempt collision"
+        );
+    }
+    tx.commit()?;
+    marker(store, id)
+}
+
+pub(crate) fn running(store: &Store, id: &str) -> Result<()> {
+    let updated = open(&store.0)?.execute(
+        "UPDATE attempts SET phase='running'
+        WHERE id=?1 AND phase IN ('claimed','running') AND id IN (SELECT id FROM journal_owners)",
+        [id],
+    )?;
+    ensure!(updated == 1, "attempt has no active claim");
+    Ok(())
+}
+
+fn settle(store: &Store, id: &str) -> Result<()> {
+    let lost = store
+        .0
+        .join("delivery")
+        .join(format!("{id}.lost"))
+        .try_exists()?;
+    let phase = if lost { "historical" } else { "synced" };
+    let body: Value = state::read(&store.done(id)?)?;
+    let ack = body["last_seq"].as_i64().unwrap_or_default();
+    let mut db = open(&store.0)?;
+    let tx = db.transaction()?;
+    if tx.execute("DELETE FROM journal_owners WHERE id=?1", [id])? == 1 {
+        tx.execute(
+            "UPDATE attempts SET phase=?2, completion=?3, ack=?4 WHERE id=?1",
+            params![id, phase, (!lost).then(|| body.to_string()), ack],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn finish(store: &Store, id: &str) -> Result<()> {
+    store.finish(id)?;
+    settle(store, id)
+}
+
+pub(crate) fn restore(store: &Store) -> Result<()> {
+    let db = open(&store.0)?;
+    let mut query = db.prepare("SELECT id FROM journal_owners ORDER BY rowid")?;
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    drop(db);
+    for id in ids {
+        if store.done(&id)?.try_exists()? {
+            settle(store, &id)?;
+        } else {
+            marker(store, &id)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn count(store: &Store) -> Result<usize> {
+        Ok(open(&store.0)?.query_row(
+            "SELECT count(*) FROM attempts WHERE phase IN ('claimed','running')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[test]
+    fn observe_projected_lifecycle() -> Result<()> {
+        for turns in [1, 10, 30] {
+            let temp = tempfile::tempdir()?;
+            let store = Store(temp.path().to_owned());
+            for name in ["pending", "done"] {
+                fs::create_dir(store.0.join(name))?;
+            }
+            let names: Vec<_> = (0..turns).map(|n| format!("turn-{n}")).collect();
+            let started = Instant::now();
+            for id in &names {
+                claim(&store, id, &json!({"id":id,"bot":"demo","lane":id}))?;
+                running(&store, id)?;
+            }
+            let start_ms = started.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(count(&store)?, turns);
+            let ending = Instant::now();
+            for id in &names {
+                state::write(
+                    &store.pending(id)?,
+                    &json!({"outcome":"completed","last_seq":0}),
+                )?;
+                finish(&store, id)?;
+            }
+            let end_ms = ending.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(count(&store)?, 0);
+            println!(
+                "PROJECTION_JSON {}",
+                json!({"turns":turns,"claim_and_start_ms":start_ms,
+                "completion_ms":end_ms,"verified":true})
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interruptions_on_either_side_of_the_pending_file_are_repaired() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        for name in ["pending", "done"] {
+            fs::create_dir(store.0.join(name))?;
+        }
+        claim(&store, "before", &json!({}))?;
+        fs::remove_file(store.pending("before")?)?;
+        claim(&store, "after", &json!({}))?;
+        store.finish("after")?;
+        assert_eq!(count(&store)?, 2);
+        restore(&store)?;
+        assert_eq!(count(&store)?, 1);
+        assert!(store.pending("before")?.exists());
+        assert!(!store.pending("after")?.exists());
+        Ok(())
+    }
+}

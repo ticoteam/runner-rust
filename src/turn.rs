@@ -8,6 +8,7 @@ use crate::{
     integrations::Integrations,
     lifecycle::{Keeper, Phase},
     providers::{Adapter, Effect, choices},
+    shared,
     state::{self, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -259,9 +260,10 @@ impl Engine {
             Err(e) => return Err(e),
         }
         continuity::settle(&self.store, id, true)?;
-        self.store.finish(id)
+        shared::finish(&self.store, id)
     }
     pub async fn recover(&self) -> Result<()> {
+        shared::restore(&self.store)?;
         continuity::prune(&self.store)?;
         let legacy = crate::delivery::compat::import_fixture(&self.store.0)?;
         self.delivery
@@ -302,16 +304,19 @@ impl Engine {
             match self.delivery.start(&self.store.0, id, self.publisher()) {
                 Ok(stream) => body["last_seq"] = json!(stream.finish().await?),
                 Err(err) if err.is::<LeaseLost>() => {
+                    self.delivery.retire(&self.store.0, id)?;
                     continuity::settle(&self.store, id, false)?;
-                    self.store.finish(id)?;
+                    shared::finish(&self.store, id)?;
                     continue;
                 }
                 Err(err) => return Err(err),
             }
+            state::write(&path, &body)?;
             if let Err(e) = self.complete(id, &body).await {
                 if e.is::<LeaseLost>() {
+                    self.delivery.retire(&self.store.0, id)?;
                     continuity::settle(&self.store, id, false)?;
-                    self.store.finish(id)?;
+                    shared::finish(&self.store, id)?;
                 } else {
                     return Err(e);
                 }
@@ -345,9 +350,9 @@ impl Engine {
         }
         let lease = attempt["lease_seconds"].as_f64().unwrap_or(60.);
         let start = Instant::now();
-        let body =
-            json!({"outcome":"interrupted","text":"","error":"runner restarted during turn"});
-        state::write(&self.store.pending(id)?, &body)?;
+        if !self.store.pending(id)?.try_exists()? {
+            shared::claim(&self.store, id, &attempt)?;
+        }
         let mut lost = control.subscribe();
         let mut supervisors = tokio::task::JoinSet::new();
         supervisors.spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
@@ -378,7 +383,7 @@ impl Engine {
         }) {
             self.delivery.retire(&self.store.0, id)?;
             continuity::settle(&self.store, id, false)?;
-            self.store.finish(id)?;
+            shared::finish(&self.store, id)?;
             return Ok(());
         }
         self.store.flight("runner.turn",json!({"attempt":id,"bot":attempt["bot"],"runtime":attempt["config"]["runtime"],
@@ -448,6 +453,7 @@ impl Engine {
             if !admission.gate.begin(admission.resumable) {
                 return Ok(false);
             }
+            shared::running(&self.store, id)?;
             let key = if pass == 0 {
                 format!("started:{id}")
             } else {

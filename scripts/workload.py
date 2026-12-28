@@ -36,6 +36,7 @@ for index, size in enumerate((1, 10, 30)):
             record = json.loads(subprocess.check_output(cmd, text=True))
             record.update(round=round_id, process_wall_s=time.perf_counter()-start)
             if (record["events"] != size * 2012 or not record["verified"]
-                    or record["deltas_per_turn"] != 2000 or record["turns"] != size):
+                    or record["deltas_per_turn"] != 2000 or record["turns"] != size
+                    or record["first_samples"] != size or record["control_samples"] != size * 10):
                 raise SystemExit("incomplete workload")
             print("PACE_JSON", json.dumps(record), flush=True)

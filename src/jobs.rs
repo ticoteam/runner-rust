@@ -2,11 +2,13 @@
 mod process;
 mod repositories;
 mod side;
+mod side_compat;
 mod storage;
 mod worktrees;
 
 pub use repositories::{address, folder, github_origin};
 pub use side::{SideJobs, backoff};
+pub use side_compat::{PendingClose, SideState};
 pub use worktrees::safe_path;
 
 use anyhow::{Result, bail, ensure};

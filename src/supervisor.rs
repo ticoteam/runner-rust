@@ -343,6 +343,12 @@ impl Supervisor {
         }
         let bot = segment(attempt["bot"].as_str().context("missing bot")?)?.to_owned();
         let id = segment(attempt["id"].as_str().context("missing attempt")?)?;
+        if self.engine.store.done(id)?.try_exists()?
+            || self.engine.store.pending(id)?.try_exists()?
+        {
+            return Ok(false);
+        }
+        crate::shared::claim(&self.engine.store, id, &attempt)?;
         let lane = format!("{}|{}", bot, attempt["lane"].as_str().unwrap_or("main"));
         if self.closing || self.clock.closed(Instant::now()) || self.active.contains_key(&lane) {
             self.engine.hand_back(id).await?;
@@ -497,13 +503,14 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         residue: 0,
     });
     let services = Services::new(&engine.store.0, engine.hub.clone())?;
+    let side = SideJobs::new(&engine.store.0)?;
     let mut runner = Supervisor {
         limit: config.capacity,
         config,
         engine,
         jobs,
         services,
-        side: SideJobs::default(),
+        side,
         active: BTreeMap::new(),
         assigned: BTreeSet::new(),
         turns: JoinSet::new(),

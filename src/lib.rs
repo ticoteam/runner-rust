@@ -10,6 +10,7 @@ pub mod lifecycle;
 pub mod manifest;
 pub mod providers;
 pub mod services;
+mod shared;
 pub mod state;
 pub mod supervisor;
 pub mod synthetic;

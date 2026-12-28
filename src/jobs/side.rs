@@ -1,7 +1,14 @@
-use super::process::{Group, side_child};
+use super::{
+    SideState,
+    process::{Group, side_child},
+};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub fn backoff(code: i32, seconds: u64, failures: u32) -> (u32, u64) {
     if code == 0 {
@@ -52,11 +59,19 @@ impl Service {
 /// monotonic clock. An unsuccessful poll preserves the previous assignment.
 #[derive(Default)]
 pub struct SideJobs {
+    root: Option<PathBuf>,
     asked: Option<(u64, bool)>,
     services: BTreeMap<&'static str, Service>,
 }
 
 impl SideJobs {
+    pub fn new(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: Some(crate::state::temporary(root)?),
+            ..Self::default()
+        })
+    }
+
     pub fn poll_due(&self, now: u64, hinted: bool, pushed: bool) -> bool {
         hinted
             || self.asked.is_none_or(|(last, relayed)| {
@@ -137,7 +152,21 @@ impl SideJobs {
                 }),
             );
         }
-        Ok(json!({"polled":poll,"services":reports,"reports":events}))
+        let mut output = json!({"polled":poll,"services":reports,"reports":events});
+        if let Some(batch) = input.get("side_results") {
+            let root = self.root.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("side results require a synthetic state directory")
+            })?;
+            let imports = &self.services["importers"];
+            let sources = if imports.process.is_some() {
+                imports.sources.as_slice()
+            } else {
+                &[]
+            };
+            let close = self.services["close-calls"].process.is_some();
+            output["side_results"] = SideState::open(root)?.apply(batch, sources, close)?;
+        }
+        Ok(output)
     }
 
     pub async fn shutdown(&mut self) {

@@ -1,2 +1,26 @@
-# runner-rust
-Experimental Rust rewrite of the Tico runner for development and comparative testing.
+# Tico runner in Rust
+
+This repository contains a development-only Rust implementation of the [pinned Tico runner contracts](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs). It exercises the runner against a disposable hub, test repositories and synthetic provider processes. **Functional parity remains under review.** See [coverage and omissions](docs/coverage.md) before interpreting any comparison.
+
+Do not install, enroll, deploy or point this program at an existing Tico directory. It requires a configuration in a private temporary directory with `synthetic` set to true and an HTTP loopback address with an explicit unprivileged port. It launches its own fake providers. A synthetic update request ends at the test hub.
+
+## Follow a turn
+
+1. [The supervisor](src/supervisor.rs) advertises readiness, listens for events, negotiates server capabilities, and retries an unanswered claim with its original key and body. The [admission controller](src/admission.rs) separates reserved work from local execution capacity.
+2. [The turn driver](src/turn.rs) renews the lease and manages the child process. [Continuity](docs/continuity.md) isolates conversations, login changes, clear operations and fallback threads. [Provider adapters](docs/providers.md) implement Codex, Claude Code, Antigravity ACP and Pi. [Additional frame tests](docs/frames.md) cover ACP negotiation and Pi queue handling.
+3. [Delivery](docs/delivery.md) journals ordered events before upload, preserves the transmitted range across retries and waits for acknowledgments before completion. [Pressure tests](docs/pressure.md) cover partial receipts, blocked producers and malformed replies. [Shared state](docs/shared.md) documents the marked SQLite fixture adapter.
+4. [Drain decisions](src/drain.rs) distinguish queued work, resumable turns and unsafe continuations. [Keeper and update traces](tests/schedules.rs) exercise ownership transfer and update races against two EveryState models.
+
+The runner also includes [operator commands](docs/commands.md), [accounts and holds](docs/accounts.md), [compute, repositories and worktrees](docs/jobs.md), [instructions, watchers and skills](docs/services.md) and [optional integrations](docs/integrations.md). The linked guides describe which effects are simulated and which assertions remain open.
+
+## Reproduce the evidence
+
+Use [AGENTS.md](AGENTS.md) and the [comparison protocol](COMPARISON.md). All compilation, tests, analysis and measurements run on standard GitHub-hosted workers. The workflows accept trusted maintainer pushes to the assigned branch. A fork or pull request cannot dispatch them. Inspect the Git hooks before pushing.
+
+- [Verify](.github/workflows/verify.yml) builds the locked workspace, runs the synthetic suite, publishes the test inventory, checks ten schedules and negative controls with EveryState, and runs Clippy. The [runner fixture](tests/runner.rs) creates its own hub and exercises the real executable.
+- [Platform checks](.github/workflows/platform.yml) repeat the suite on macOS and Linux ARM when the platform marker changes.
+- [CI timing](docs/measurement.md) explains the five cold and warm build pairs. [Streaming](.github/workflows/workload.yml) measures elapsed, accelerated and simulated loads separately. Only the benchmark exposes the fixed pacer.
+
+Check the [engineering log](docs/development.md) for revisions, outcomes, timing and known limitations. The [assertion crosswalk](docs/crosswalk.md) explains how to read the generated inventory. Counts of linked declarations are evidence of overlap. They cannot establish equivalence.
+
+[License](LICENSE) · [Notices](NOTICE)
