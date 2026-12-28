@@ -30,7 +30,7 @@ The follower receives the model's fixed input of a newer release. An outstanding
 | `decide-race` | A decision started before launch finishes after launch. Its stale observation must leave the update running. |
 | `drain` | A busy check blocks claims and the deferred update leaves no updater process. |
 
-The follower has no distinct verdict field. Its generation also advances on deferral, while the model's epoch stays fixed on that action. The trace omits `epoch`, `dEpoch` and `dVerdict`. These schedules cannot establish equality of hidden state or cover a launch during a drain. A pipe reader models an unfinished operation only. The supervisor's loopback request, installer behavior and process replacement are outside these traces.
+The initial projection omitted `epoch`, `dEpoch` and `dVerdict`. The expanded trace includes every model variable. The observation now records the launch count and whether an update was running when the poll began. The follower computes its decision from this snapshot. Launch count supplies the model epoch while a separate local generation invalidates stale writes on deferral and exit. A Rust test covers that distinction outside the model schedules. For each of the three added fields a negative control changes only that field at the first DecideStart. The good model must reject that row at line 2. The broken model must still reject the unmodified race trace at line 6. These schedules cannot establish equality for every interleaving or cover a launch during a drain. A pipe reader models an unfinished operation only. The supervisor's loopback request, installer behavior and process replacement are outside these traces.
 
 ## Verification and accounting
 

@@ -215,23 +215,45 @@ pub struct Follower {
     generation: u64,
 }
 #[derive(Clone, Copy)]
-pub struct Observation(u64);
+pub struct Observation {
+    generation: u64,
+    launches: u64,
+    updating: bool,
+}
+
+impl Observation {
+    /// The launch epoch crosses the updater boundary. Deferral and exit
+    /// invalidate observations separately, without counting another launch.
+    pub fn launch_epoch(self) -> u64 {
+        self.launches
+    }
+
+    pub fn verdict(self, behind: bool) -> Update {
+        if self.updating {
+            Update::Updating
+        } else if behind {
+            Update::Waiting
+        } else {
+            Update::Idle
+        }
+    }
+}
 
 impl Follower {
     pub fn observe(&self) -> Observation {
-        Observation(self.generation)
+        Observation {
+            generation: self.generation,
+            launches: self.launches,
+            updating: self.state == Update::Updating,
+        }
     }
     pub fn decide(&mut self, observation: Observation, behind: bool) {
-        if observation.0 == self.generation && self.state != Update::Updating {
-            self.state = if behind {
-                Update::Waiting
-            } else {
-                Update::Idle
-            };
+        if observation.generation == self.generation && self.state != Update::Updating {
+            self.state = observation.verdict(behind);
         }
     }
     pub fn defer(&mut self, observation: Observation) {
-        if observation.0 == self.generation && self.state == Update::Waiting {
+        if observation.generation == self.generation && self.state == Update::Waiting {
             self.state = Update::Deferred;
             self.generation += 1;
         }

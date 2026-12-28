@@ -335,3 +335,9 @@ At 15:41 UTC [595 x64 tests at c1fbcea](https://github.com/ticoteam/runner-rust/
 ### Session recovery and watcher intervals
 
 Assignments 102–104 cover [watcher timing](watcher_cadence.md), [live source receipts](source_binding.md) and [assertion mapping](receipt_mapping.md). A temporary reassignment used to erase watcher deadlines. A fallback with no job binding could miss its live reservation. We now keep the deadline across short absences and distinguish the hub’s live source from a resumable job. I also added a first-session checkpoint for an empty primary slot. A provider confirmation records a thread without advancing its cursor. An epoch change invalidates the writer. Replacements of an existing saved thread still require completion settlement for local persistence. Hosted verification is pending.
+
+### Complete update trace fields, 2026-12-28 UTC
+
+At 15:45 UTC the [d5fe2a3 x64 job](https://github.com/ticoteam/runner-rust/actions/runs/52328739066) had rendered the [checkpoint tables](results/ci-checkpoint.md) and built the executable. I used the question-mark operator in an Axum test handler returning a response. The compiler rejected that change in the test target before execution. The fixture now fails explicitly if its start request cannot be decoded. [ARM run](https://github.com/ticoteam/runner-rust/actions/runs/52328739097) used the same handler.
+
+The [update traces](proof_fidelity.md) now record the launch epoch, the epoch at poll start and the verdict based on that observation. The local invalidation counter also advances for deferrals, so treating it as the model epoch would misreport the drain. Three single-field controls should fail at the first decision in the correct model. The stale-decision race remains a separate test of the broken model.

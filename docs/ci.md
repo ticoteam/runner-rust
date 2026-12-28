@@ -121,7 +121,7 @@ See [runtime resources](runtime.md) for application throughput, idle and adapter
 
 ## Later development checkpoint
 
-The [independent five-pair run](https://github.com/ticoteam/runner-rust/actions/runs/52326060081) on 88d0a14 used db6270b instrumentation. Each pass had 564 passing tests. The [raw command and stage records](results/ci-checkpoint.json) include all five pairs and the [procedure](measurement.md) describes the pre-edit archive. No trial was dropped. No checkpoint results enter the frozen tables above.
+The [independent five-pair run](https://github.com/ticoteam/runner-rust/actions/runs/52326060081) on 88d0a14 used db6270b instrumentation. Each pass had 564 passing tests. The [per-phase wall, CPU and peak RSS tables](results/ci-checkpoint.md) and [raw command and stage records](results/ci-checkpoint.json) include all five pairs and the [procedure](measurement.md) describes the pre-edit archive. No trial was dropped. No checkpoint results enter the frozen tables above.
 
 | Median of five | Cold | Restored |
 | --- | ---: | ---: |

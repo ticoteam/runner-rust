@@ -13,7 +13,7 @@ schedules = {
 }
 
 
-def check(config, expected, trace=None, promise=None):
+def check(config, expected, trace=None, promise=None, rejected_line=None):
     args = ["everystate"]
     if trace:
         args += ["conform", "-trace", str(trace)]
@@ -31,8 +31,8 @@ def check(config, expected, trace=None, promise=None):
         raise SystemExit(f"{label} failed ({record.get('status', 'tool error')})")
     if expected == 12 and record.get("name") != promise:
         raise SystemExit(f"wrong counterexample for {promise}")
-    if expected == 20 and record.get("line") != 6:
-        raise SystemExit("update race rejected at the wrong step")
+    if expected == 20 and record.get("line") != rejected_line:
+        raise SystemExit(f"{label} rejected at the wrong step")
 
 
 for model, names in schedules.items():
@@ -50,4 +50,16 @@ for model, names in schedules.items():
         trace = traces / f"{model}-{name}.jsonl"
         check(good, 0, trace)
         if name == "decide-race":
-            check(broken, 20, trace)
+            check(broken, 20, trace, rejected_line=6)
+            # Change a single well-typed field at the first decision boundary.
+            # Each trace has to fail precisely at that transition.
+            rows = trace.read_text().splitlines()
+            assert json.loads(rows[1])["action"] == "DecideStart"
+            for key, wrong in {"epoch": 1, "dEpoch": 1, "dVerdict": "updating"}.items():
+                changed = json.loads(rows[1])
+                assert changed["state"][key] != wrong
+                changed["state"][key] = wrong
+                with tempfile.TemporaryDirectory() as root:
+                    negative = Path(root) / f"incorrect-{key}.jsonl"
+                    negative.write_text("\n".join([rows[0], json.dumps(changed), *rows[2:]]) + "\n")
+                    check(good, 20, negative, rejected_line=2)

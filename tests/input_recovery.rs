@@ -60,7 +60,9 @@ async fn serve(
         "/api/v2/attempts/a-crash/start-place" => json!({"reserved":true}),
         "/api/v2/attempts/a-crash/started" => {
             hub.starts += 1;
-            hub.thread = serde_json::from_slice::<Value>(&bytes)?["thread_id"].clone();
+            hub.thread =
+                serde_json::from_slice::<Value>(&bytes).expect("invalid started body")["thread_id"]
+                    .clone();
             json!({"started":true})
         }
         "/api/v2/attempts/a-crash/renew" => json!({"lease_seconds":120}),

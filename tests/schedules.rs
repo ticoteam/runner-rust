@@ -324,6 +324,7 @@ async fn update_schedules() {
         let mut gate = Follower::default();
         let mut trace = Trace::default();
         let mut poll = None;
+        let mut snapshot = gate.observe();
         let mut drain = None;
         let mut decides = 0;
         let mut violation = false;
@@ -335,7 +336,8 @@ async fn update_schedules() {
                 "" => (),
                 "DecideStart" => {
                     assert!(poll.is_none());
-                    poll = Some(gate.observe());
+                    snapshot = gate.observe();
+                    poll = Some(snapshot);
                     decides += 1;
                 }
                 // The simulated release is newer during every poll.
@@ -377,6 +379,8 @@ async fn update_schedules() {
             trace.step(
                 step,
                 json!({"decides":decides,"launches":gate.launches,"updaterAlive":alive,
+                "epoch":gate.observe().launch_epoch(),"dEpoch":snapshot.launch_epoch(),
+                "dVerdict":format!("{:?}",snapshot.verdict(true)).to_lowercase(),
                 "running":gate.state==Update::Updating,"pending":gate.state==Update::Waiting,
                 "state":format!("{:?}",gate.state).to_lowercase(),"claimedWhileUpdating":violation,
                 "dpc":if poll.is_some() {"awaiting"} else {"idle"},
@@ -392,4 +396,25 @@ async fn update_schedules() {
         }
         trace.save("RunnerUpdateDrain", name);
     }
+}
+
+#[test]
+fn observations_expire_on_deferral_and_update_exit() {
+    let mut gate = Follower::default();
+    gate.decide(gate.observe(), true);
+    let before = gate.observe();
+    gate.defer(before);
+    gate.decide(before, true);
+    assert_eq!(gate.state, Update::Deferred);
+    assert_eq!(gate.observe().launch_epoch(), 0);
+    gate.decide(gate.observe(), true);
+    assert!(!gate.allow_claim(false));
+    let active = gate.observe();
+    assert_eq!(active.verdict(false), Update::Updating);
+    assert_eq!(active.launch_epoch(), 1);
+    gate.finished(true);
+    gate.decide(active, true);
+    assert_eq!(gate.state, Update::Idle);
+    assert!(gate.allow_claim(false));
+    assert_eq!(gate.observe().launch_epoch(), 1);
 }
