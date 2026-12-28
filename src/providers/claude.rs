@@ -8,7 +8,8 @@ pub(super) struct Stream {
     thought_at: Option<Instant>,
     progress: Option<Progress>,
     calls_by_task: HashMap<String, String>,
-    background: bool,
+    background: HashSet<String>,
+    awaiting_summary: bool,
     answered: Option<Answer>,
     sent: Vec<String>,
     unread: HashSet<String>,
@@ -673,6 +674,7 @@ impl Adapter {
         let task = string(&frame["task_id"]);
         match string(&frame["subtype"]) {
             "init" if main => {
+                self.turn.claude.awaiting_summary = false;
                 if let Some(sid) = frame["session_id"].as_str().filter(|sid| !sid.is_empty()) {
                     self.thread = Some(sid.to_owned());
                     self.confirmed = true;
@@ -684,7 +686,9 @@ impl Adapter {
                 // A notification ends one call and can precede its removal.
                 self.turn.claude.background = list(&frame["tasks"])
                     .iter()
-                    .any(|task| task["ambient"] != true && task["awaited"] != true);
+                    .filter(|task| task["ambient"] != true && task["awaited"] != true)
+                    .map(|task| string(&task["task_id"]).to_owned())
+                    .collect();
                 self.claude_finish_ready();
             }
             "task_started" => {
@@ -704,6 +708,11 @@ impl Adapter {
                 }
             }
             "task_notification" => {
+                // A notified task can wake the model for one more result.
+                // A plain empty snapshot, by itself, needs no such wait.
+                if main && !task.is_empty() && self.turn.claude.background.contains(task) {
+                    self.turn.claude.awaiting_summary = true;
+                }
                 let call = self.turn.claude.calls_by_task.remove(task);
                 let key = if key.is_empty() {
                     call.as_deref().unwrap_or_default()
@@ -925,7 +934,8 @@ impl Adapter {
 
     fn claude_finish_ready(&mut self) {
         let state = &mut self.turn.claude;
-        if !state.background
+        if state.background.is_empty()
+            && !state.awaiting_summary
             && self.turn.interrupt.is_none()
             && let Some(answer) = state.answered.take()
         {

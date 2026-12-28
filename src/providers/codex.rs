@@ -106,7 +106,12 @@ impl Adapter {
 
     fn codex_prepare(&mut self) {
         let roots = list(&self.settings["skill_roots"]);
-        if self.codex.skill_roots != roots {
+        // Maintenance has no user prompt. Avoid retrying an unsupported
+        // optional registration, but never leave stale installed roots.
+        let compact = self.connected
+            && self.turn.prompt.trim() == "/compact"
+            && self.codex.skill_roots.is_empty();
+        if !compact && self.codex.skill_roots != roots {
             self.request("skills/extraRoots/set", json!({"extraRoots":roots}));
         } else {
             self.codex_ready();

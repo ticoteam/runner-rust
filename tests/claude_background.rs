@@ -253,3 +253,18 @@ fn only_a_provider_notice_blocks_steers_and_model_work_reopens_input() {
     a.receive(next);
     completion(a.receive(result("done")), "done", 3);
 }
+
+#[test]
+fn a_notified_session_task_has_a_final_model_reply_after_the_empty_snapshot() {
+    let mut a = turn();
+    a.receive(tasks(true));
+    assert!(a.receive(result("first")).is_empty());
+    a.receive(
+        json!({"type":"system","subtype":"task_notification","task_id":"one",
+        "status":"completed"}),
+    );
+    assert!(a.receive(tasks(false)).is_empty());
+    assert!(a.active());
+    a.receive(json!({"type":"system","subtype":"init","session_id":"main"}));
+    completion(a.receive(result("summary")), "summary", 6);
+}
