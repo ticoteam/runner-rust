@@ -67,7 +67,7 @@ jobs:
               let dir = tempfile::tempdir()?;
               let store = Store(dir.path().to_owned());
               let owner = store.acquire()?;
-              let inherited = owner${{ matrix.source == github.sha && '.0' || '' }}.try_clone()?;
+              let inherited = owner.${{ matrix.source == github.sha && 'duplicate' || 'try_clone' }}()?;
               assert!(store.acquire().is_err());
               drop(owner);
               let next = store.acquire();

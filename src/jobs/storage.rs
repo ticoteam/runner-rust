@@ -183,7 +183,7 @@ mod tests {
     fn an_inherited_descriptor_does_not_extend_ownership() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let guard = lock(dir.path(), "fixture")?;
-        let inherited = guard.0.try_clone()?;
+        let inherited = guard.duplicate()?;
         assert!(lock(dir.path(), "fixture").is_err());
         drop(guard);
         let next = lock(dir.path(), "fixture")?;

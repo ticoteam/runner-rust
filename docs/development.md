@@ -648,3 +648,9 @@ Exclude 71b658e from the main comparison. Both debug runs and both platform runs
 | tests/managed_restore.rs, warm pair 3 | The failure record identified the restore test only. No failing line or operation survived. | Add the caller line and operation to the fixture’s outer error context and retain only allowlisted details. |
 
 The package and restore checks exercise separate locks. Both previously relied on closing the last handle. The two defects have a plausible mechanism in common. Neither failure log identifies a particular child inheriting the handle. A synthetic duplicate is an independent control.
+
+### Second review build
+
+The [initial build](https://github.com/ticoteam/runner-rust/actions/runs/52395477401) and [platform checks](https://github.com/ticoteam/runner-rust/actions/runs/52395477436) at 18842cb failed before the full suite could execute. While consolidating the lock guards, I missed a unit test in src/jobs/storage.rs:186 that still accessed the private field of the old guard. Rust reported E0616 at the descriptor duplication. Use the existing test-only duplicate method there too. Results from that SHA remain separate even for jobs that can run without compiling unit tests.
+
+The earlier [descriptor trial](https://github.com/ticoteam/runner-rust/actions/runs/52394708201) ran the entire managed restore target 40 times on each of 71b658e and a1c29ee. All passed. In a separate controlled interleaving, the successor failed to acquire the older supervisor's lock until the duplicate closed. With explicit release the successor acquired it while the duplicate was still held. The control did not reproduce the original restore failure.
