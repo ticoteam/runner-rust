@@ -6,6 +6,7 @@ mod handoff;
 mod leases;
 mod process;
 mod settlement;
+pub(crate) use settlement::PendingCompletion;
 mod voice;
 use crate::{
     accounts::{Accounts, Lease, antigravity},
@@ -602,6 +603,11 @@ impl Engine {
         }
     }
     pub async fn recover(&self) -> Result<()> {
+        self.recover_startup(false).await.map(drop)
+    }
+
+    pub(crate) async fn recover_startup(&self, continuous: bool) -> Result<Vec<String>> {
+        let mut deferred = Vec::new();
         crate::isolation::recover(&self.store)?;
         shared::restore(&self.store)?;
         continuity::prune(&self.store)?;
@@ -640,17 +646,25 @@ impl Engine {
                     .and_then(|n| n.to_str())
                     .context("bad pending id")?,
             )?;
-            if let Err(e) = self.recover_pending(id, false).await {
-                if e.is::<LeaseLost>() {
-                    self.delivery.retire(&self.store.0, id)?;
-                    continuity::settle(&self.store, id, false)?;
-                    shared::finish(&self.store, id)?;
-                } else {
-                    return Err(e);
-                }
+            match self.retry_output(id).await {
+                Err(e) if continuous && e.is::<PendingCompletion>() => deferred.push(id.to_owned()),
+                result => result?,
             }
         }
-        Ok(())
+        Ok(deferred)
+    }
+
+    // Unlike startup recovery, this path can run alongside active turns.
+    // It never restores workspace state or opens a neighboring journal.
+    pub(crate) async fn retry_output(&self, id: &str) -> Result<()> {
+        match self.recover_pending(id, false).await {
+            Err(error) if error.is::<LeaseLost>() => {
+                self.delivery.retire(&self.store.0, id)?;
+                continuity::settle(&self.store, id, false)?;
+                shared::finish(&self.store, id)
+            }
+            result => result,
+        }
     }
     async fn recover_pending(&self, id: &str, worker_failed: bool) -> Result<()> {
         if shared::finished(&self.store, id)? {

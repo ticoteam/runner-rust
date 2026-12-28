@@ -4,6 +4,17 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Only a retryable failure of the completion POST may free a lane
+/// while leaving a saved reply for another maintenance pass.
+#[derive(Debug)]
+pub(crate) struct PendingCompletion;
+
+impl std::fmt::Display for PendingCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("completion pending hub receipt")
+    }
+}
+
 impl Engine {
     /// False means historical only. Do not park a provider for a refused turn.
     pub(super) async fn complete(&self, id: &str, body: &Value) -> Result<bool> {
@@ -46,7 +57,7 @@ impl Engine {
                 return Err(LeaseLost.into());
             }
             if reason.retry() {
-                return Err(error);
+                return Err(error.context(PendingCompletion));
             }
             // Persist the fence before local settlement. Crash recovery may
             // still find a pending file but must never resend rejected output.

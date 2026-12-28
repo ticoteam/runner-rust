@@ -14,7 +14,7 @@ use crate::{
     placement::{self, Lane},
     services::{self, Services},
     state::Config,
-    turn::{Control, Engine},
+    turn::{Control, Engine, PendingCompletion},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -691,7 +691,7 @@ impl Supervisor {
     }
 
     async fn drive(&mut self, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
-        self.engine.recover().await?;
+        let mut deferred = self.engine.recover_startup(!once).await?;
         let (tx, mut hints) = mpsc::channel(128);
         let mut listeners = JoinSet::new();
         listeners.spawn(listen(self.engine.hub.clone(), tx));
@@ -795,10 +795,14 @@ impl Supervisor {
                 },
                 Some(done)=self.turns.join_next()=>{
                     let (lane,result)=done?;
-                    self.active.remove(&lane);
+                    let finished = self.active.remove(&lane).context("missing active lane")?;
                     if let Err(error) = result {
-                        failure.get_or_insert(error);
-                        self.closing = true;
+                        if !once && error.is::<PendingCompletion>() {
+                            deferred.push(finished.id);
+                        } else {
+                            failure.get_or_insert(error);
+                            self.closing = true;
+                        }
                     }
                     polls.wake(Instant::now());
                     idle=false;
@@ -839,6 +843,15 @@ impl Supervisor {
                         retry_after=heartbeat;
                         force=true;
                     }else{
+                        // Retry once per successful pass, even if a live stream
+                        // suppressed an unchanged heartbeat. A pending journal
+                        // prevents duplicate admission for this id.
+                        for id in std::mem::take(&mut deferred) {
+                            match self.engine.retry_output(&id).await {
+                                Err(error) if error.is::<PendingCompletion>() => deferred.push(id),
+                                result => result?,
+                            }
+                        }
                         force=false;
                         sync=false;
                         heartbeat=Instant::now();
