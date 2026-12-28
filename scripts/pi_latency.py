@@ -15,7 +15,11 @@ class Sample:
         for event in body["events"]:
             if event["kind"] != "delta":
                 continue
-            words = event["payload"]["text"].split("|")
+            text = event["payload"]["text"]
+            # The managed driver joins already buffered frames, including on
+            # first output. Its boundary is measured in bytes, not markers.
+            assert len(text.encode()) <= 16 * 1024
+            words = text.split("|")
             assert words.pop() == "" and words
             self.arrivals[job].append((event["seq"], received, words))
 
@@ -38,7 +42,7 @@ class Sample:
                 posted, age = stamps.pop((job, seq))
                 samples["row_width"].append(len(words))
                 if i == 0:
-                    assert len(words) == 1
+                    samples["first_row_width"].append(len(words))
                 for word in words:
                     index, late, emitted = map(int, word.split(":"))
                     assert index == i
@@ -53,6 +57,7 @@ class Sample:
                     samples["total_ms"].append(elapsed / 1e6)
                     if i == 0:
                         samples["first_ms"].append(elapsed / 1e6)
+                        samples["first_precommit_ms"].append(before / 1e6)
                     raw.append((int(job[3:]), i, seq, late, before, age, network))
                     i += 1
             assert i == 2000

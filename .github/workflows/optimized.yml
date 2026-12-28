@@ -1,0 +1,74 @@
+name: Verify optimized development runner
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/optimized-revision']
+permissions:
+  contents: read
+jobs:
+  optimized:
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    env:
+      REFERENCE: ${{ github.workspace }}/reference
+      TICO_FIXTURES: ${{ github.workspace }}/reference/runner-rs/tests/fixtures
+      FV_TRACE_DIR: ${{ github.workspace }}/.traces
+      CARGO_TERM_COLOR: never
+      BUILD_REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            contracts/runner
+            runner_support
+            runner-rs/src
+            runner-rs/tests/fixtures
+            runner-rs/harnesses
+          persist-credentials: false
+      - name: Worker and compiler
+        run: |
+          uname -sm
+          nproc
+          grep MemTotal /proc/meminfo
+          df -h --output=avail /
+          rustc -Vv
+          mkdir .traces
+          python3 scripts/sample.py --self-check
+      - name: Locked build
+        id: build
+        run: python3 scripts/sample.py build cargo build --release --locked
+      - name: Synthetic tests
+        shell: bash
+        run: |
+          set -o pipefail
+          export DRAIN_METRICS="$RUNNER_TEMP/update-drain.json"
+          export DRAIN_START_METRICS="$RUNNER_TEMP/start-drain.json"
+          python3 scripts/sample.py tests cargo test --release --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
+      - name: Require release traces and verify models
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          test -n "$(find .traces -name '*.jsonl' -print -quit)"
+          python3 scripts/sample.py proof_setup npm install --prefix "$RUNNER_TEMP/proofs" --ignore-scripts --no-audit --no-fund everystate@0.4.14
+          PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/sample.py proofs python3 scripts/proof.py
+      - name: Verify release test inventory
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          python3 scripts/sample.py inventory python3 scripts/coverage.py "$RUNNER_TEMP/runner-tests.log" > coverage.md
+          head -25 coverage.md
+          cp "$RUNNER_TEMP/update-drain.json" "$RUNNER_TEMP/start-drain.json" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.build.outcome == 'success'
+        with:
+          name: optimized-evidence
+          path: |
+            coverage.md
+            update-drain.json
+            start-drain.json
+          if-no-files-found: error
