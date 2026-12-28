@@ -137,7 +137,7 @@ fn check_recovery(store: &Store, hub: &Hub, polls: usize) -> Result<()> {
         "SELECT a.completion FROM attempts a JOIN inputs i ON i.attempt_id=a.id
          WHERE a.id='a-crash' AND a.phase='synced' AND a.ack=?1
          AND i.message_id='m-next' AND i.phase='carried'",
-        [hub.last_seq],
+        [i64::try_from(hub.last_seq)?],
         |row| row.get(0),
     )?;
     let saved: Value = serde_json::from_str(&saved)?;
