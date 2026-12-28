@@ -1,5 +1,7 @@
 # First review series
 
+**Excluded from candidate selection.** Debug and platform verification passed twice. [Optimized verification](https://github.com/ticoteam/runner-rust/actions/runs/52390652909) failed one package cleanup test, and [four of five build pairs](results/ci-checkpoint-71b658e-1.md) completed. The third warm test pass failed during managed restore. The [investigation](development.md#first-review-disposition) keeps both failures separate from the successful synthetic workload below.
+
 This [workload run](https://github.com/ticoteam/runner-rust/actions/runs/52390652934) used [71b658e](https://github.com/ticoteam/runner-rust/commit/71b658e3f9392f6f5db1cf47abe3b22cb4c05676). The separate [numeric records](results/workload-71b658e-1.json) contain five rounds on GitHub-hosted Ubuntu 24.04 x64 with four logical cores, image 20261129.29.1, 16367500 [16078384, 16367500] KiB RAM and rustc 1.100.1. The locked release build included the pace and import examples. The runner measured 28588712 [28588712, 28588712] bytes. The compiler was preinstalled.
 
 Values are medians [minimum, maximum] across five workers. For percentiles each worker contributes a single percentile. Startup via ten version commands per worker took 1.418 [0.882, 1.487] ms using each worker’s median. The first idle heartbeat took 104.72 [94.39, 108.47] ms and idle RSS was 17740 [17524, 18040] KiB.

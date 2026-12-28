@@ -846,3 +846,56 @@ async fn finishing_the_task_during_a_move_withdraws_the_topic_push() -> Result<(
     assert_eq!(git(&f.source, &["rev-parse", "refs/heads/wip/link"])?, wip);
     Ok(())
 }
+
+#[tokio::test]
+async fn release_checks_the_source_even_when_the_tracking_ref_matches() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"release_requested":true}))).await?;
+    let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+    let commit = format!("{head}^{{commit}}");
+    let tracking = "refs/remotes/origin/topic";
+    git(&f.tree, &["update-ref", tracking, &head])?;
+    assert_eq!(git(&f.tree, &["rev-parse", tracking])?, head);
+    assert!(
+        !command(&f.source, &["cat-file", "-e", &commit])?
+            .status
+            .success()
+    );
+    f.run(release()).await?;
+    assert!(f.accepted().is_empty());
+    assert_eq!(fs::read(f.tree.join("tracked"))?, b"task work");
+    assert_eq!(git(&f.tree, &["rev-parse", "HEAD"])?, head);
+
+    // Now even the source has the commit. The registration must still match.
+    f.publish()?;
+    git(&f.source, &["cat-file", "-e", &commit])?;
+    git(&f.tree, &["switch", "--detach", &head])?;
+    assert!(
+        !command(&f.tree, &["symbolic-ref", "-q", "HEAD"])?
+            .status
+            .success()
+    );
+    f.run(release()).await?;
+    assert!(f.accepted().is_empty());
+    assert_eq!(fs::read(f.tree.join("tracked"))?, b"task work");
+    assert_eq!(git(&f.tree, &["rev-parse", "HEAD"])?, head);
+
+    git(&f.tree, &["symbolic-ref", "HEAD", "refs/heads/unborn"])?;
+    assert!(
+        !command(&f.tree, &["rev-parse", "--verify", "HEAD"])?
+            .status
+            .success()
+    );
+    f.run(release()).await?;
+    assert!(f.accepted().is_empty());
+    assert_eq!(fs::read(f.tree.join("tracked"))?, b"task work");
+
+    git(&f.tree, &["symbolic-ref", "HEAD", "refs/heads/topic"])?;
+    f.run(release()).await?;
+    assert!(!f.tree.exists());
+    assert_eq!(
+        f.accepted(),
+        [json!({"state":"removed","cleanup":true,"setup_pending":false})]
+    );
+    assert_eq!(git(&f.base, &["rev-parse", "topic"])?, head);
+    Ok(())
+}

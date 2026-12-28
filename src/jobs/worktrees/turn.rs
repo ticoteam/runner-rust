@@ -16,6 +16,7 @@ use tokio::time::Instant;
 pub(super) mod copying;
 mod freshness;
 mod priority;
+mod publication;
 use freshness::{History, chat, shared};
 use priority::{Line, Waiting};
 
@@ -433,8 +434,8 @@ impl Checkouts {
             ensure!(!pass, "memory pass requires a private checkout");
             let repository = Arc::new(repository);
             let warning = self.refresh(bot, attempt, &repo, &repository).await?;
-            git(&repo.base, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
-            (Managed::Base(repo), warning, vec![repository])
+            let (base, warning) = publication::select(repo, warning).await?;
+            (base, warning, vec![repository])
         } else {
             repo.verify()?;
             let task = row["task_id"].as_str().context("missing worktree task")?;

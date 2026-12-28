@@ -142,38 +142,7 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
         maintenance: Some(maintenance),
         ..Default::default()
     }));
-    let app = Router::new()
-        .route("/api/v2/{*path}", post(reply))
-        .route(
-            "/api/v2/runners/desired",
-            get(|| async { Json(json!({"features":{"run_session":true,"run_timings":true}})) }),
-        )
-        .route(
-            "/api/v2/runners/assignments",
-            get(|| async { Json(json!([])) }),
-        )
-        .route("/api/v2/runners/me/events", get(|| async { "" }))
-        .with_state(shared.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let output = timeout(
-        Duration::from_secs(30),
-        Command::new(env!("CARGO_BIN_EXE_tico-runner"))
-            .env_clear()
-            .env("TMPDIR", std::env::temp_dir())
-            .current_dir(root.path())
-            .kill_on_drop(true)
-            .arg("--config")
-            .arg(config)
-            .args(["run", "--once"])
-            .output(),
-    )
-    .await??;
-    server.abort();
-    ensure!(
-        output.status.success(),
-        "runner failed with {:?}",
-        output.status.code()
-    );
+    run(listener, &config, &shared).await?;
     let hub = shared.lock().unwrap();
     assert_eq!(hub.complete.len(), 9);
     assert_eq!(
@@ -224,5 +193,152 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
     }
     assert!(fs::read_dir(store.0.join("turn-spaces"))?.next().is_none());
     assert_eq!(fs::read_to_string(file)?, "local");
+    Ok(())
+}
+
+async fn run(
+    listener: tokio::net::TcpListener,
+    config: &std::path::Path,
+    shared: &Arc<Mutex<Hub>>,
+) -> Result<()> {
+    let app = Router::new()
+        .route("/api/v2/{*path}", post(reply))
+        .route(
+            "/api/v2/runners/desired",
+            get(|| async { Json(json!({"features":{"run_session":true,"run_timings":true}})) }),
+        )
+        .route(
+            "/api/v2/runners/assignments",
+            get(|| async { Json(json!([])) }),
+        )
+        .route("/api/v2/runners/me/events", get(|| async { "" }))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_tico-runner"))
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .current_dir(config.parent().unwrap())
+            .kill_on_drop(true)
+            .arg("--config")
+            .arg(config)
+            .args(["run", "--once"])
+            .output(),
+    )
+    .await??;
+    server.abort();
+    ensure!(
+        output.status.success(),
+        "runner failed with {:?}",
+        output.status.code()
+    );
+    Ok(())
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()?;
+    ensure!(output.status.success(), "fixture git {} failed", args[0]);
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+#[tokio::test]
+async fn managed_base_publication_distinguishes_branches_at_the_same_commit() -> Result<()> {
+    for branch in ["main", "local", "detached", "unborn"] {
+        let root = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let config = root.path().join("runner.json");
+        fs::write(
+            &config,
+            json!({"synthetic":true,"url":url,"capacity":1}).to_string(),
+        )?;
+        let store = Config::open(&config)?.store()?;
+        let jobs = Jobs::new(&store.0)?;
+        let seed = json!({"repo":"acme/demo","files":{"file":"original"}});
+        jobs.worktree("seed", &seed).await?;
+        jobs.worktree("sync", &seed).await?;
+        let source = store.0.join("jobs/sources/acme__demo");
+        let peer = store.0.join("jobs/mirrors/acme__demo");
+        assert_eq!(
+            git(&peer, &["rev-parse", "--is-bare-repository"])?.trim(),
+            "true"
+        );
+        let base = store.0.join("jobs/workspace/repos/acme__demo");
+        let main = git(&base, &["rev-parse", "HEAD"])?;
+        match branch {
+            "local" => {
+                git(&base, &["switch", "--no-track", "-c", "local"])?;
+            }
+            "detached" => {
+                git(&base, &["switch", "--detach", "main"])?;
+            }
+            "unborn" => {
+                git(&base, &["symbolic-ref", "HEAD", "refs/heads/unborn"])?;
+            }
+            _ => {}
+        }
+        if branch != "unborn" {
+            assert_eq!(git(&base, &["rev-parse", "HEAD"])?, main);
+        }
+        fs::write(base.join("draft"), "keep me")?;
+        let heads = |dir| git(dir, &["for-each-ref", "refs/heads"]);
+        let before = (
+            heads(&base)?,
+            heads(&source)?,
+            heads(&peer)?,
+            fs::read(base.join(".git/HEAD"))?,
+        );
+        let shared = Arc::new(Mutex::new(Hub {
+            queue: VecDeque::from([
+                json!({"id":"sample","bot":"demo","generation":1,"lane":"main",
+                "config":{"runtime":"codex","synthetic_case":"checkout","model":"synthetic",
+                    "repo":"acme/demo"},
+                "conversation":{"id":"room"},
+                "message":{"id":"sample","body":"hello","from_actor":"human:test"}}),
+            ]),
+            ..Default::default()
+        }));
+        run(listener, &config, &shared).await?;
+        assert_eq!(
+            (
+                heads(&base)?,
+                heads(&source)?,
+                heads(&peer)?,
+                fs::read(base.join(".git/HEAD"))?
+            ),
+            before
+        );
+        assert_eq!(fs::read(base.join("draft"))?, b"keep me");
+        let hub = shared.lock().unwrap();
+        let done = &hub.complete["sample"];
+        if branch == "unborn" {
+            assert!(!hub.starts.contains_key("sample"));
+            assert_eq!(done["outcome"], "interrupted");
+            assert!(done["text"].as_str().unwrap().contains("no commit"));
+            continue;
+        }
+        assert_eq!(done["outcome"], "completed", "{branch}");
+        assert_eq!(done["text"], "base");
+        for (needle, expected) in [("no upstream", "local"), ("detached", "detached")] {
+            let found = hub.events["sample"].iter().any(|row| {
+                row["kind"] == "diagnostic"
+                    && row["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(needle))
+            });
+            assert_eq!(found, branch == expected, "{branch} {needle}");
+        }
+    }
     Ok(())
 }

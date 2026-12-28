@@ -3004,6 +3004,12 @@ relate("hosts/claude", "tests/providers", "claude_keeps_server_arguments_opaque_
 relate("hosts/claude", "tests/providers", "claude_limits_skill_annotations_to_simple_names_on_skill_calls",
        "a_skill_call_carries_its_name_and_nothing_else")
 
+relate("gittests", "tests/checkout_turn", "managed_base_publication_distinguishes_branches_at_the_same_commit",
+       "only_a_branch_that_tracks_its_upstream_is_published_already")
+supplement("gittests", "tests/managed_restore", "release_checks_the_source_even_when_the_tracking_ref_matches",
+       "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
