@@ -1,5 +1,6 @@
 use crate::{
     accounts::{Accounts, Lease},
+    admission::Permit,
     continuity,
     delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
     hub::{Ack, Hub, Place, Refusal, Renewal, segment},
@@ -363,10 +364,21 @@ impl Engine {
         result
     }
 
-    async fn reserve(&self, id: &str, control: &mut watch::Receiver<Control>) -> Result<bool> {
+    async fn reserve(
+        &self,
+        id: &str,
+        control: &mut watch::Receiver<Control>,
+        routine: bool,
+        managed: bool,
+    ) -> Result<Option<Permit>> {
         loop {
-            if *control.borrow() != Control::Run {
-                return Ok(false);
+            let slot = tokio::select! {
+                biased;
+                _=control.wait_for(|v| *v != Control::Run)=>return Ok(None),
+                permit=self.slots.acquire(routine)=>permit,
+            };
+            if !managed {
+                return Ok(Some(slot));
             }
             let grant: Place = serde_json::from_value(
                 self.hub
@@ -374,13 +386,14 @@ impl Engine {
                     .await?,
             )?;
             if grant.stop == Some(true) {
-                return Ok(false);
+                return Ok(None);
             }
             if grant.reserved {
-                return Ok(true);
+                return Ok(Some(slot));
             }
+            drop(slot);
             tokio::select! {
-                _=control.changed()=>return Ok(false),
+                _=control.changed()=>return Ok(None),
                 _=sleep(Duration::from_millis(250))=>(),
             }
         }
@@ -391,15 +404,19 @@ impl Engine {
         id: &str,
         body: &Value,
         managed: bool,
+        routine: bool,
+        slot: &mut Option<Permit>,
         control: &mut watch::Receiver<Control>,
     ) -> Result<bool> {
         for pass in 0..5 {
             if pass > 0 {
+                slot.take();
                 tokio::select! {
                     _=control.wait_for(|v|*v!=Control::Run)=>return Ok(false),
                     _=sleep(Duration::from_secs(1 << (pass-1)))=>(),
                 }
-                if managed && !self.reserve(id, control).await? {
+                *slot = self.reserve(id, control, routine, managed).await?;
+                if slot.is_none() {
                     return Ok(false);
                 }
             }
@@ -445,15 +462,16 @@ impl Engine {
         places: bool,
     ) -> Result<()> {
         let mut control = signal.subscribe();
-        let slot = tokio::select! {
-            biased;
-            _=control.wait_for(|v| *v!=Control::Run)=>None,
-            permit=self.slots.acquire(!attempt["routine"].is_null())=>Some(permit)
-        };
-        let Some(_permit) = slot else {
-            return self.unstarted(id, &control).await;
-        };
-        if places && attempt["start_reserved"] != true && !self.reserve(id, &mut control).await? {
+        let routine = !attempt["routine"].is_null();
+        let mut slot = self
+            .reserve(
+                id,
+                &mut control,
+                routine,
+                places && attempt["start_reserved"] != true,
+            )
+            .await?;
+        if slot.is_none() {
             return self.unstarted(id, &control).await;
         }
         let publisher = self.publisher();
@@ -505,6 +523,8 @@ impl Engine {
                                 id,
                                 &json!({"thread_id":attempt["continue_thread"]}),
                                 places,
+                                routine,
+                                &mut slot,
                                 &mut control,
                             )
                             .await?
@@ -542,7 +562,10 @@ impl Engine {
             };
             if first {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
-                if !self.start(id, &started, places, &mut control).await? {
+                if !self
+                    .start(id, &started, places, routine, &mut slot, &mut control)
+                    .await?
+                {
                     stream.abort().await;
                     return self.unstarted(id, &control).await;
                 }

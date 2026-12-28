@@ -37,6 +37,7 @@ struct Data {
     fail_completion: bool,
     release: bool,
     paused: bool,
+    serial: bool,
     start_keys: Vec<String>,
     compute: bool,
     job_receipts: Vec<Value>,
@@ -75,6 +76,9 @@ async fn route(
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
             let mut reply = json!({"start_places":!hub.legacy});
+            if hub.serial {
+                reply["turns_at_once"] = json!(1);
+            }
             if hub.paused {
                 reply["turns_at_once"] = json!(0);
             }
@@ -114,7 +118,8 @@ async fn route(
         }
         ["attempts", id, "start-place"] => {
             assert!(!id.is_empty());
-            json!({"reserved":true})
+            let reserved = *id != "blocked" || hub.starts.iter().any(|s| s == "ready");
+            json!({"reserved":reserved})
         }
         ["attempts", id, "started"] => {
             hub.start_keys.push(k.clone());
@@ -535,5 +540,20 @@ async fn idle_deadline_and_quota_fallback_complete_independently() -> Result<()>
     let h = f.hub.lock().unwrap();
     assert_eq!(h.saved["complete:limited"]["outcome"], "completed");
     assert_eq!(h.saved["complete:expired"]["outcome"], "interrupted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn waiting_for_a_place_yields_the_only_local_slot() -> Result<()> {
+    let f = Fixture::new(vec![
+        attempt("blocked", "codex", "ok"),
+        attempt("ready", "claude", "ok"),
+    ])
+    .await?;
+    f.hub.lock().unwrap().serial = true;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.starts, ["ready", "blocked"]);
+    assert_eq!(h.saved.len(), 2);
     Ok(())
 }

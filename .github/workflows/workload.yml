@@ -21,8 +21,10 @@ jobs:
       - name: Build the optimized runner and workload in a fresh checkout
         env:
           BUILD_REVISION: ${{ github.sha }}
-        run: cargo build --locked --release --bin tico-runner --example pace
+        run: cargo build --locked --release --bin tico-runner --example pace --example import
       - name: Check each row and publish metrics
         env:
           ROUND: ${{ matrix.round }}
-        run: python3 scripts/workload.py
+        run: |
+          target/release/examples/import
+          python3 scripts/workload.py

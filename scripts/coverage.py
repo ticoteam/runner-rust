@@ -115,6 +115,56 @@ relate("sidejobs", "tests/jobs", "importer_hints_recovery_and_crash_reports",
        "importers_are_asked_every_minute_until_the_hub_pushes_them_then_on_its_word_and_every_five_minutes",
        "a_crashing_job_backs_off_and_one_that_ran_a_while_starts_over")
 
+# The comparison boundaries (especially the differences in retry ownership,
+# mixed-batch input and lease handling) are described in docs/pressure.md.
+relate("wire", "tests/pressure", "current_contract_values_survive_decoding",
+       "the_recorded_answers_carry_what_the_runner_acts_on")
+relate("wire", "tests/pressure", "optional_capabilities_and_strict_required_fields",
+       "heartbeat_model_exit_is_optional")
+relate("events", "tests/pressure", "initial_and_resumed_stream_send_the_platform_and_one_media_type",
+       "the_stream_names_this_computers_kind_so_docker_is_never_held_on_the_transitional_release")
+relate("client", "tests/pressure", "permanent_renewal_refusal_keeps_detail_and_extra_fields",
+       "a_4xx_is_not_retried_and_its_error_is_parsed",
+       "a_refusal_keeps_what_the_server_put_beside_code_and_detail")
+negotiation = "heartbeat_halves_then_negotiates_and_retries_only_the_unanswered_claim"
+relate("client", "tests/pressure", negotiation,
+       "a_5xx_then_success_retries_with_the_same_idempotency_key")
+relate("runner", "tests/pressure", negotiation,
+       "a_heartbeat_too_large_for_the_hub_goes_again_with_half_its_instructions",
+       "a_new_runner_checks_in_with_a_server_from_before_isolation_reports_and_still_claims_work",
+       "start_places_are_opt_in_and_a_server_rollback_drops_only_that_protocol",
+       "a_claim_whose_answer_was_lost_is_sent_again_with_its_key")
+relate("runner", "tests/delivery", "body_budget_and_413_split_keep_order",
+       "an_events_batch_stops_before_the_row_that_would_pass_the_limit_but_always_takes_one")
+relate("runner", "tests/pressure", "repeated_size_rejections_clear_mail_last_and_stop_retrying",
+       "a_too_large_heartbeat_sheds_instructions_then_mail_then_gives_up")
+relate("runner", "src/admission", "human_slot_pause_and_resize",
+       "routine_cap_keeps_human_slot_and_starts_person_turn")
+relate("runner", "tests/pressure", "replay_keeps_the_accepted_prefix_and_the_legacy_body_after_reply_loss",
+       "draining_replays_a_lost_claim_and_hands_back_the_recovered_lease")
+relate("lease", "tests/pressure", "renewal_loss_while_queued_fences_pending_output_across_restart",
+       "a_definite_refusal_ends_the_renewals_and_marks_the_lease_lost")
+relate("lease", "tests/runner", "stop_lease_loss_steer_and_failed_process",
+       "a_stop_with_a_reason_stops_the_turn_with_that_reason_and_does_not_lose_the_lease")
+relate("drive", "tests/runner", "stop_lease_loss_steer_and_failed_process",
+       "a_renewal_answered_with_a_quarantine_stop_ends_the_turn_with_that_reason_not_as_lost")
+relate("state", "tests/delivery_compat", "shared_sqlite_pending_suffix_then_completion_with_repeated_restart",
+       "recovery_after_upgrade_skips_finished_history")
+mixed_rows = "a_hundred_row_ack_survives_a_refused_suffix_and_reopen"
+relate("state", "tests/pressure", mixed_rows,
+       "the_outbox_numbers_acks_and_finishes_like_the_python_store",
+       "a_batch_numbers_its_rows_on_from_the_last_seq_in_arrival_order")
+relate("drive", "tests/pressure", mixed_rows, "a_drained_batch_keeps_its_arrival_order_across_kinds")
+relate("drive", "tests/runner", "codex_only_acknowledges_recorded_or_carried_inputs",
+       "a_follow_up_a_stop_drops_before_codex_records_it_is_not_counted_delivered",
+       "a_follow_up_codex_dropped_as_its_turn_ended_is_carried_into_the_next_turn")
+relate("drive", "tests/runner", "stop_lease_loss_steer_and_failed_process",
+       "a_follow_up_codex_records_is_acknowledged_once")
+relate("upload_pace/streamed", "tests/pressure", "a_slow_first_post_counts_toward_the_next_deltas_age",
+       "ac5_a_delta_written_during_a_slow_upload_waits_at_most_the_maximum_age_from_its_write")
+relate("upload_pace/streamed", "tests/pressure", "idle_publishers_dont_widen_the_window_and_recent_uploads_expire",
+       "idle_turns_do_not_widen_the_window_and_a_turn_counts_out_a_second_after_its_last_upload")
+
 
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)

@@ -307,7 +307,11 @@ mod tests {
                     "start_place" => {
                         serde_json::from_value::<Place>(answer)?;
                     }
-                    "started" | "complete" => {}
+                    "started" => assert_eq!(answer["started"], true),
+                    "complete" => {
+                        assert!(answer["attempt_id"].is_string());
+                        assert!(answer["message"].is_object() || answer["message"].is_null());
+                    }
                     _ => anyhow::bail!("unmapped endpoint"),
                 }
             }

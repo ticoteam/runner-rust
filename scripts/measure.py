@@ -116,7 +116,7 @@ def measure(row, root):
     with stage(row, "tests"):
         tests = run("cargo", "test", "--frozen", "--all-targets", "--no-fail-fast")
         counts = re.findall(
-            r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;", tests, re.M
+            r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;", tests, re.M
         )
         row["passed"] = sum(int(p) for p, _ in counts)
         row["ignored"] = sum(int(i) for _, i in counts)

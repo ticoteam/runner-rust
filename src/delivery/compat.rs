@@ -143,12 +143,15 @@ pub fn import_fixture(root: impl AsRef<Path>) -> Result<Vec<Completion>> {
         rows,
     } in snapshots
     {
+        if retired(root, &completion.attempt)? {
+            continue;
+        }
         let bytes = serde_json::to_vec(&(ack, &rows, &completion.body))?;
         let fingerprint = format!("{:x}", Sha256::digest(bytes));
         let (journal, replay) = Journal::open(root, &completion.attempt)?;
         if let Some(prior) = replay.fingerprint {
             ensure!(prior == fingerprint, "fixture changed after import");
-            if replay.retired || replay.complete || retired(root, &completion.attempt)? {
+            if replay.retired || replay.complete {
                 continue;
             }
         } else {

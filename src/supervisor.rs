@@ -151,6 +151,13 @@ impl Supervisor {
                         *map = std::mem::take(map).into_iter().take(keep).collect();
                         continue;
                     }
+                    if r.status == 413
+                        && let Some(mail) = body["mail_agent_instructions"].as_object_mut()
+                        && !mail.is_empty()
+                    {
+                        mail.clear();
+                        continue;
+                    }
                     if r.status == 422 {
                         let mut stripped = false;
                         for key in [
@@ -357,7 +364,8 @@ impl Supervisor {
     async fn drive(&mut self, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
         self.engine.recover().await?;
         let (tx, mut hints) = mpsc::channel(128);
-        let _listener = tokio::spawn(listen(self.engine.hub.clone(), tx));
+        let mut listeners = JoinSet::new();
+        listeners.spawn(listen(self.engine.hub.clone(), tx));
         tokio::pin!(shutdown);
         let mut heartbeat = Instant::now();
         let mut next = heartbeat;
