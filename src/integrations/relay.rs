@@ -38,6 +38,8 @@ struct Options {
     model: Option<String>,
     generation: u64,
     gateway: bool,
+    // A fixture can age a credential but can never extend its lifetime.
+    gateway_age_seconds: u64,
     screen: bool,
     tools: Vec<String>,
     voice: Option<String>,
@@ -171,7 +173,11 @@ impl Integrations {
         }
         // Finish fallible work before reserving a display or call slot.
         if options.gateway {
-            let gateway = gateway::Gateway::start(&self.0.hub).await?;
+            let gateway = gateway::Gateway::start(
+                &self.0.hub,
+                Duration::from_secs(options.gateway_age_seconds),
+            )
+            .await?;
             lease
                 .env
                 .insert("TICOAI_GATEWAY_URL".into(), gateway.url.clone());

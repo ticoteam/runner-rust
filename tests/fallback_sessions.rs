@@ -100,6 +100,10 @@ impl Fixture {
 
     /// Every claim starts once and completes once, whatever happens locally.
     async fn run(&self, row: Value) -> Result<Turn> {
+        self.run_with_starts(row, 1).await
+    }
+
+    async fn run_with_starts(&self, row: Value, starts: usize) -> Result<Turn> {
         *self.state.lock().unwrap() = Turn {
             claim: Some(row),
             ..Default::default()
@@ -124,7 +128,7 @@ impl Fixture {
         );
         let turn = std::mem::take(&mut *self.state.lock().unwrap());
         assert!(turn.claim.is_none());
-        assert_eq!((turn.started.len(), turn.results.len()), (1, 1));
+        assert_eq!((turn.started.len(), turn.results.len()), (starts, 1));
         Ok(turn)
     }
 
@@ -494,4 +498,72 @@ async fn a_lost_cleared_or_chat_side_session_starts_again_as_a_fallback() -> Res
         assert!(fixture.threads(true)?.is_empty());
     }
     Ok(())
+}
+
+async fn gateway_before_launch(side: bool) -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut config = with_side("normal", "tico-fixture");
+    if side {
+        config = held(config);
+    }
+    config["gateway_ready"] = json!(true);
+    config["max_run_minutes"] = json!(2880);
+    for (id, age, launches) in [("expired", 172_800, 0), ("live", 82_800, 1)] {
+        config["synthetic_integrations"] = json!({"gateway":true,"gateway_age_seconds":age});
+        let turn = fixture
+            .run_with_starts(claim(id, &config), launches)
+            .await?;
+        let diagnosed = |phrase: &str| {
+            turn.events.iter().any(|row| {
+                row["kind"] == "diagnostic"
+                    && row["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains(phrase))
+            })
+        };
+        assert!(diagnosed("24 hours from when it received its key"));
+        if launches == 1 {
+            turn.replied(side.then_some("pi"));
+        } else if side {
+            assert_eq!(turn.result()["outcome"], "failed");
+            assert!(
+                turn.events
+                    .iter()
+                    .any(|row| row["payload"]["fallback"] == "pi")
+            );
+            assert!(diagnosed("fallback harness interrupted"));
+        } else {
+            assert_eq!(turn.result()["outcome"], "interrupted");
+            assert!(
+                turn.events
+                    .iter()
+                    .any(|row| row["payload"]["error"] == "Tico Gateway run time limit reached")
+            );
+            assert_eq!(turn.moves(), 0);
+        }
+        let log = std::fs::read_to_string(fixture.root.path().join("runner-state/flight.ndjson"))?;
+        let rows = log
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let turns = rows
+            .iter()
+            .filter(|r| r["attempt"] == id)
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 1);
+        let phases = &turns[0]["phases"];
+        assert!(phases.get("claimed").is_some());
+        assert_eq!(phases.get("harness_spawned").is_some(), launches == 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_gateway_primary_is_refused_before_its_harness_starts() -> Result<()> {
+    gateway_before_launch(false).await
+}
+
+#[tokio::test]
+async fn expired_gateway_fallback_is_refused_before_its_harness_starts() -> Result<()> {
+    gateway_before_launch(true).await
 }

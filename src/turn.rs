@@ -1307,6 +1307,8 @@ impl Engine {
             .enumerate()
             .skip(usize::from(held.is_some()))
             .collect::<std::collections::VecDeque<_>>();
+        let mut gateway_limited = false;
+        let mut expired_before_launch = false;
         while let Some((index, mut settings)) = options.pop_front() {
             if settings["runtime"] == "codex" {
                 settings["broken_versions"] = self.codex_exclusions.clone();
@@ -1365,7 +1367,14 @@ impl Engine {
                     settings["synthetic_integrations"]["claude_version"] = json!(version);
                 }
             }
-            authority.constrain(|deadline| relay.limit(deadline));
+            if authority.constrain(|deadline| relay.limit(deadline)) {
+                gateway_limited = true;
+                stream.append("diagnostic",json!({"text":"Tico Gateway limits the turn to 24 hours from when it received its key, including time to finish."})).await?;
+            }
+            if authority.expired() {
+                expired_before_launch = true;
+                break;
+            }
             flight::mark(&self.store, id, "prepared");
             let mut plan =
                 match continuity::Plan::open(&self.store, &placed, &mut settings, index > 0) {
@@ -1411,6 +1420,10 @@ impl Engine {
                 crate::services::configure_skills(&mut settings, dir);
             }
             flight::mark(&self.store, id, "skills_ready");
+            if authority.expired() {
+                expired_before_launch = true;
+                break;
+            }
             if first && !admission.start.acquire(self, id, &mut control).await? {
                 stream.abort().await;
                 return self.unstarted(id, &control, held.is_some()).await;
@@ -1520,6 +1533,10 @@ impl Engine {
                     Some(plan) => plan.adapter(settings.clone(), folder)?,
                     None => Adapter::new(runtime, settings.clone())?,
                 };
+                if authority.expired() {
+                    expired_before_launch = true;
+                    break;
+                }
                 // Claude already knows its thread ID. Wait for admission before
                 // allocating a cold child unless a maintenance call needs it.
                 if first && !maintenance && matches!(runtime, "claude" | "claude-code") {
@@ -1545,6 +1562,10 @@ impl Engine {
                     if let Control::Stop(reason) = &*control.borrow() {
                         report.text.clone_from(reason);
                     }
+                    break;
+                }
+                if authority.expired() {
+                    expired_before_launch = true;
                     break;
                 }
                 match Worker::launch(
@@ -2072,7 +2093,20 @@ impl Engine {
         }
         flight::mark(&self.store, id, "model_done");
         // Ordinary preparation failures return the unstarted grant.
-        if let Some(reason) = requirement.as_deref()
+        if expired_before_launch {
+            if !acknowledged && let Some(hold) = &held {
+                hold.unavailable(&stream, &mut report, None).await?;
+            } else {
+                let reason = if gateway_limited {
+                    "Tico Gateway run time limit reached"
+                } else {
+                    "Turn run time limit reached"
+                };
+                report.error = json!(reason);
+                report.outcome = "interrupted";
+                stream.append("error", json!({"error":reason})).await?;
+            }
+        } else if let Some(reason) = requirement.as_deref()
             && *control.borrow() == Control::Run
         {
             if let Some(hold) = &held {

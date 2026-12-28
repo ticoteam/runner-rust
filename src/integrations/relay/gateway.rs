@@ -78,7 +78,7 @@ impl Drop for Gateway {
 }
 
 impl Gateway {
-    pub(super) async fn start(hub: &Hub) -> Result<Self> {
+    pub(super) async fn start(hub: &Hub, age: Duration) -> Result<Self> {
         // Hub validates the endpoint and supplies the fixture identity. Its
         // client is unsuitable here since a model can think for over 10 seconds.
         let template = hub.request("chat/completions", None)?.build()?;
@@ -102,7 +102,7 @@ impl Gateway {
         Ok(Self {
             url: format!("http://{}/gateway", listener.local_addr()?),
             token,
-            deadline: Instant::now() + LIFETIME,
+            deadline: Instant::now() + LIFETIME.saturating_sub(age),
             server: tokio::spawn(serve(listener, shared.clone())),
             shared,
         })

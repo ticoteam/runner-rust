@@ -111,12 +111,9 @@ fn untouched(dir: &std::path::Path, admin: &std::path::Path, branch: &str) -> Re
         let entry = entry?;
         let name = entry.file_name();
         match name.to_str() {
-            Some("logs" | "refs") if entry.file_type()?.is_dir() => (),
+            Some("logs" | "refs") if entry.file_type()?.is_dir() => {}
             Some("HEAD" | "gitdir" | "commondir" | "locked" | "ORIG_HEAD" | "index.lock")
-                if entry.file_type()?.is_file() =>
-            {
-                ()
-            }
+                if entry.file_type()?.is_file() => {}
             _ => anyhow::bail!("unexpected Git state during checkout"),
         }
     }

@@ -2910,6 +2910,11 @@ relate("gittests", "tests/backup_parity", "refused_save_keeps_left_behind_drafts
 supplement("gittests", "tests/backup_parity", "closed_task_on_its_own_machine_refuses_ignored_files",
            "a_finished_checkout_on_its_bots_own_computer_still_keeps_ignored_files")
 
+relate("execute/tests", "tests/fallback_sessions", "expired_gateway_primary_is_refused_before_its_harness_starts",
+       "an_expired_gateway_primary_is_refused_before_its_harness_starts")
+relate("execute/tests", "tests/fallback_sessions", "expired_gateway_fallback_is_refused_before_its_harness_starts",
+       "an_expired_gateway_fallback_is_refused_before_its_harness_starts")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

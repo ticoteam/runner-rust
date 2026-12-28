@@ -25,7 +25,7 @@ impl Authority {
     }
 
     /// The attempt owns one clock, even if the model changes.
-    pub fn constrain(&self, limit: impl FnOnce(Instant) -> Instant) {
+    pub fn constrain(&self, limit: impl FnOnce(Instant) -> Instant) -> bool {
         self.deadline.send_if_modified(|current| {
             let next = limit(*current);
             if next >= *current {
@@ -33,7 +33,17 @@ impl Authority {
             }
             *current = next;
             true
-        });
+        })
+    }
+
+    /// A newly shortened deadline can already be in the past while the
+    /// independent timer task is waiting to be scheduled.
+    pub(super) fn expired(&self) -> bool {
+        if Instant::now() < self.deadline() {
+            return false;
+        }
+        interrupt(&self.signal);
+        true
     }
 
     pub(super) fn deadline(&self) -> Instant {
@@ -51,13 +61,7 @@ impl Authority {
                     changed = deadline.changed() => if changed.is_err() { return },
                 }
             }
-            control.send_if_modified(|state| {
-                if *state != Control::Run {
-                    return false;
-                }
-                *state = Control::Interrupt;
-                true
-            });
+            interrupt(&control);
         }
     }
 
@@ -66,7 +70,8 @@ impl Authority {
     }
 
     pub fn read_finished(&self) {
-        if *self.signal.borrow() != Control::Lost {
+        let signal = self.signal.borrow();
+        if *signal != Control::Lost {
             self.readable.store(false, Ordering::Release);
         }
     }
@@ -78,6 +83,16 @@ impl Authority {
             self.refused.notified().await;
         }
     }
+}
+
+fn interrupt(control: &watch::Sender<Control>) {
+    control.send_if_modified(|state| {
+        if *state != Control::Run {
+            return false;
+        }
+        *state = Control::Interrupt;
+        true
+    });
 }
 
 use super::{Effect, Report, Store, Stream, Worker};
@@ -156,6 +171,30 @@ mod tests {
         turn::{Engine, LeaseLost},
     };
     use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_before_timer_poll_prevents_launch_without_overwriting_lease_loss() {
+        let start = Instant::now();
+        for initial in [Control::Run, Control::Lost] {
+            let authority = Authority::new(
+                watch::Sender::new(initial.clone()),
+                start + Duration::from_secs(60),
+            );
+            let timer = authority.timer();
+            assert!(!authority.expired());
+            assert!(authority.constrain(|_| start));
+            assert!(!authority.constrain(|_| start + Duration::from_secs(120)));
+            assert!(authority.expired());
+            let expected = if initial == Control::Lost {
+                Control::Lost
+            } else {
+                Control::Interrupt
+            };
+            assert!(*authority.signal.borrow() == expected);
+            timer.await;
+            assert!(*authority.signal.borrow() == expected);
+        }
+    }
 
     #[tokio::test]
     async fn a_cancelled_placement_cannot_return_an_already_lost_claim() -> Result<()> {
