@@ -1,5 +1,6 @@
 mod authority;
 mod capacity;
+mod capture;
 mod handoff;
 mod leases;
 mod process;
@@ -51,6 +52,7 @@ struct Admission {
 
 struct Worker {
     last_attempt: String,
+    capture: Option<capture::Capture>,
     claude: bool,
     child: process::Fixture,
     _fixture: Option<tempfile::NamedTempFile>,
@@ -127,6 +129,7 @@ impl Worker {
         let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
             last_attempt: String::new(),
+            capture: None,
             claude: matches!(runtime, "claude" | "claude-code"),
             child,
             _fixture: fixture,
@@ -137,7 +140,17 @@ impl Worker {
         })
     }
 
+    fn attach_capture(&mut self, capture: &Option<capture::Capture>, settings: &Value) {
+        self.capture = capture.clone();
+        if let Some(trace) = &self.capture {
+            trace.attach(settings["runtime"].as_str().unwrap_or_default());
+        }
+    }
+
     fn line(&mut self, store: &Store, id: &str, line: &str) -> Vec<Effect> {
+        if let Some(trace) = &self.capture {
+            trace.received(line);
+        }
         if !self.claude {
             return self.adapter.line(line);
         }
@@ -154,6 +167,9 @@ impl Worker {
     }
 
     async fn send(&mut self, frame: &Value) -> Result<()> {
+        if let Some(trace) = &self.capture {
+            trace.sent(frame);
+        }
         let input = self.child.stdin().as_mut().context("closed child input")?;
         input.write_all(format!("{frame}\n").as_bytes()).await?;
         Ok(())
@@ -870,6 +886,7 @@ impl Engine {
         let mut primary_limited = false;
         let mut first = true;
         let mut acknowledged = false;
+        let capture = capture::Capture::new(&attempt["config"]);
         let mut providers = choices(&attempt["config"]);
         let mut skills = crate::services::SkillDelivery::begin(&self.store.0, &self.hub, attempt);
         let mut space = crate::isolation::AttemptSpace::open(
@@ -1017,6 +1034,7 @@ impl Engine {
             } else {
                 Worker::launch(&paths, &settings, &relay, self.python_pi)?
             };
+            worker.attach_capture(&capture, &settings);
             admission.start.allocated();
             if worker.claude && !reused {
                 flight::mark(&self.store, id, "claude_spawned");
@@ -1066,6 +1084,7 @@ impl Engine {
                         plan.replace_after_compaction();
                         settings.as_object_mut().unwrap().remove("thread_id");
                         worker = Worker::launch(&paths, &settings, &relay, self.python_pi)?;
+                        worker.attach_capture(&capture, &settings);
                         reused = false;
                     }
                 }
@@ -1271,6 +1290,7 @@ impl Engine {
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
             {
+                worker.capture = None;
                 worker.last_attempt = id.to_owned();
                 parked = Some((key, worker));
             }
@@ -1389,6 +1409,10 @@ impl Engine {
         body["last_seq"] = json!(stream.finish().await?);
         flight::mark(&self.store, id, "flushed");
         state::write(&pending, &body)?;
+        let can_upload = *control.borrow() != Control::Lost;
+        if can_upload && let Some(trace) = capture {
+            trace.upload(&self.hub, id).await;
+        }
         if !self.complete(id, &body).await? {
             return Ok(());
         }

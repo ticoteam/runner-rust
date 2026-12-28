@@ -203,13 +203,13 @@ async fn exercise(refuse: &'static str, finish: bool) -> Result<()> {
         );
     }
     let db = rusqlite::Connection::open(store.join("runner.sqlite"))?;
-    let (phase, ack): (String, usize) = db.query_row(
+    let (phase, ack): (String, i64) = db.query_row(
         "SELECT phase, ack FROM attempts WHERE id='one'",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(phase, "synced");
-    assert_eq!(ack, trace.rows.len());
+    assert_eq!(usize::try_from(ack)?, trace.rows.len());
     Ok(())
 }
 
