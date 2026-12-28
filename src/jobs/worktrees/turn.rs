@@ -60,6 +60,14 @@ impl Checkout {
         git(&self.directory, args).await
     }
 
+    pub(crate) async fn publish_burst(&self, screen: &crate::redaction::Redactor) -> Result<()> {
+        self.check_identity()?;
+        let Managed::Base(repo) = &self.managed else {
+            anyhow::bail!("expected a prepared Burst checkout")
+        };
+        repo.verify_burst(Some(screen)).await
+    }
+
     pub(crate) fn is_pass(&self) -> bool {
         matches!(self.managed, Managed::Pass(_))
     }
@@ -323,6 +331,24 @@ impl Checkouts {
             }
         };
         let config = &attempt["config"];
+        // A Burst ticket refers to an already prepared base. Never sync, repair,
+        // migrate or open a side checkout to make a stale ticket look valid.
+        if let Some(expected) = attempt["burst_repository"].as_str() {
+            ensure!(
+                row.is_null()
+                    && expected.eq_ignore_ascii_case(&repo.name)
+                    && !freshness::enabled(&config["memory_pass"])
+                    && repo.burst_state().await?.1,
+                "prepared Burst checkout unavailable"
+            );
+            return Ok(Some(Checkout {
+                binding: json!([row, identity(&repo.base)?]),
+                directory: repo.base.clone(),
+                managed: Managed::Base(repo),
+                warning: None,
+                _guards: vec![Arc::new(repository)],
+            }));
+        }
         let lane = crate::placement::Lane::of(attempt)?;
         let task_lane = lane.name.strip_prefix("task:");
         let pass = freshness::enabled(&config["memory_pass"]);

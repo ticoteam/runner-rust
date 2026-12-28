@@ -6,6 +6,7 @@ use crate::{
         process::{git, git_status},
         repositories::{Repository, other_operation, revision, text},
     },
+    redaction::Redactor,
     shared,
     state::{self, Store},
 };
@@ -19,9 +20,10 @@ const TRACKING: &str = "refs/remotes/origin/main";
 
 impl Repository {
     /// Confirm that the source's main branch holds a clean checkout's HEAD.
-    /// With `push`, first send commits it lacks. The caller holds the
-    /// repository lock and has already screened those commits for secrets.
-    pub(in crate::jobs) async fn publish_burst(&self, push: bool) -> Result<()> {
+    /// Only a live turn can supply the marker set for publishing new commits.
+    /// Check the immutable object IDs that will actually be sent, including
+    /// intermediate commits and files removed again before the final tree.
+    pub(in crate::jobs) async fn verify_burst(&self, screen: Option<&Redactor>) -> Result<()> {
         // Refuse a dirty or foreign checkout before contacting the source.
         let (head, _) = self.burst_state().await?;
         revision(&head)?;
@@ -45,7 +47,10 @@ impl Repository {
         }
 
         self.fetch_burst_base().await?;
-        if push && !self.ancestor(&head, TRACKING).await? {
+        if let Some(screen) = screen
+            && !self.ancestor(&head, TRACKING).await?
+        {
+            self.screen_burst(&head, screen).await?;
             self.send_burst(&head).await?;
             self.fetch_burst_base().await?;
         }
@@ -54,6 +59,31 @@ impl Repository {
             self.burst_state().await? == (head, true),
             "checkout changed during its check"
         );
+        Ok(())
+    }
+
+    async fn screen_burst(&self, head: &str, screen: &Redactor) -> Result<()> {
+        let objects = git(
+            &self.base,
+            &[
+                "--no-replace-objects",
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                head,
+                "--not",
+                TRACKING,
+            ],
+        )
+        .await?;
+        for oid in objects.lines() {
+            revision(oid)?;
+            let content = git(&self.base, &["--no-replace-objects", "cat-file", "-p", oid]).await?;
+            ensure!(
+                screen.text(&content) == content && !content.contains('\0'),
+                "commit needs manual review"
+            );
+        }
         Ok(())
     }
 
@@ -141,7 +171,8 @@ impl Jobs {
         let check = async {
             let repo = Repository::new(&self.root, name)?;
             let _guard = repo.hold(&self.root).await?;
-            repo.publish_burst(push).await
+            let screen = Redactor::default();
+            repo.verify_burst(push.then_some(&screen)).await
         };
         check.await.is_ok()
     }
@@ -169,6 +200,34 @@ impl Jobs {
                 state::write(&path, &body)?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn a_marker_in_an_intermediate_commit_stays_local() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let jobs = Jobs::new(tmp.path())?;
+        let name = "fixture/borrowed";
+        let input = json!({"repo":name,"files":{"AGENTS.md":"old"}});
+        jobs.worktree("seed", &input).await?;
+        jobs.worktree("sync", &input).await?;
+        let repo = Repository::new(&jobs.root, name)?;
+        let original = git(&repo.source, &["rev-parse", "HEAD"]).await?;
+        let marker = "fictional-lease-marker";
+        for content in [marker, "clean final text"] {
+            std::fs::write(repo.base.join("AGENTS.md"), content)?;
+            git(&repo.base, &["commit", "-am", "change"]).await?;
+        }
+        let err = repo
+            .verify_burst(Some(&Redactor::new([marker])))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "commit needs manual review");
+        assert_eq!(git(&repo.source, &["rev-parse", "HEAD"]).await?, original);
         Ok(())
     }
 }

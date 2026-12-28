@@ -35,20 +35,16 @@ Recovery saves its finding in the pending marker before any upload, so a second 
 
 The recovery query reads text columns only. The tests read `ack` as `i64` and convert it with `usize::try_from` before comparing it with the number of events.
 
-## Integration
+## Managed turns
 
-These changes are in files outside this assignment:
+The shared claim stores the borrowed repository name. Recovery checks the saved marker before uploads. Placement validates the existing sealed base under its repository lock before any refresh or instruction migration. A mismatch stops admission and the supervisor schedules a new heartbeat when the attempt exits.
 
-1. `shared::claim` must add `burst_repository` to the payload it saves. It currently keeps only the ID, bot and lane, so recovery would find no Burst turns.
-2. `Engine::recover_startup` must call `Jobs::recover_burst` after `shared::restore` and before it uploads pending results.
-3. A Burst turn must check `Repository::burst_state` after placement. On failure it must not start, must report `burst_checkout: "mismatch"` with an interrupted outcome, and must request a heartbeat.
-4. After an acknowledged start, a Burst turn must call `Repository::publish_burst(true)` before it settles. It must first screen its commits for secrets. On failure it reports `burst_checkout: "unpublished"` with an interrupted outcome.
-
-Steps 3 and 4 must use the `Repository` methods. A placed turn already holds the repository lock, so the `Jobs` wrappers would find it busy and report a failure.
+The managed test injects edits at the start receipt and checks the source before replying to completion. An unpublished checkout interrupts the result and leaves its cursor uncommitted. The runner checks new Git objects, including prior blobs since deleted, for the synthetic relay and gateway markers before it sends a commit. The restart path never sends commits.
 
 ## Limits
 
-- The start and finish paths of a real Burst turn, including the `mismatch` report, are untested until the integration is done.
+- Object checks use the existing bounded UTF-8 Git output reader. Unreadable or oversized objects cause a conservative refusal. Only known fixture markers are checked.
+
 - The restart test writes the rows and marker a dead runner would leave. It does not kill a process.
 - When the source has moved ahead, the pin tries to rebase and push again. This version refuses and keeps the commit for review.
 - The local `running` phase is saved just before the start request. A crash in between causes one extra check.

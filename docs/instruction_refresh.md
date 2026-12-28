@@ -31,7 +31,8 @@ A linked task checkout is used because placement of a base or session checkout m
 
 ## Integration and limits
 
-- Personal turns stay full until the caller passes the disposable copy to `PromptState::checkout_instructions`. It currently passes the shared checkout, which can differ from the copy. The change needs an accessor in `src/isolation.rs` and one argument in `src/turn.rs`. Both belong to the coordinator.
+- The turn driver passes the personal copy when present, so the digest reflects the files the provider reads.
+
 - A turn with no checkout still shortens without an instruction digest. The pinned runner sends full guidance there. Existing managed tests rely on the current behavior, so this difference remains open. It also applies to persistent bot workspaces, where a bot could create its own AGENTS.md.
 - The file is read once per turn, before the first provider starts. An edit during the turn or between fallback providers is seen on the next turn.
 - The tests do not cover permission errors, because a privileged worker can read such files. Reads that fail partway are also untested. Discovery is Unix only.

@@ -1172,12 +1172,24 @@ impl Engine {
             attempt,
             self.bot_workspaces && !self.python_pi,
         )?;
+        let burst = attempt["burst_repository"].as_str();
+        let mut burst_problem = None;
+        let mut burst_screen = crate::redaction::Redactor::default();
         let placement = if space.scratch() || *control.borrow() != Control::Run {
             Ok(None)
         } else {
             let preparing = control.clone();
             let checkout = async {
-                let mut prepared = self.catalog.prepare(attempt, preparing.clone()).await?;
+                let mut prepared = if let Some(repo) = burst {
+                    ensure!(!space.disposable(), "Burst requires a persistent checkout");
+                    let mut prepared = std::borrow::Cow::Borrowed(attempt);
+                    if attempt["config"]["repo"].is_null() {
+                        prepared.to_mut()["config"]["repo"] = json!(repo);
+                    }
+                    prepared
+                } else {
+                    self.catalog.prepare(attempt, preparing.clone()).await?
+                };
                 if space.personal() {
                     prepared.to_mut()["worktree"] = Value::Null;
                 }
@@ -1231,6 +1243,11 @@ impl Engine {
                 None
             }
         };
+        if burst.is_some() && checkout.is_none() {
+            burst_problem = Some("mismatch");
+            report.error = json!("The prepared Burst checkout is no longer available");
+            providers.clear();
+        }
         // Bind both warm hosts and persisted threads to the selected directory.
         // A fallback changes provider, never the turn's working directory.
         let mut placed = std::borrow::Cow::Borrowed(attempt);
@@ -1301,6 +1318,13 @@ impl Engine {
             settings["source"] = json!(account.source);
             settings["subscription"] = json!(account.subscription);
             let relay = self.integrations.start_turn(id, &settings).await?;
+            if burst.is_some() {
+                for key in ["TICOAI_GATEWAY_KEY", "SYNTHETIC_RELAY_TOKEN"] {
+                    if let Some(marker) = relay.environment().get(key) {
+                        burst_screen.add(marker);
+                    }
+                }
+            }
             if matches!(settings["runtime"].as_str(), Some("claude" | "claude-code")) {
                 settings["bot"] = attempt["bot"].clone();
                 if let Some(version) = &account.claude_version {
@@ -1956,7 +1980,16 @@ impl Engine {
             };
             stream.append("diagnostic", json!({"text":text})).await?;
         }
+        if burst.is_some()
+            && acknowledged
+            && let Some(selected) = &checkout
+            && (!writable || selected.publish_burst(&burst_screen).await.is_err())
+        {
+            burst_problem = Some("unpublished");
+            continuity::settle(&self.store, id, false)?;
+        }
         if let Some(selected) = &checkout
+            && burst.is_none()
             && report.outcome == "completed"
             && writable
             && !pass
@@ -1980,7 +2013,12 @@ impl Engine {
                 .await?;
         }
         drop(checkout);
-        if acknowledged && !pass && !space.disposable() && *control.borrow() == Control::Run {
+        if burst.is_none()
+            && acknowledged
+            && !pass
+            && !space.disposable()
+            && *control.borrow() == Control::Run
+        {
             self.catalog.finish(attempt).await;
         }
         flight::mark(&self.store, id, "model_done");
@@ -2012,6 +2050,10 @@ impl Engine {
         let usage = std::mem::take(&mut report.meter).finish(*self.usage_features.lock().unwrap());
         let completion_flags = *self.threads.lock().unwrap();
         let mut body = report.completion(completion_flags);
+        if let Some(problem) = burst_problem {
+            body["burst_checkout"] = json!(problem);
+            body["outcome"] = json!("interrupted");
+        }
         if held.is_some() {
             body["primary_held"] = json!(true);
         }

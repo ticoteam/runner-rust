@@ -129,7 +129,6 @@ impl Fixture {
 
     /// A new process: check the checkouts, then send what is saved.
     async fn restart(&self) -> Result<()> {
-        Jobs::new(&self.store.0)?.recover_burst(&self.store).await?;
         let engine = Engine::new(&self.config)?;
         timeout(Duration::from_secs(20), engine.recover()).await?
     }
@@ -367,5 +366,103 @@ async fn publication_refuses_another_branch_and_diverged_history() -> Result<()>
     assert_eq!(f.published()?, "# Theirs");
     assert_eq!(git(&f.base, &["rev-parse", "HEAD"])?, head);
     assert!(!f.jobs.burst_ready(REPO).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn burst_claim_checks_the_reserved_base_before_start_and_publishes_before_completion()
+-> Result<()> {
+    use axum::routing::get;
+    for mode in ["mismatch", "dirty", "commit"] {
+        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let f = Fixture::new(&format!("http://{}", socket.local_addr()?)).await?;
+        if mode == "mismatch" {
+            f.edit("pending before claim")?;
+        }
+        let starts = Arc::new(Mutex::new(0));
+        let observed = starts.clone();
+        let base = f.base.clone();
+        let source = f.source.clone();
+        let answer = Arc::new(Mutex::new(None));
+        let recorded = answer.clone();
+        let row = Arc::new(Mutex::new(Some(json!({
+            "id":"borrow","bot":"metal","generation":1,"lease_seconds":60,"lane":"main",
+            "conversation":{"id":"room"},"message":{"body":"hello","id":"question"},
+            "burst_repository":REPO,"config":{"repo":REPO,"runtime":"codex","model":"synthetic"}
+        }))));
+        let server = Router::new()
+            .route("/api/v2/runners/heartbeat",post(||async {Json(json!({}))}))
+            .route("/api/v2/runners/assignments",get(||async {Json(json!([]))}))
+            .route("/api/v2/runners/desired",get(||async {Json(json!({"features":{}}))}))
+            .route("/api/v2/runners/me/events",get(||async {""}))
+            .route("/api/v2/jobs/claim",post(move || async move {
+                Json(json!({"attempt":row.lock().unwrap().take()}))
+            }))
+            .route("/api/v2/attempts/borrow/{operation}",post(move |Route(op):Route<String>, Json(body):Json<Value>| async move {
+                Json(match op.as_str() {
+                    "started"=>{
+                        *observed.lock().unwrap()+=1;
+                        // Inject a change between placement and provider output.
+                        fs::write(base.join("AGENT.md"),"during run").unwrap();
+                        if mode=="commit" {
+                            git(&base,&["commit","-qam","provider change"]).unwrap();
+                        }
+                        json!({"started":true})
+                    },
+                    "events"=>json!({"ack_seq":body["events"].as_array().unwrap().last().unwrap()["seq"]}),
+                    "complete"=>{
+                        let published=git(&source,&["show","main:AGENT.md"]).unwrap();
+                        let mut saved=recorded.lock().unwrap();
+                        assert!(saved.replace((body,published)).is_none());
+                        json!({"accepted":true})
+                    },
+                    "renew"=>json!({"lease_seconds":60}),
+                    _=>json!({})
+                })
+            }));
+        let task = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let output = timeout(
+            Duration::from_secs(35),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_tico-runner"))
+                .env_clear()
+                .env("TMPDIR", std::env::temp_dir())
+                .current_dir(f._root.path())
+                .kill_on_drop(true)
+                .arg("--config")
+                .arg(f._root.path().join("runner.json"))
+                .args(["run", "--once"])
+                .output(),
+        )
+        .await??;
+        task.abort();
+        ensure!(output.status.success(), "runner failed in {mode}");
+        assert_eq!(*starts.lock().unwrap(), i32::from(mode != "mismatch"));
+        let (body, published) = answer.lock().unwrap().take().context("no completion")?;
+        assert_eq!(f.settled("borrow")?.2, body);
+        if mode == "commit" {
+            assert_eq!(body["outcome"], "completed");
+            assert!(body.get("burst_checkout").is_none());
+            assert_eq!(published, "during run");
+        } else {
+            assert_eq!(body["outcome"], "interrupted");
+            assert_eq!(
+                body["burst_checkout"],
+                if mode == "dirty" {
+                    "unpublished"
+                } else {
+                    "mismatch"
+                }
+            );
+            assert_eq!(published, FIRST.trim_end());
+            assert_eq!(
+                fs::read_to_string(f.base.join("AGENT.md"))?,
+                if mode == "dirty" {
+                    "during run"
+                } else {
+                    "pending before claim"
+                }
+            );
+        }
+    }
     Ok(())
 }

@@ -96,8 +96,7 @@ cargo test --locked --test acp_boundaries --test acp_interruptions --test acp_se
 
 ## Integration
 
-The adapter needs no change. The logical thread needs these shared edits,
-handed to the coordinator as one patch:
+The managed runner uses separate provider and logical identities.
 
 - [continuity.rs](../src/continuity.rs) declares the module, creates its table,
   resolves the conversation after the required-thread check, carries the
@@ -128,19 +127,15 @@ The pairing columns are text. The restart test also checks whether a completion 
 
 ## Differences and limits
 
-- The new `replacement_work_is_durable_before_the_completion_cursor` case exercises a replacement with partial output, a successful result without a text update and a refusal before work. It reads the synthetic database while the provider or hub is blocked. After stopping the process it checks replay bytes, key, prompt counts and the next session load. Hosted verification pending.
+- The new `replacement_work_is_durable_before_the_completion_cursor` case exercises a replacement with partial output, a successful result without a text update and a refusal before work. It reads the synthetic database while the provider or hub is blocked. After stopping the process it checks replay bytes, key, prompt counts and the next session load. This case [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52366522555).
 - After a broken conversation, the next session is reported as `new` with
   `resume_failed`. The pin resumes its logical thread and replays history.
 - A pinned installation keeps the conversation in a private file which this
   runner does not read. An imported thread is tried as the conversation.
 - A runner from before the split would treat the logical thread as the
   conversation after a downgrade.
-- The adapter has no time limit for a resume request. The pinned tests
-  `any_other_resumed_turn_agy_does_not_confirm_begins_a_new_conversation_after_the_wait`
-  and `a_resume_slower_than_other_requests_may_be_still_continues_the_conversation`
-  are not covered.
-- A resume refused for quota, transport or sign-in reasons stops the turn
-  instead of starting a replacement.
+- [Request deadlines](acp_open.md) apply to each setup call. Unanswered loads and ordinary refusals now trigger a replacement when the turn permits one.
+
 - A failed `authenticate` request always ends the turn. The pin continues
   for some computer sign-ins.
 - Permission requests during setup or for another session are cancelled.

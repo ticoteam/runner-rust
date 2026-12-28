@@ -67,25 +67,9 @@ Targeted hosted command for a trusted revision on standard GitHub-hosted Ubuntu 
 cargo test --locked --test acp_open --test acp_boundaries --test acp_interruptions --test acp_selection --test agy_usage --test agy_silence --test agy_sessions --test extra_frames --test mcp_launch --test providers --test providers_replay
 ```
 
-## Integration
+## Managed setup
 
-These edits belong to the coordinator and are not made here:
-
-- `Worker::open_session` in [turn.rs](../src/turn.rs) must wait for the next line
-  or `acp_open_deadline()`, whichever is first. At the deadline it uses the
-  effects of `acp_open_expired()` as the next batch. It must read the deadline
-  again for every request.
-- The caller stops `open_session` after 30 s. That must not apply when
-  `acp_open_deadline()` is set after `begin`, or a slow resume is still cut off
-  and a silent one is never replaced.
-- [synthetic.rs](../src/synthetic.rs) needs two cases for managed tests. Any case
-  starting with `acp-late-` shortens the limits to 10 s for `initialize`, 4 s for
-  the session requests and 2 s for the others. `acp-late-silent` never answers
-  `session/load` and then accepts `session/new` with another id. `acp-late-slow`
-  answers `session/load` after 3 s.
-
-[acp_boundaries.md](acp_boundaries.md) still lists the missing resume limit and
-the quota refusal as differences. Both lines need an update after integration.
+The driver prefers available output over an expired request and still observes admission withdrawal. A pending ACP request uses its own deadline within the turn deadline. The managed test in [acp_boundaries.rs](../tests/acp_boundaries.rs) compares a slow answer with a silent load using shorter fixture waits.
 
 ## Differences and limits
 
@@ -100,7 +84,7 @@ the quota refusal as differences. Both lines need an update after integration.
   conversation if the result is not an object or names another session.
 - The pin announces a replacement with a `diagnostic` event. This adapter does
   not.
-- Managed tests of these waits and live service behavior are not covered.
+- The managed fixtures use accelerated deadlines. No live service was exercised.
 
 UTC checkpoints on 2026-12-28: source review began by 19:13:38, adapter edits
 finished by 19:15:19, tests written by 19:16:09, this document after that. No

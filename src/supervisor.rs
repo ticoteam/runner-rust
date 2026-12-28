@@ -122,6 +122,7 @@ async fn listen(
 }
 
 struct Active {
+    burst: bool,
     gate: Gate,
     lane: Lane,
     id: String,
@@ -851,6 +852,7 @@ impl Supervisor {
         self.active.insert(
             lane.clone(),
             Active {
+                burst: attempt["burst_repository"].is_string(),
                 gate: gate.clone(),
                 id,
                 lane: lane_info,
@@ -1021,6 +1023,10 @@ impl Supervisor {
                 Some(done)=self.turns.join_next()=>{
                     let (lane,result)=done?;
                     let finished = self.active.remove(&lane).context("missing active lane")?;
+                    if finished.burst {
+                        heartbeat = Instant::now();
+                        force = true;
+                    }
                     if let Err(error) = result {
                         if !once && error.is::<PendingCompletion>() {
                             deferred.push(SavedResult::Native(finished.id));

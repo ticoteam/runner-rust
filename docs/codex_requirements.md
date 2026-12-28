@@ -41,43 +41,9 @@ All are in [tests/codex_requirements.rs](../tests/codex_requirements.rs). Run `c
 
 The managed fallback tests use Claude as the limited primary. The pin uses Pi. They also cover a refused thread, which the pin's fallback tests do not.
 
-## Integration needed
+## Integration
 
-### Turn driver
-
-In `src/turn.rs` and `src/turn/held.rs`:
-
-1. **Session opening.** When `open_session` fails, check `worker.adapter.codex_requirement()` before the `require_existing_session` arm. That arm would replace the reason with `continuation thread unavailable`. Set the outcome to `failed`, set `report.error` to the reason and set `report.failure` to `{"kind":"validation_error","code":"codex_requirements","retryable":false,"capacity":false}`.
-2. **Unstarted result.** The final `!acknowledged` block changes the outcome to `interrupted`. Keep `failed` for this refusal. Do not post `started`.
-3. **Error event.** Append `error` with `{"error":reason}` for every managed refusal. A `turn_failed` event is currently consumed without one.
-4. **Fallback after a limit.** Each opened hop replaces `report`. Keep the primary's report until the hop is known to have started. If the hop is refused, restore the primary's outcome, text, error, limit, reset time and failure, along with its session and notes. Keep the merged meter, seen inputs and undelivered inputs. Finish the hop's account. Leave `fallback` unset and stop, because the restored limit would otherwise let `may_move` try another route. A refused thread open happens before the replacement, so there only the overwrite of `report.error` has to be avoided.
-5. **Held primary.** Give `Hold::unavailable` an optional reason. End with `<primary> login held (usage limit); its fallback <name> did not start: <reason>`, `failed` and `limited`. Leave out `fallback harness interrupted` and the `fallback` field. This also applies when the thread opened and `started` was already posted.
-
-### Fixture
-
-In `src/synthetic.rs`, for Codex, reply with these frames and then `continue`. `<id>` is the request's ID.
-
-`requirements-turn`, on `turn/start`, before a turn ID is created:
-
-```json
-{"id":"<id>","error":{"code":-32600,"message":"invalid thread settings override: invalid value for `approval_policy`: `Granular(Synthetic { rules: false })` is not in the allowed set [Never]"}}
-```
-
-`requirements-thread`, on `thread/start`, `thread/resume` and `thread/fork`, before the thread is announced:
-
-```json
-{"id":"<id>","error":{"code":-32600,"message":"invalid value for `sandbox_mode`: `DangerFullAccess` is not in the allowed set [ReadOnly]"}}
-```
-
-In `src/providers/routing.rs`, add both names to the Codex cases that may follow a claim to a second child.
-
-### Existing test
-
-`refused_task_set_keeps_the_prompt_but_never_retries_policy_failure` in `tests/native_goals.rs` expects the raw Codex message. It will now fail. In its refusal branch, expect the text to contain ``sandbox mode `Example` `` and the code to be `codex_requirements`.
-
-## Strict replay
-
-Checked by reading only. `tests/providers_replay.rs` compares every outgoing frame and event. This change adds no outgoing frames and changes an event only when a refusal matches. A search of the pinned `runner-rs` tree found the refusal wording only in Rust sources, not in replay fixtures, so no recorded transcript should change. The hosted replay still has to confirm that. No replay fixture covers a managed refusal.
+The driver reports refused settings as non-retryable validation errors and leaves an unopened thread unstarted. For a refused fallback it retains the primary limit and any usage and follow-ups already recorded. A held primary names the refused setting in its hold explanation. Two additional Codex fixtures exercise thread and turn refusal. The native goal test checks the sanitized setting and failure code. Strict replay remains enabled and the recorded transcripts contain no managed refusal.
 
 ## Limits
 

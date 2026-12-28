@@ -2729,6 +2729,49 @@ supplement("hosts/claude", "tests/runner", "managed_claude_sets_launch_flags_fro
 supplement("hosts/antigravity", "tests/acp_boundaries", "replacement_work_is_durable_before_the_completion_cursor",
        "a_conversation_agy_did_not_resume_is_replaced_and_the_turn_runs_once")
 
+relate("hosts/antigravity", "tests/acp_open", "a_slow_load_or_resume_still_continues_the_saved_conversation",
+       "a_resume_slower_than_other_requests_may_be_still_continues_the_conversation")
+relate("hosts/antigravity", "tests/acp_open", "an_unconfirmed_load_or_resume_is_replaced_once_in_the_same_process",
+       "any_other_resumed_turn_agy_does_not_confirm_begins_a_new_conversation_after_the_wait")
+supplement("hosts/antigravity", "tests/acp_open", "a_required_conversation_is_never_replaced_and_the_next_turn_tries_it_again",
+       "a_turn_that_must_continue_its_conversation_stops_rather_than_start_another")
+supplement("hosts/antigravity", "tests/acp_open", "a_refused_conversation_is_replaced_unless_sign_in_or_google_is_the_cause",
+       "signed_out_ignores_oauth_network_and_dns_errors")
+supplement("hosts/antigravity", "tests/acp_open", "an_unanswered_replacement_keeps_the_saved_conversation",
+       "a_replacement_refused_before_any_work_keeps_the_saved_record")
+relate("execute/tests", "tests/instruction_refresh", "failed_instruction_reads_send_full_guidance_until_a_read_succeeds",
+       "failed_agent_hashes_disable_shortening_until_rules_are_readable_again")
+supplement("execute/tests", "tests/instruction_refresh", "a_managed_session_gets_full_guidance_while_its_instructions_are_missing",
+       "failed_agent_hashes_disable_shortening_until_rules_are_readable_again")
+relate("execute/tests", "tests/instruction_refresh", "linked_instructions_send_full_guidance_before_and_after_the_target_changes",
+       "symlinked_agent_rules_get_full_standing_prompts_after_target_changes")
+supplement("execute/tests", "tests/instruction_refresh", "a_managed_session_gets_full_guidance_while_its_instructions_are_a_link",
+       "symlinked_agent_rules_get_full_standing_prompts_after_target_changes")
+relate("execute/tests", "tests/codex_requirements", "a_refused_thread_is_not_retried_or_replaced",
+       "a_codex_managed_requirement_refusing_the_thread_fails_the_turn_with_its_reason")
+supplement("execute/tests", "tests/codex_requirements", "a_refused_task_goal_sends_no_plain_turn_and_leaves_no_receipt",
+       "a_codex_managed_requirement_refusing_a_task_goal_turn_is_not_sent_again_as_a_plain_turn")
+relate("execute/tests", "tests/codex_requirements", "managed_turn_refusal_fails_once_with_its_reason",
+       "a_codex_managed_requirement_refusing_the_start_fails_the_turn_once_with_its_reason")
+supplement("execute/tests", "tests/codex_requirements", "managed_thread_refusal_fails_unstarted_with_its_reason",
+       "a_codex_managed_requirement_refusing_the_thread_fails_the_turn_with_its_reason")
+relate("execute/tests", "tests/codex_requirements", "managed_fallback_refusal_keeps_the_primary_limit",
+       "a_codex_fallback_its_managed_requirements_refuse_keeps_the_reason_and_the_primarys_limit")
+relate("execute/tests", "tests/codex_requirements", "managed_held_fallback_refusal_waits_and_says_why",
+       "a_held_logins_codex_fallback_its_managed_requirements_refuse_waits_out_the_hold_and_says_why")
+relate("execute/tests", "tests/burst_recovery", "publication_needs_a_clean_checkout_and_an_answer_from_the_source",
+       "burst_checkout_requires_a_clean_tree_published_to_base")
+supplement("execute/tests", "tests/burst_recovery", "a_turn_starts_only_when_the_checkout_has_nothing_unpublished",
+       "burst_turns_start_only_on_a_checkout_with_nothing_unpushed")
+relate("execute/tests", "tests/burst_recovery", "restart_checks_a_started_turns_checkout_before_sending_its_result",
+       "burst_restart_checks_the_checkout_before_recovering_its_record")
+relate("hosts/failure", "tests/codex_requirements",
+       "a_refused_setting_is_named_without_its_private_contents an_unrelated_refusal_keeps_its_own_words",
+       "a_codex_managed_requirement_fails_once_and_names_the_setting")
+supplement("execute/tests", "tests/burst_recovery",
+           "burst_claim_checks_the_reserved_base_before_start_and_publishes_before_completion",
+           "burst_turns_start_only_on_a_checkout_with_nothing_unpushed")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
