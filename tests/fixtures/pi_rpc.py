@@ -96,9 +96,18 @@ def main():
                 if wait > 0:
                     time.sleep(wait / 1e9)
                 if controls and n in (400, 800, 1200, 1600):
-                    for phase in ("start", "end"):
-                        send(type="tool_execution_" + phase,
-                             toolCallId=f"pair-{n}", toolName=f"fixture_{n}_{time.time_ns()}")
+                    def tool(phase):
+                        return dict(type="tool_execution_" + phase, toolCallId=f"pair-{n}",
+                                    toolName=f"fixture_{n}_{time.time_ns()}")
+
+                    if "python-buffered" in frame["message"]:
+                        print(json.dumps(tool("start")) + "\n" + json.dumps(tool("end")), flush=True)
+                    else:
+                        send(**tool("start"))
+                        if "python-delayed" in frame["message"]:
+                            time.sleep(0.2)
+                            base += 200_000_000
+                        send(**tool("end"))
                 late = time.monotonic_ns() - base - n * 10_000_000
                 marker = f"{n}:{late}:{time.time_ns()}|"
                 send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": marker})

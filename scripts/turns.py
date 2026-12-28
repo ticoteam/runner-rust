@@ -45,7 +45,10 @@ class Turns(Hub):
         self.deferred = set()
         self.completions = set()
         self.events = {}
-        self.controls = row["mix"] == "python-controls"
+        self.retry = row["mix"] in ("python-retry", "python-delayed", "python-buffered")
+        self.controls = self.retry or row["mix"] == "python-controls"
+        self.lost = {}
+        self.replays = []
         self.sample = Sample(controls=self.controls) if self.controls or row["mix"] == "python-paced" else None
         self.owner = None
         self.prompted = set()
@@ -89,7 +92,7 @@ class Turns(Hub):
     def ms(self):
         return (time.monotonic() - self.begin) * 1000
 
-    def exchange(self, path, body, received):
+    def exchange(self, path, body, received, raw, request_key):
         with self.guard:
             if path == "/api/v2/runners/heartbeat":
                 return {"turns_at_once": self.count, "start_places": True}
@@ -108,7 +111,7 @@ class Turns(Hub):
                     "config": {"runtime": runtime, "model": "fixture",
                                "synthetic_case": "measure-prompt" if self.record["mix"] == "pi-held" else "ok"},
                     "message": {"id": key, "from_actor": "human:test", "body": (
-                        f"fixture-paced-2000-tools-{i}" if self.controls else
+                        f"fixture-paced-2000-tools-{i} {self.record['mix']}" if self.controls else
                         "fixture-paced-2000" if self.sample else
                         "hold-for-pi-measurement" if self.record["mix"] == "python-held" else "reply")},
                     "start_reservation_seconds": 30,
@@ -146,6 +149,12 @@ class Turns(Hub):
                     # Timestamp after the delay, before acknowledging the batch.
                     time.sleep(0.003 + 0.000015 * len(body["events"]))
                     received = time.time_ns()
+                if self.lost.get(key):
+                    saved, original, ack, closed = self.lost[key]
+                    assert raw == saved and request_key == original
+                    self.lost[key] = None
+                    self.replays.append((received - closed) / 1e6)
+                    return {"ack_seq": ack}
                 if self.sample:
                     self.sample.accept(key, body, received)
                 for event in body["events"]:
@@ -156,8 +165,15 @@ class Turns(Hub):
                         self.prompted.add(key)
                         if len(self.prompted) == self.count:
                             self.after_prompt()
+                if (self.retry and key not in self.lost
+                        and any(e["kind"] == "tool" for e in body["events"])):
+                    assert request_key
+                    self.sample.expect_retry(key, body)
+                    self.lost[key] = (raw, request_key, len(rows), time.time_ns())
+                    return None
                 return {"ack_seq": len(rows)}
             elif op == "complete":
+                assert not self.lost.get(key)
                 assert body["outcome"] == "completed" and body["text"] == "Synthetic reply"
                 assert body["last_seq"] == len(rows) > 0
                 assert any(event["kind"] in ("message", "delta") for event in rows)
@@ -182,8 +198,13 @@ class Handler(Idle):
         super().do_GET()
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.reply(json.dumps(self.server.exchange(self.path, body, time.time_ns())).encode())
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        answer = self.server.exchange(self.path, json.loads(raw), time.time_ns(),
+                                      raw, self.headers.get("Idempotency-Key"))
+        if answer is None:
+            self.close_connection = True
+            return
+        self.reply(json.dumps(answer).encode())
 
 
 def measure(count, mix):
@@ -227,6 +248,9 @@ def measure(count, mix):
                     server.join()
             row.update(starts=len(hub.starts), completions=len(hub.completions),
                        events=sum(map(len, hub.events.values())), releases=len(hub.acked))
+            if hub.retry:
+                assert len(hub.replays) == count
+                row.update(replayed=count, retry_receipt_ms=sorted(hub.replays))
             if hub.sample:
                 hub.sample.finish(trace, row)
             deadline = time.monotonic() + 3
@@ -260,7 +284,8 @@ if __name__ == "__main__":
         raise SystemExit("Run with assertions on the standard x64 hosted workflow")
     if len(sys.argv) == 3:
         mix, size = sys.argv[1:]
-        assert mix in ("mixed", "pi", "pi-held", "python", "python-held", "python-paced", "python-controls") and size in ("1", "10", "30")
+        assert mix in ("mixed", "pi", "pi-held", "python", "python-held", "python-paced", "python-controls",\
+                       "python-retry", "python-delayed", "python-buffered") and size in ("1", "10", "30")
         raise SystemExit(0 if measure(int(size), mix) else 1)
     # Matched comparison. Alternate first provider by load and round.
     failed = False
