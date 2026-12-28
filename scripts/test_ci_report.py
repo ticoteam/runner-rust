@@ -1,7 +1,27 @@
 """Offline reporting controls for the hosted Ubuntu verification job."""
+from copy import deepcopy
 import json
 from pathlib import Path
 from ci_report import report, PHASES
+
+
+def candidate_controls(baseline):
+    data = deepcopy(baseline)
+    for pair in data["MEASURE"]:
+        pair["series"] = "candidate"
+        pair["instrumentation"] = pair["revision"]
+        for row in pair["rows"]:
+            row["seconds"]["noop_release"] = 0.25
+    # Candidate stage timers alone cannot stand in for the two commands.
+    assert "Complete pairs 0/5" in report(data)
+    for record in list(data["RESOURCE"]):
+        if record["phase"].endswith(".build_release"):
+            phase = record["phase"].replace("build_release", "noop_release")
+            data["RESOURCE"].append(dict(record, phase=phase))
+    assert "Complete pairs 5/5" in report(data)
+    assert "| warm.noop_release | 5 |" in report(data)
+    data["RESOURCE"].pop()
+    assert "Complete pairs 4/5" in report(data)
 
 
 def main():
@@ -11,6 +31,7 @@ def main():
     incomplete = report(first)
     assert "Complete pairs 1/5" in incomplete
     assert incomplete.count("| 101 |") == 4
+    candidate_controls(second)
     complete = report(second)
     assert "Complete pairs 5/5" in complete
     assert "| cold.debug_bytes | 0 | unknown |" in complete

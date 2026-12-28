@@ -25,10 +25,14 @@ COMMANDS = {
     "behavior_edit": [],
     "restore_source": [],
 }
-PHASES = [
-    f"{cache}.{name}" for cache in CACHES for stage in STAGES[cache]
-    for name in COMMANDS.get(stage, [stage])
-]
+
+
+def phases_for(stages):
+    return [f"{cache}.{name}" for cache in CACHES for stage in stages[cache]
+            for name in COMMANDS.get(stage, [stage])]
+
+
+PHASES = phases_for(STAGES)
 JOB_TIMES = ("queue", "runner", "push_to_result", "billed")
 
 
@@ -81,12 +85,12 @@ def elapsed(row):
                 datetime.fromisoformat(row["started"])).total_seconds()
 
 
-def status(row, cache):
+def status(row, stages):
     if not row:
         return "skipped or missing"
     if row.get("failed"):
         return f"failed {row['failed']} (exit {row.get('exit_code', 'unknown')})"
-    if not row.get("passed") or any(row.get("seconds", {}).get(s) is None for s in STAGES[cache]):
+    if not row.get("passed") or any(row.get("seconds", {}).get(s) is None for s in stages):
         return "incomplete"
     return "complete"
 
@@ -106,6 +110,14 @@ def report(data):
         raise ValueError("invalid run")
     url = f"https://github.com/ticoteam/runner-rust/actions/runs/{run}"
     measures = data.get("MEASURE", [])
+    candidate = any(pair.get("series") == "candidate" for pair in measures)
+    stages = {cache: list(names) for cache, names in STAGES.items()}
+    if candidate:
+        if any(pair.get("series") != "candidate" for pair in measures):
+            raise ValueError("mixed comparison series")
+        for names in stages.values():
+            names.insert(names.index("verify_original"), "noop_release")
+    phases = phases_for(stages)
     commands = data.get("RESOURCE", [])
     controls = data.get("CONTROL", [])
     records = measures + commands + controls
@@ -114,6 +126,8 @@ def report(data):
     revision = unique(records, "revision")
     attempt = unique(records, "attempt")
     instrumentation = unique(measures, "instrumentation")
+    if candidate and revision != instrumentation:
+        raise ValueError("candidate source differs from instrumentation")
     arch = unique(measures, "arch")
     cores = unique(measures, "cores")
     image = unique(measures, "image")
@@ -136,7 +150,7 @@ def report(data):
     samples = index(commands, lambda r: (r["round"], r["phase"]))
     failed = []
     for (i, phase), record in sorted(samples.items()):
-        if i not in ROUNDS or phase not in PHASES:
+        if i not in ROUNDS or phase not in phases:
             raise ValueError("unexpected resource round or phase")
         if record.get("exit_code") != 0:
             failed.append((i, phase, record.get("exit_code", "unknown"), record.get("wall_s", "unknown")))
@@ -151,9 +165,12 @@ def report(data):
         if link and not re.fullmatch(re.escape(url) + r"/job/[0-9]+", link):
             raise ValueError("job link outside run")
         label = f"[{i}]({link})" if link else i
-        states = [status(passes.get((i, c)), c) for c in CACHES]
+        states = [status(passes.get((i, c)), stages[c]) for c in CACHES]
         conclusion = job.get("conclusion") or "unknown"
+        measured = all(resources(samples.get((i, phase), {})) for phase in phases)
         if (states == ["complete", "complete"] and conclusion in ("success", "unknown")
+                and (not candidate or (measured and conclusion == "success"
+                                        and all(passes[i, c].get("ignored") == 0 for c in CACHES)))
                 and not any(f[0] == i for f in failed)):
             valid.append(i)
         outcomes.append([label, conclusion, *states, "yes" if i in valid else "no",
@@ -164,6 +181,8 @@ def report(data):
             counts.append(f"{row.get('passed', 'unknown')} / {row.get('ignored', 'unknown')}")
         workers.append([i, pair.get("memory_kib", "unknown"), pair.get("free_bytes", "unknown"), *counts])
 
+    if candidate and len({passes[i, c]["passed"] for i in valid for c in CACHES}) > 1:
+        raise ValueError("inconsistent candidate test counts")
     link = url if attempt == "unknown" else f"{url}/attempts/{attempt}"
     lines = [
         f"# Rust CI [run {run}]({link})", "",
@@ -214,9 +233,13 @@ def report(data):
 
     for cache in CACHES:
         rows = [passes[i, cache] for i in valid]
-        for stage in STAGES[cache]:
+        for stage in stages[cache]:
             add(f"{cache}.{stage} (s)", (r["seconds"][stage] for r in rows))
         add(f"{cache}.pass_elapsed (s)", map(elapsed, rows))
+        if candidate:
+            for profile in ("debug", "release", "noop_release"):
+                add(f"{cache}.{profile} artifacts rebuilt",
+                    (r.get("artifacts", {}).get(profile, {}).get("rebuilt") for r in rows))
         for field in ["debug_bytes", "release_bytes"] + (["archive_bytes"] if cache == "cold" else []):
             add(f"{cache}.{field}", (r.get(field) for r in rows))
     add("worker.free_bytes", (pairs[i].get("free_bytes") for i in valid))
@@ -229,7 +252,7 @@ def report(data):
                   "divided by command elapsed seconds per observation. Peak RSS is the "
                   "largest individual process reported by Linux wait4."])
     summary = []
-    for phase in PHASES:
+    for phase in phases:
         observations = [resources(samples[i, phase]) for i in valid if (i, phase) in samples]
         complete = [v for v in observations if v is not None]
         cells = [stats(column) for column in zip(*complete)] if complete else ["unknown"] * 4

@@ -18,6 +18,11 @@ STAGES = (
 ).split()
 
 
+CANDIDATE = ENV.get("CANDIDATE_PAIR") == "1"
+if CANDIDATE:
+    STAGES.insert(STAGES.index("verify_original"), "noop_release")
+
+
 def timestamp(value):
     if not value:
         return None
@@ -93,12 +98,14 @@ def report():
     ]
     rows = {"cold": [], "warm": []}
     valid = []
+    test_counts = set()
     for i in range(1, 6):
         pair = json.loads(pairs.get(f"pair{i}") or "{}")
         job = timings.get(i, {})
         label = f"[{i}]({job.get('job', LINK)})"
         if (pair.get("revision") != ENV.get("SOURCE_SHA", ENV["GITHUB_SHA"]) or pair.get("instrumentation") != ENV["GITHUB_SHA"] or pair.get("attempt") != ATTEMPT
-                or pair.get("round") != i or pair.get("arch") != "x86_64"):
+                or pair.get("round") != i or pair.get("arch") != "x86_64"
+                or (CANDIDATE and pair.get("series") != "candidate")):
             lines.append(f"{label} | missing or mismatched | — | — | — | — | — | —")
             continue
         passes = pair["rows"]
@@ -110,6 +117,8 @@ def report():
                 status.append("skipped")
             elif row.get("failed"):
                 status.append("failed " + row["failed"])
+            elif CANDIDATE and (not row.get("passed") or row.get("ignored") != 0):
+                status.append("missing or ignored tests")
             elif not required.issubset(row["seconds"]):
                 status.append("incomplete")
             else:
@@ -120,6 +129,7 @@ def report():
             valid.append(i)
             for row in passes:
                 rows[row["cache"]].append(row)
+                test_counts.add(row.get("passed"))
         compiler = passes[0].get("rustc", "unknown")
         counts = ", ".join(f"{r['passed']} / {r['ignored']}" for r in passes if "passed" in r)
         lines.append(f"{label} | {status[0]} | {status[1]} | {pair['cores']} | "
@@ -162,6 +172,8 @@ def report():
     with open(ENV["GITHUB_STEP_SUMMARY"], "a") as output:
         print("\n".join(lines), file=output)
     print("SUMMARY_JSON", json.dumps(summary, separators=(",", ":")))
+    if CANDIDATE and len(test_counts) > 1:
+        raise SystemExit("Inconsistent candidate test counts")
     if len(valid) != 5:
         raise SystemExit("Incomplete comparison, see the workflow summary")
 

@@ -51,6 +51,28 @@ def check_reply(binary, expected):
         raise ValueError("unexpected synthetic reply")
 
 
+def build(row, binary, *, noop=False):
+    optimized = binary.parent.name == "release"
+    args = ["cargo", "build", "--frozen"]
+    if optimized:
+        args.append("--release")
+    if os.getenv("CANDIDATE_PAIR") != "1":
+        run(*args)
+        return
+    # The first restored build may recompile. Count this separately from
+    # the explicit no-op so a stale cache cannot masquerade as a fresh one.
+    output = run(*args, "--message-format=json")
+    artifacts = [frame for line in output.splitlines()
+                 if (frame := json.loads(line)).get("reason") == "compiler-artifact"]
+    if not any(frame.get("executable") == str(binary) for frame in artifacts):
+        raise ValueError("missing executable")
+    rebuilt = sum(not frame["fresh"] for frame in artifacts)
+    key = "noop_release" if noop else binary.parent.name
+    row.setdefault("artifacts", {})[key] = {"total": len(artifacts), "rebuilt": rebuilt}
+    if noop and rebuilt:
+        raise ValueError("unexpected optimized rebuild")
+
+
 def edit_and_rebuild(row, debug, release):
     source = Path("src/synthetic.rs")
     original = source.read_bytes()
@@ -107,9 +129,12 @@ def measure(row, root):
         run("cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu",
             *(["--offline"] if warm else []))
     with stage(row, "build_debug"):
-        run("cargo", "build", "--frozen")
+        build(row, debug)
     with stage(row, "build_release"):
-        run("cargo", "build", "--frozen", "--release")
+        build(row, release)
+    if os.getenv("CANDIDATE_PAIR") == "1":
+        with stage(row, "noop_release"):
+            build(row, release, noop=True)
     row["debug_bytes"] = debug.stat().st_size
     row["release_bytes"] = release.stat().st_size
     with stage(row, "verify_original"):
@@ -176,6 +201,13 @@ def main():
         },
         "rows": [],
     }
+    if os.getenv("CANDIDATE_PAIR") == "1":
+        pair["series"] = "candidate"
+        pair["flags"]["initial_debug"] = ["--frozen", "--message-format=json"]
+        pair["flags"]["initial_release"] = ["--frozen", "--release", "--message-format=json"]
+        pair["flags"]["noop_release"] = pair["flags"]["initial_release"]
+        if os.getenv("TEST_PROFILE_TRIAL") or pair["revision"] != pair["instrumentation"]:
+            raise ValueError("candidate must use the current source and default test profile")
     if trial := os.getenv("TEST_PROFILE_TRIAL"):
         assert trial in {"normal", "reduced"}
         pair["test_debug"] = "0" if trial == "reduced" else "default"

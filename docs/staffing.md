@@ -85,8 +85,10 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 218 | Cleanup timing audit | 21:15:59 | 21:16:39 | 41 |
 | 219 | Parking path replacement | 21:21:48 | 21:22:13 | 25 |
 | 220 | Late edits during parking | 21:21:55 | 21:23:02 | 67 |
+| 221 | Restored build freshness review | 21:31:00 | 21:31:32 | 33 |
+| 222 | Heartbeat restart compatibility | 21:31:09 | 21:31:52 | 44 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 220 there were 81 Opus assignments. The 77 with both timestamps sum to 18,269 worker seconds (about 5.07 worker hours) across 14,146 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 222 there were 83 Opus assignments. The 79 with both timestamps sum to 18,346 worker seconds (about 5.10 worker hours) across 14,676 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
 The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Assignments 193–196 returned inline reviews without a separate completion receipt. I could retrieve only the opening portion of each response. From 197 on I supplied excerpts and allowed the handoff alone. I integrated the resulting changes myself. Testing is centralized and reported separately.
 
