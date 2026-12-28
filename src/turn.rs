@@ -347,6 +347,12 @@ impl Worker {
                             continue;
                         }
                         "thread_confirmed" => {
+                            if self.adapter.confirmed()
+                                && let Some(thread) = self.adapter.thread_id()
+                                && let Some(first) = report.first_session.take()
+                            {
+                                first.remember(store, id, thread)?;
+                            }
                             if let Some(handoff) = &mut report.handoff {
                                 handoff.confirm(&self.adapter).await?;
                             }
@@ -384,6 +390,7 @@ impl Worker {
 
 #[derive(Default)]
 struct Report {
+    first_session: Option<continuity::FirstSession>,
     handoff: Option<handoff::Handoff>,
     meter: crate::meter::Meter,
     provider_ended: bool,
@@ -1102,6 +1109,18 @@ impl Engine {
             };
             let mut reused = false;
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
+            // A replacement cannot take ownership of the task until its
+            // provider confirms the new session to the negotiated hub.
+            let original = if first
+                && features.thread
+                && call.is_none()
+                && plan.resumable()
+                && matches!(runtime, "codex" | "pi" | "claude" | "claude-code")
+            {
+                settings["thread_id"].as_str().map(str::to_owned)
+            } else {
+                None
+            };
             let maintenance = call.is_none()
                 && settings["compact_first"] == true
                 && settings["thread_id"].is_string()
@@ -1127,7 +1146,8 @@ impl Engine {
                 // Claude already knows its thread ID. Wait for admission before
                 // allocating a cold child unless a maintenance call needs it.
                 if first && !maintenance && matches!(runtime, "claude" | "claude-code") {
-                    let started = json!({"thread_id":adapter.thread_id()});
+                    let started =
+                        json!({"thread_id":original.as_deref().or_else(||adapter.thread_id())});
                     if !self
                         .start(id, &started, &mut admission, &mut control)
                         .await?
@@ -1270,7 +1290,8 @@ impl Engine {
                 }
             };
             if first {
-                let started = json!({"thread_id":worker.adapter.thread_id()});
+                let started =
+                    json!({"thread_id":original.as_deref().or_else(||worker.adapter.thread_id())});
                 if !acknowledged
                     && !self
                         .start(id, &started, &mut admission, &mut control)
@@ -1292,6 +1313,11 @@ impl Engine {
                 delivery.landed().await;
             }
             report = Report {
+                first_session: if call.is_none() {
+                    plan.first_session()
+                } else {
+                    None
+                },
                 meter: std::mem::take(&mut report.meter),
                 account: Some(account),
                 inputs_seen: std::mem::take(&mut report.inputs_seen),
@@ -1305,6 +1331,7 @@ impl Engine {
                 &worker.adapter,
                 &plan,
                 index > 0,
+                original.as_deref(),
             )
             .await
             {

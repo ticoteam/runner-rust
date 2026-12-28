@@ -50,3 +50,5 @@ Each cold launch consumes the matching snapshot once. Warm turns retain the chil
 The tests exercise frames and disposable in-memory snapshots directly. No machine paths, file lookup, live transcript import or credential handling are supported. This approach scans a bounded slice of a supplied string. It does not exercise disk errors, file changes during reading or chunk allocation. Subprocess replacement detection, persisted restart behavior and hub-side pricing remain unproved.
 
 The first seven meter cases passed on [Ubuntu x64](https://github.com/ticoteam/runner-rust/actions/runs/52326401982) and [both ARM workers](https://github.com/ticoteam/runner-rust/actions/runs/52326402013) at 563bd28. The five cold transcript cases were introduced afterward.
+
+The iteration passed [x64 verification at c1fbcea](https://github.com/ticoteam/runner-rust/actions/runs/52327517825). The Rust cases also passed the [ARM suites](https://github.com/ticoteam/runner-rust/actions/runs/52327517747). Offline report controls run only in x64 verification.

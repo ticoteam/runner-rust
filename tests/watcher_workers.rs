@@ -23,6 +23,7 @@ use tokio::{process::Command, sync::Barrier, time::timeout};
 #[derive(Default)]
 struct Record {
     reports: Mutex<Vec<(String, Value)>>,
+    diagnostics: Mutex<Vec<String>>,
     grants: AtomicUsize,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -130,7 +131,14 @@ async fn exercise(specs: Value, record: Record, starts: usize) -> Result<Shared>
             "runner exited {:?}",
             result.status.code()
         );
-        ensure!(!String::from_utf8_lossy(&result.stderr).contains("mock-watcher-value"));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        ensure!(!stderr.contains("mock-watcher-value"));
+        log.diagnostics.lock().unwrap().extend(
+            stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("tico-runner: watcher "))
+                .map(str::to_owned),
+        );
     }
     server.abort();
     Ok(log)
@@ -148,6 +156,14 @@ async fn refused_cursor_replays_across_restarts_even_on_nonzero_exit() -> Result
     )
     .await?;
     assert_eq!(log.grants.load(SeqCst), 3);
+    assert_eq!(
+        *log.diagnostics.lock().unwrap(),
+        [
+            "ops/w report not accepted (503)",
+            "ops/w exited 3: scan 1 grant [redacted]",
+            "ops/w exited 3: scan 2 grant [redacted]"
+        ]
+    );
     let rows = log.reports.lock().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].0, rows[1].0);
@@ -196,6 +212,7 @@ async fn three_workers_allow_claims_and_drain_before_once_exits() -> Result<()> 
     assert_eq!(log.grants.load(SeqCst), 4);
     assert_eq!(log.peak.load(SeqCst), 3);
     assert_eq!(log.active.load(SeqCst), 0);
+    assert_eq!(*log.diagnostics.lock().unwrap(), ["ops/late timed out"]);
     let rows = log.reports.lock().unwrap();
     assert_eq!(rows.len(), 4);
     let find = |name: &str| &rows.iter().find(|(_, row)| row["name"] == name).unwrap().1;

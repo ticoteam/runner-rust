@@ -15,7 +15,7 @@ use std::{
 use tokio::{
     process::Command,
     sync::Semaphore,
-    task::{AbortHandle, JoinSet},
+    task::{Id, JoinError, JoinSet},
     time::{Instant, timeout},
 };
 
@@ -94,7 +94,14 @@ async fn granted(hub: &Hub, bot: &str) -> Result<bool> {
     }))
 }
 
-async fn execute(root: &Path, hub: &Hub, bot: &str, spec: &WatchSpec) -> Result<()> {
+async fn execute(
+    slots: &Semaphore,
+    root: &Path,
+    hub: &Hub,
+    bot: &str,
+    spec: &WatchSpec,
+) -> Result<Option<String>> {
+    let _permit = slots.acquire().await?;
     ensure!(spec.fixture());
     let id = hash(format!("{bot}/{}", spec.name));
     let path = root.join(format!("watch-worker-{id}.json"));
@@ -171,7 +178,7 @@ async fn execute(root: &Path, hub: &Hub, bot: &str, spec: &WatchSpec) -> Result<
     };
     let output =
         String::from_utf8_lossy(&raw[..raw.len().min(OUTPUT_LIMIT)]).replace(GRANT, "[redacted]");
-    Run {
+    let report = Run {
         started,
         output,
         timed_out,
@@ -181,15 +188,43 @@ async fn execute(root: &Path, hub: &Hub, bot: &str, spec: &WatchSpec) -> Result<
     }
     .report(hub, &path, bot, spec)
     .await?;
-    Ok(())
+    // Only use the accepted, redacted log. A refusal takes precedence over
+    // the child's status, and a timeout takes precedence over its signal.
+    Ok(if timed_out {
+        Some("timed out".into())
+    } else if exit != 0 {
+        let log = report["output"].as_str().unwrap_or_default();
+        let tail = log
+            .chars()
+            .skip(log.chars().count().saturating_sub(300))
+            .collect::<String>();
+        Some(format!("exited {exit}: {tail}"))
+    } else {
+        None
+    })
 }
 
 type Key = (String, String);
+type Completion = (Key, Result<Option<String>>);
+
+// Error chains may carry URLs, local paths or response data. Keep only
+// the phase and numeric status for diagnostics and duplicate detection.
+fn failure(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<crate::hub::Refusal>() {
+        format!("report not accepted ({})", refusal.status)
+    } else if let Some(request) = error.downcast_ref::<reqwest::Error>() {
+        let status = request.status().map_or(0, |s| s.as_u16());
+        format!("grant request failed ({status})")
+    } else {
+        "could not complete run".into()
+    }
+}
 
 pub(in crate::services) struct Workers {
     slots: Arc<Semaphore>,
-    jobs: JoinSet<Result<()>>,
-    active: BTreeMap<Key, AbortHandle>,
+    jobs: JoinSet<Completion>,
+    active: BTreeMap<Key, Id>,
+    problems: BTreeMap<Key, String>,
     programs: BTreeMap<Key, WatchSpec>,
     due: BTreeMap<Key, Instant>,
     scan: Option<Instant>,
@@ -201,6 +236,7 @@ impl Default for Workers {
             slots: Arc::new(Semaphore::new(3)),
             jobs: JoinSet::new(),
             active: BTreeMap::new(),
+            problems: BTreeMap::new(),
             programs: BTreeMap::new(),
             due: BTreeMap::new(),
             scan: None,
@@ -218,11 +254,43 @@ impl Workers {
     }
 
     pub(in crate::services) async fn finish_one(&mut self) {
-        if let Some(result) = self.jobs.join_next().await
-            && !matches!(result, Ok(Ok(())))
-        {
-            eprintln!("tico-runner: synthetic watcher stopped before acknowledgment");
+        if let Some(result) = self.jobs.join_next().await {
+            self.finish(result);
         }
+    }
+
+    fn finish(&mut self, result: Result<Completion, JoinError>) {
+        let (key, problem) = match result {
+            Ok((key, Ok(problem))) => (key, problem),
+            Ok((key, Err(error))) => (key, Some(failure(&error))),
+            Err(error) => {
+                let Some((key, _)) = self.active.iter().find(|(_, id)| **id == error.id()) else {
+                    return;
+                };
+                let key = key.clone();
+                if error.is_cancelled() {
+                    self.active.remove(&key);
+                    return;
+                }
+                (key, Some("worker stopped unexpectedly".into()))
+            }
+        };
+        self.active.remove(&key);
+        if let Some(problem) = self.changed_problem(&key, problem) {
+            eprintln!("tico-runner: watcher {}/{} {problem}", key.0, key.1);
+        }
+    }
+
+    fn changed_problem(&mut self, key: &Key, problem: Option<String>) -> Option<String> {
+        let Some(problem) = problem else {
+            self.problems.remove(key);
+            return None;
+        };
+        if self.problems.get(key) == Some(&problem) {
+            return None;
+        }
+        self.problems.insert(key.clone(), problem.clone());
+        Some(problem)
     }
 
     pub(in crate::services) fn tick(
@@ -232,6 +300,11 @@ impl Workers {
         programs: BTreeMap<Key, WatchSpec>,
         assigned: bool,
     ) {
+        // A heartbeat can win the select against completion. Record the
+        // previous outcome before admitting another run of the same key.
+        while let Some(result) = self.jobs.try_join_next() {
+            self.finish(result);
+        }
         let now = Instant::now();
         // Revoke removed assignments immediately, even between scans.
         self.programs.retain(|key, _| programs.contains_key(key));
@@ -239,11 +312,16 @@ impl Workers {
             self.programs = programs;
             self.scan = assigned.then_some(now + Duration::from_secs(30));
         }
-        self.active.retain(|_, job| !job.is_finished());
-        self.due
-            .retain(|key, _| self.programs.contains_key(key) || self.active.contains_key(key));
+        // A temporary removal must not let a returning watcher bypass its
+        // interval. Expired deadlines no longer affect any future decision.
+        self.due.retain(|_, at| *at > now);
+        self.problems.retain(|key, _| {
+            self.programs.contains_key(key)
+                || self.active.contains_key(key)
+                || self.due.contains_key(key)
+        });
         for (key, spec) in &self.programs {
-            if self.active.contains_key(key) || self.due.get(key).is_some_and(|at| *at > now) {
+            if self.active.contains_key(key) || self.due.contains_key(key) {
                 continue;
             }
             self.due
@@ -251,13 +329,95 @@ impl Workers {
             let slots = self.slots.clone();
             let hub = hub.clone();
             let root = root.to_owned();
-            let bot = key.0.clone();
+            let run_key = key.clone();
             let spec = spec.clone();
             let task = self.jobs.spawn(async move {
-                let _permit = slots.acquire_owned().await?;
-                execute(&root, &hub, &bot, &spec).await
+                let outcome = execute(&slots, &root, &hub, &run_key.0, &spec).await;
+                (run_key, outcome)
             });
-            self.active.insert(key.clone(), task);
+            self.active.insert(key.clone(), task.id());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_run_survives_missed_intervals_without_catchup() -> Result<()> {
+        let mut workers = Workers::default();
+        let slots = workers.slots.clone().acquire_many_owned(3).await?;
+        let root = tempfile::tempdir()?;
+        // Invalid local state ends the worker just after slot acquisition,
+        // before it can fetch a grant or start a process.
+        let id = hash("ops/scan");
+        std::fs::write(root.path().join(format!("watch-worker-{id}.json")), "{}")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hub = Hub::new(&format!("http://{}", listener.local_addr()?))?;
+        let key = ("ops".to_string(), "scan".to_string());
+        let spec = WatchSpec {
+            name: key.1.clone(),
+            argv: vec!["fixture/scan".into()],
+            every: 60,
+            timeout: 1,
+        };
+        let tick = |workers: &mut Workers| {
+            let programs = BTreeMap::from([(key.clone(), spec.clone())]);
+            workers.tick(root.path(), &hub, programs, true);
+        };
+        tick(&mut workers);
+        let first = workers.active[&key];
+        for seconds in [30, 30, 120] {
+            advance(Duration::from_secs(seconds)).await;
+            tick(&mut workers);
+            assert_eq!(workers.active[&key], first);
+            assert_eq!(workers.jobs.len(), 1);
+        }
+        drop(slots);
+        workers.finish_one().await;
+        assert!(!workers.busy());
+        assert!(workers.problems.contains_key(&key));
+
+        // The overdue run starts immediately. Repeated ticks at this same
+        // instant cannot enqueue one worker for each missed interval.
+        tick(&mut workers);
+        tick(&mut workers);
+        assert_eq!(workers.jobs.len(), 1);
+        workers.finish_one().await;
+        tick(&mut workers);
+        assert!(!workers.busy());
+
+        // An empty assignment followed by an immediate return cannot
+        // reset the deadline set by the overdue run.
+        workers.tick(root.path(), &hub, BTreeMap::new(), false);
+        tick(&mut workers);
+        assert!(!workers.busy());
+        advance(Duration::from_secs(59)).await;
+        tick(&mut workers);
+        assert!(!workers.busy());
+        advance(Duration::from_secs(1)).await;
+        tick(&mut workers);
+        assert_eq!(workers.jobs.len(), 1);
+        workers.finish_one().await;
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_are_per_watcher_until_recovery_or_change() {
+        let mut workers = Workers::default();
+        let first = ("ops".into(), "scan".into());
+        let other = ("dev".into(), "scan".into());
+        let late = || Some("timed out".to_string());
+        assert!(workers.changed_problem(&first, late()).is_some());
+        assert!(workers.changed_problem(&first, late()).is_none());
+        assert!(workers.changed_problem(&other, late()).is_some());
+        let refused = Some("report not accepted (503)".into());
+        assert!(workers.changed_problem(&first, refused).is_some());
+        assert!(workers.changed_problem(&first, late()).is_some());
+        assert!(workers.changed_problem(&first, None).is_none());
+        assert!(workers.changed_problem(&first, late()).is_some());
+        assert!(workers.changed_problem(&other, late()).is_none());
     }
 }

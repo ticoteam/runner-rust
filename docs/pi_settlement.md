@@ -49,3 +49,5 @@ context mismatch. Checks are pending the coordinated GitHub-hosted run.
 No local build, test, lint or formatting command ran for this assignment.
 
 The managed case in [runner.rs](../tests/runner.rs) crosses a synthetic child response with an early settlement. A returned queue item needs one more prompt, an empty queue leaves the original answer intact, and an explicit rejection must fail with no acknowledgment. The first two cases expect exactly one acknowledgment. A separate [parked pipe](../tests/parked_protocol.rs) checks that a dialog gets a cancellation while no turn owns the process. The comparison barrier fixtures now check the release text at the end of a sender-aware follow-up instead of matching the whole prompt.
+
+The iteration passed [x64 verification at c1fbcea](https://github.com/ticoteam/runner-rust/actions/runs/52327517825). The Rust cases also passed the [ARM suites](https://github.com/ticoteam/runner-rust/actions/runs/52327517747). Offline report controls run only in x64 verification.

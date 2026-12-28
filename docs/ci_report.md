@@ -30,3 +30,5 @@ The cold and restored tables use separate phases. Each command statistic uses on
 | Synthetic variations | Add optional sizes, remove a command sample, and check that only the affected metrics change. Duplicate a round or vary its attempt to check rejection. |
 
 One reporting agent prepared the script and these instructions on 2026-12-28, with work observed at 15:29 UTC. Hosted validation is pending at handoff. No local execution, build or benchmark was performed. This reporting task adds no new runner behavior or parity evidence. Exact start, model time, token totals, cache reads and writes, cumulative hours and cost are unknown.
+
+The iteration passed [x64 verification at c1fbcea](https://github.com/ticoteam/runner-rust/actions/runs/52327517825). The Rust cases also passed the [ARM suites](https://github.com/ticoteam/runner-rust/actions/runs/52327517747). Offline report controls run only in x64 verification.

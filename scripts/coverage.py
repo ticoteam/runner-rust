@@ -1193,6 +1193,80 @@ relate("worktrees", "src/jobs/worktrees/late", "closed_task_keeps_equal_length_l
 supplement("gittests", "src/jobs/worktrees/late", "release_keeps_late_edit_hidden_from_git_status",
            "a_low_disk_takes_an_open_tasks_idle_worktree_only_when_nothing_in_it_is_unsaved")
 
+# In-memory transcript snapshots and adapter events. No file discovery or
+# subprocess lifecycle is implied by these spend and token assertions.
+claude_meter = "tests/claude_reset"
+cold_compact = "saved_checkpoint_recovers_a_cold_compaction_then_expires"
+relate("hosts/claude", claude_meter, "warm_reset_prices_only_the_next_reliable_interval",
+       "a_new_session_records_what_it_reports")
+relate("hosts/claude", claude_meter, cold_compact,
+       "a_resumed_session_records_only_what_this_turn_spent")
+relate("hosts/claude", claude_meter, "fork_uses_the_parent_once_then_resumes_its_own_session",
+       "a_fork_records_only_what_it_spent_past_its_source")
+relate("hosts/claude", claude_meter,
+       "cold_resume_and_fork_have_no_assumed_starting_balance "
+       "corrupt_or_inconsistent_checkpoint_never_falls_back_to_old_spend "
+       "model_rollbacks_cannot_be_hidden_by_other_growth",
+       "an_unknown_start_leaves_the_cost_to_the_server_never_the_session_total")
+relate("hosts/claude", claude_meter,
+       f"{cold_compact} compact_recovers_zero_usage_from_model_growth_across_a_warm_turn",
+       "a_compaction_counts_its_summary_from_the_session_count")
+relate("hosts/claude", claude_meter,
+       "newest_checkpoint_wins_across_large_rows_and_unrelated_mentions "
+       "absent_checkpoint_means_zero_only_for_a_complete_transcript",
+       "the_last_cost_state_is_read_back_across_chunks")
+relate("hosts/claude", claude_meter, "empty_result_settles_only_new_requests_and_a_reset_taints_the_turn",
+       "a_step_a_steer_cut_short_keeps_the_tokens_its_stream_reported",
+       "each_model_request_is_counted_once_with_its_final_output")
+relate("hosts/claude", claude_meter, "interrupted_request_invalidates_only_the_unknown_cache_split",
+       "a_request_no_result_followed_keeps_its_tokens_and_leaves_the_cost_unknown",
+       "a_resumed_turns_unsettled_cache_writes_leave_the_one_hour_split_unreported",
+       "one_hour_cache_writes_are_reported_from_the_results_split")
+
+# Pi re-prompts unused input. The managed test crosses a turn boundary.
+# A duplicate receipt after reuse does not exercise a first reply racing reuse.
+pi_queued = "a_message_for_a_running_turn_is_a_steer_and_one_pi_had_not_used_runs_on_in_the_same_turn"
+supplement("hosts/pi", "tests/pi_settlement", "only_the_last_queue_snapshot_runs_in_order_with_all_nonempty_values",
+           pi_queued)
+supplement("hosts/pi", "tests/runner", "pi_acknowledges_only_a_consumed_input_or_an_accepted_second_prompt",
+           pi_queued)
+pi_abort = "steer_failure_during_stop_does_not_swallow_the_abort"
+relate("hosts/pi", "tests/pi_settlement", pi_abort,
+       "an_interrupted_turn_is_aborted_and_its_pi_stays_up")
+supplement("hosts/pi", "tests/pi_settlement", pi_abort,
+           "a_stop_clears_pis_queue_before_its_abort_so_no_queued_steer_starts_a_turn")
+
+batch_carry = "a_refused_steer_carries_the_remainder_of_the_batch_in_delivery_order"
+relate("drive", "tests/runner", batch_carry,
+       "an_input_carried_once_is_never_steered_into_a_later_turn")
+supplement("drive", "tests/runner", batch_carry,
+           "a_follow_up_codex_dropped_as_its_turn_ended_is_carried_into_the_next_turn",
+           "a_follow_up_codex_records_is_acknowledged_once")
+supplement("drive", "tests/cut_steer", "unread_follow_up_survives_either_cut_without_ack",
+           "a_follow_up_a_stop_drops_before_codex_records_it_is_not_counted_delivered")
+supplement("drive", "tests/cut_steer", "late_record_during_either_cut_acks_once_without_resteering",
+           "a_follow_up_codex_records_is_acknowledged_once")
+supplement("execute/tests", "tests/cut_steer", "late_read_survives_an_absent_ack_route_and_a_retried_ack",
+           "a_follow_up_codex_records_as_its_turn_is_cut_off_is_acknowledged_not_sent_again")
+# Startup recovers an interrupted attempt and skips synced results. Including
+# unread IDs after abrupt death extends the pin's live interruption behavior.
+supplement("state", "tests/input_recovery", "restart_carries_accepted_unread_input_exactly_once",
+           "recovery_keeps_a_result_saved_after_the_listing")
+
+for check in ("wheel_cache_rechecks_bytes_after_planning_even_if_size_and_mtime_match",
+              "wheel_cache_requires_the_exact_member_and_never_exempts_browser_or_key_files",
+              "wheel_cache_hashes_raw_bytes_and_requires_bounded_metadata"):
+    supplement("disk_clean", "tests/disk_cleanup", check,
+               "cache_reclaims_checksum_verified_package_files_and_protects_signins")
+installed = "temp_checkouts_and_standalone_virtual_envs_with_installed_packages_go"
+relate("disk_clean", "tests/disk_cleanup", "temporary_packages_require_membership_in_the_nearest_installation",
+       installed,
+       "package_shaped_directories_do_not_exempt_auth_json",
+       "an_auth_file_missing_from_the_wheel_record_keeps_the_environment",
+       "a_copied_profile_inside_node_modules_keeps_the_checkout")
+supplement("disk_clean", "tests/disk_cleanup", "temporary_wheel_membership_cannot_override_a_bad_digest_or_late_edit",
+           installed)
+
 
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
@@ -1312,8 +1386,9 @@ def main():
           f"[additional assertion limits]({base}/docs/iteration_crosswalk.md), "
           f"[current assertion limits]({base}/docs/current_crosswalk.md), "
           f"[later assertion limits]({base}/docs/late_crosswalk.md), "
-          f"[session and capability limits]({base}/docs/capability_crosswalk.md) and "
-          f"[admission and recovery limits]({base}/docs/assertions_new.md).\n")
+          f"[session and capability limits]({base}/docs/capability_crosswalk.md), "
+          f"[admission and recovery limits]({base}/docs/assertions_new.md) and "
+          f"[receipt, cost and package limits]({base}/docs/receipt_mapping.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:

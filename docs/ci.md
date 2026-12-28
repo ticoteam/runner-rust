@@ -118,3 +118,21 @@ The next table uses per-column medians across all five pairs. Each command was t
 | warm.verify_edit.release | 0.002 | 0.000 | 0.001 | 0.934 | 14648 | 0 / 8 | 1 / 0 |
 
 See [runtime resources](runtime.md) for application throughput, idle and adapter costs. [First retry run](results/verify-retry.json) and [SQLite correction](results/verify-db-fix.json) preserve the separate regression measurements.
+
+## Later development checkpoint
+
+The [independent five-pair run](https://github.com/ticoteam/runner-rust/actions/runs/52326060081) on 88d0a14 used db6270b instrumentation. Each pass had 564 passing tests. The [raw command and stage records](results/ci-checkpoint.json) include all five pairs and the [procedure](measurement.md) describes the pre-edit archive. No trial was dropped. No checkpoint results enter the frozen tables above.
+
+| Median of five | Cold | Restored |
+| --- | ---: | ---: |
+| Debug build, s | 53.905 | 0.126 |
+| Release build, s | 111.197 | 0.120 |
+| Tests, s | 154.666 | 89.596 |
+| Proofs, s | 0.699 | 0.640 |
+| Debug rebuild after edit, s | 17.252 | 15.907 |
+| Release rebuild after edit, s | 53.991 | 48.961 |
+| Pass elapsed, s | 436.363 | 211.707 |
+| Debug bytes | 187,975,072 | 187,975,072 |
+| Release bytes | 22,379,984 | 22,379,984 |
+
+The worker restored the same job’s snapshot before changing the source. Median archive, discard and restore times were 35.360, 3.027 and 43.428 s. Each worker had four logical x64 cores, 16,078,392–16,367,500 KiB RAM, image 20261129.29.1 and rustc 1.100.1. Median queue time was 3 s, median pair job duration 651 s and median push to pair completion 656 s. The workflow including reporting took 812 s from creation. Billed time and cost are unknown.

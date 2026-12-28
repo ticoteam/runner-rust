@@ -5,7 +5,7 @@ use crate::{
     hub::{Hub, Refusal},
     providers::Adapter,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 #[derive(Default, Clone, Copy)]
@@ -33,39 +33,49 @@ impl Handoff {
         adapter: &Adapter,
         plan: &Plan,
         side: bool,
+        original: Option<&str>,
     ) -> Result<Option<Self>> {
         if !flags.thread || (side && !flags.source) {
             return Ok(None);
         }
         let endpoint = format!("attempts/{id}/thread");
-        let told = adapter.thread_id().expect("prepared session").to_owned();
-        let source = side.then(|| plan.source(Some(&told))).flatten();
-        let key = if let Some(descriptor) = &source {
+        let prepared = adapter.thread_id().expect("prepared session");
+        let (key, source) = if side {
+            // The hub must retire the primary identity even for a hop
+            // which cannot be resumed by a later job.
+            let descriptor = plan
+                .live_source(Some(prepared))
+                .context("invalid fallback thread")?;
             let harness = descriptor["harness"].as_str().unwrap_or_default();
             hub.post(
                 &endpoint,
-                &json!({"thread_id":told,"source_pending":true}),
+                &json!({"thread_id":prepared,"source_pending":true}),
                 &format!("source-pending:{id}:{harness}"),
             )
             .await?;
             let runtime = descriptor["runtime"].as_str().unwrap_or_default();
-            format!("source-thread:{id}:{runtime}")
-        } else if side {
-            // A disposable side turn has no source binding to promise.
-            return Ok(None);
+            let key = format!("source-thread:{id}:{runtime}");
+            // A resumed session or a completed ACP open already has a
+            // provider identity. Both receipts must precede its prompt.
+            if adapter.confirmed() || matches!(runtime, "antigravity" | "agy") {
+                let body = json!({"thread_id":prepared,"source_continuation":descriptor});
+                hub.post(&endpoint, &body, &key).await?;
+                return Ok(None);
+            }
+            (key, Some(descriptor))
         } else {
-            format!("thread:{id}")
+            (format!("thread:{id}"), None)
         };
         let mut update = Self {
             hub: hub.clone(),
             endpoint,
             key,
-            told,
+            told: original.unwrap_or(prepared).to_owned(),
             source,
             retry: None,
             sent: false,
         };
-        if side && adapter.confirmed() {
+        if adapter.confirmed() {
             update.confirm(adapter).await?;
         }
         Ok(Some(update))

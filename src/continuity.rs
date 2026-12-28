@@ -340,6 +340,26 @@ struct Proposal {
     refusal: Option<String>,
 }
 
+/// The process confirmed its first session, but its response and cursor
+/// still belong to the completion transaction. A later clear or a different
+/// owner makes this write a no-op.
+pub(crate) struct FirstSession {
+    slot: String,
+    nonce: String,
+}
+
+impl FirstSession {
+    pub(crate) fn remember(self, store: &Store, owner: &str, thread: &str) -> Result<()> {
+        ensure!(valid_thread(thread), "invalid provider session");
+        database(store)?.execute(
+            "UPDATE bindings SET thread=?1 WHERE slot=?2 AND nonce=?3 AND owner=?4
+               AND side=0 AND thread IS NULL AND proposal IS NULL",
+            params![thread, self.slot, self.nonce, owner],
+        )?;
+        Ok(())
+    }
+}
+
 pub struct Plan {
     pub key: String,
     pub keep: bool,
@@ -399,7 +419,7 @@ impl Plan {
         let harness = settings["harness"].as_str().unwrap_or(&runtime).to_owned();
         let profile = text(&settings["profile"]).to_owned();
         let effort = text(&settings["reasoning_effort"]).to_owned();
-        let descriptor = (side && !job.is_empty() && !scope.disposable).then(|| {
+        let descriptor = side.then(|| {
             json!({
                 "runtime":runtime,"harness":harness,"model":model,"profile":profile,
                 "reasoning_effort":effort,"epoch":scope.epoch
@@ -434,7 +454,7 @@ impl Plan {
                 chat_side.then_some(if job.is_empty() { id.as_str() } else { job })
             ]))
         };
-        let job = descriptor.as_ref().map(|_| digest(json!(job)));
+        let job = (side && !job.is_empty() && !scope.disposable).then(|| digest(json!(job)));
         let mut db = database(store)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior = if !scope.disposable && !side {
@@ -619,6 +639,16 @@ impl Plan {
         })
     }
 
+    pub(crate) fn first_session(&self) -> Option<FirstSession> {
+        if self.side || self.previous.thread.is_some() {
+            return None;
+        }
+        Some(FirstSession {
+            slot: self.slot.clone()?,
+            nonce: self.key.clone(),
+        })
+    }
+
     pub(crate) fn resumable(&self) -> bool {
         self.slot.is_some() && !self.side
     }
@@ -629,6 +659,13 @@ impl Plan {
     }
 
     pub fn source(&self, confirmed: Option<&str>) -> Option<Value> {
+        self.job.as_ref()?;
+        self.live_source(confirmed)
+    }
+
+    /// The live fallback must fence the primary before the next prompt,
+    /// including turns with no durable job binding.
+    pub(crate) fn live_source(&self, confirmed: Option<&str>) -> Option<Value> {
         let mut saved = self.source.clone()?;
         saved["thread_id"] = json!(confirmed.filter(|s| valid_thread(s))?);
         Some(saved)
@@ -909,4 +946,33 @@ pub fn prune(store: &Store) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_confirmation_cannot_reclaim_a_cleared_primary() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        let open = |id: &str, epoch: i64| {
+            let turn = json!({"id":id,"bot":"test","session_epoch":epoch,
+                "conversation":{"id":"c"},"config":{"session":"task","runtime":"codex","model":"synthetic"}});
+            let mut settings = turn["config"].clone();
+            Plan::open(&store, &turn, &mut settings, false)
+        };
+        let first = open("old", 1)?.first_session().unwrap();
+        let after = open("new", 2)?.first_session().unwrap();
+        first.remember(&store, "old", "obsolete")?;
+        after.remember(&store, "new", "current")?;
+        settle(&store, "old", false)?;
+        settle(&store, "new", false)?;
+        let next = open("later", 2)?;
+        assert_eq!(next.previous.thread.as_deref(), Some("current"));
+        assert!(next.previous.interrupted);
+        assert!(next.previous.cursor.is_none());
+        assert!(next.first_session().is_none());
+        Ok(())
+    }
 }

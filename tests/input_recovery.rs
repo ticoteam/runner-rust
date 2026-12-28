@@ -26,6 +26,7 @@ use tokio::{
 struct Hub {
     claimed: bool,
     starts: usize,
+    thread: Value,
     polls: usize,
     acks: usize,
     last_seq: u64,
@@ -59,6 +60,7 @@ async fn serve(
         "/api/v2/attempts/a-crash/start-place" => json!({"reserved":true}),
         "/api/v2/attempts/a-crash/started" => {
             hub.starts += 1;
+            hub.thread = serde_json::from_slice::<Value>(&bytes)?["thread_id"].clone();
             json!({"started":true})
         }
         "/api/v2/attempts/a-crash/renew" => json!({"lease_seconds":120}),
@@ -124,6 +126,18 @@ fn check_recovery(store: &Store, hub: &Hub, polls: usize) -> Result<()> {
     assert_eq!(hub.starts, 1);
     assert_eq!(hub.polls, polls);
     assert_eq!(hub.acks, 0);
+    let sessions = Connection::open_with_flags(
+        store.0.join("continuity.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let confirmed: String = sessions.query_row(
+        "SELECT thread FROM bindings WHERE owner IS NULL AND interrupted=1
+           AND side=0 AND cursor IS NULL AND proposal IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!confirmed.is_empty());
+    assert_eq!(hub.thread, confirmed);
     assert_eq!(hub.completions.len(), 1);
     let (key, posted) = &hub.completions[0];
     assert_eq!(key, "complete:a-crash");
