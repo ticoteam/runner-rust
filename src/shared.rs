@@ -39,9 +39,13 @@ pub(crate) fn open(root: &Path) -> Result<Connection> {
     }
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(10))?;
+    // Keep SQLite's rollback journal for fresh macOS databases. The system
+    // read-only client must be able to open the file after the last writer
+    // closes and removes its WAL sidecars. Leave existing journal modes intact.
+    #[cfg(not(target_os = "macos"))]
+    db.execute_batch("PRAGMA journal_mode=WAL;")?;
     db.execute_batch("
         PRAGMA trusted_schema=OFF;
-        PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS attempts (

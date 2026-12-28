@@ -33,6 +33,33 @@ in_flight = load_reader(Path(sys.argv[1]))
 directory = Path("runner-state")
 
 
+def probe(label, folder):
+    db = folder / "runner.sqlite"
+    files = {suffix or "main": Path(str(db) + suffix).is_file()
+             for suffix in ("", "-wal", "-shm")}
+    result = {}
+    for name, path in [("relative", folder), ("resolved", folder.resolve())]:
+        try:
+            result[name] = in_flight(path)
+        except RuntimeError:
+            result[name] = "open failed"
+    print("READER_PROBE", label, sqlite3.sqlite_version, files, result, flush=True)
+    return result
+
+
+def compare_journals():
+    for mode in ("wal", "delete"):
+        folder = Path("control-" + mode)
+        folder.mkdir()
+        with contextlib.closing(sqlite3.connect(folder / "runner.sqlite")) as c:
+            actual, = c.execute("PRAGMA journal_mode=" + mode).fetchone()
+            assert actual.lower() == mode
+            c.execute("CREATE TABLE attempts(phase TEXT)")
+            c.commit()
+            probe(mode + "-open", folder)
+        probe(mode + "-closed", folder)
+
+
 def check(count, **phases):
     observed = in_flight(directory)
     with contextlib.closing(sqlite3.connect("file:runner-state/runner.sqlite?mode=ro", uri=True)) as db:
@@ -143,6 +170,7 @@ def start(hub, name):
 def concurrent():
     with runner():
         pass
+    assert probe("empty-runner", directory) == {"relative": 0, "resolved": 0}
     check(0)
     with runner("one", "two") as (hub, _):
         # The two reservations may arrive in either order.
@@ -229,6 +257,7 @@ def retry():
     check(0, retry="synced")
 
 
+compare_journals()
 for scenario in (concurrent, lost, crash, retry):
     Path(scenario.__name__).mkdir()
     os.chdir(scenario.__name__)

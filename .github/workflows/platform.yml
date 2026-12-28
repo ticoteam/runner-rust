@@ -36,5 +36,8 @@ jobs:
         run: |
           uname -sm
           rustc -Vv
+      - name: Record pinned observer and SQLite sidecar controls
+        run: cargo test --locked --test active_reader -- --nocapture
       - name: Run synthetic cases
+        if: success() || failure()
         run: cargo test --locked --all-targets --no-fail-fast
