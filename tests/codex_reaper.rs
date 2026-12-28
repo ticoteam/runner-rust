@@ -19,6 +19,10 @@ const LIMIT: Duration = Duration::from_secs(6);
 #[derive(Default)]
 struct Hub {
     offer: Option<Value>,
+    next: Option<Value>,
+    second_started: Option<Instant>,
+    second_result: Option<Value>,
+    second_events: Vec<Value>,
     started: Option<Instant>,
     events: Vec<Value>,
     /// The result, how long after the start it came, and the events by then.
@@ -39,9 +43,24 @@ async fn answer(
             hub.started = Some(Instant::now());
             json!({"started":true})
         }
-        "attempts/one/start-place" => json!({"reserved":true}),
-        "attempts/one/renew" => json!({"lease_seconds":60}),
-        "attempts/one/inputs" => json!({"messages":[]}),
+        "attempts/two/started" => {
+            hub.second_started.get_or_insert_with(Instant::now);
+            json!({"started":true})
+        }
+        "attempts/two/events" => {
+            for row in body["events"].as_array().unwrap() {
+                assert_eq!(row["seq"], hub.second_events.len() + 1);
+                hub.second_events.push(row.clone());
+            }
+            json!({"ack_seq":hub.second_events.len()})
+        }
+        "attempts/two/complete" => {
+            assert!(hub.second_result.replace(body).is_none());
+            json!({"accepted":true})
+        }
+        "attempts/one/start-place" | "attempts/two/start-place" => json!({"reserved":true}),
+        "attempts/one/renew" | "attempts/two/renew" => json!({"lease_seconds":60}),
+        "attempts/one/inputs" | "attempts/two/inputs" => json!({"messages":[]}),
         "attempts/one/events" => {
             for row in body["events"].as_array().unwrap() {
                 assert_eq!(row["seq"], hub.events.len() + 1);
@@ -53,6 +72,7 @@ async fn answer(
             let after = hub.started.unwrap().elapsed();
             let events = hub.events.len();
             hub.done.push((body, after, events));
+            hub.offer = hub.next.take();
             json!({"accepted":true})
         }
         _ => json!({}),
@@ -65,15 +85,16 @@ struct Outcome {
     reports: Vec<Value>,
 }
 
-/// Run one Codex turn to its completion.
-async fn turn(case: &str, control: &str) -> Result<Outcome> {
-    let hub = Shared::default();
-    hub.lock().unwrap().offer = Some(json!({
-        "id":"one","bot":"ops","lane":"main","lease_seconds":60,
+fn offer(id: &str, case: &str) -> Value {
+    json!({
+        "id":id,"bot":"ops","lane":"main","lease_seconds":60,
         "conversation":{"id":"demo"},
-        "message":{"id":"one","from_actor":"human:test","body":"reply"},
+        "message":{"id":id,"from_actor":"human:test","body":"reply"},
         "config":{"runtime":"codex","model":"synthetic","synthetic_case":case}
-    }));
+    })
+}
+
+async fn launch(hub: &Shared, control: &str) -> Result<()> {
     let app = Router::new()
         .route("/api/v2/{*path}", post(answer))
         .route(
@@ -118,6 +139,13 @@ async fn turn(case: &str, control: &str) -> Result<Outcome> {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    Ok(())
+}
+
+async fn turn(case: &str, control: &str) -> Result<Outcome> {
+    let hub = Shared::default();
+    hub.lock().unwrap().offer = Some(offer("one", case));
+    launch(&hub, control).await?;
     let mut hub = hub.lock().unwrap();
     assert_eq!(hub.done.len(), 1, "one completion");
     let (result, after, events) = hub.done.remove(0);
@@ -188,5 +216,68 @@ async fn a_parked_child_is_not_waited_for() -> Result<()> {
     assert!(ended.reports.is_empty(), "{:?}", ended.reports);
     assert_eq!(ended.result["outcome"], "completed");
     assert!(ended.after < LIMIT, "{:?}", ended.after);
+    Ok(())
+}
+
+/// The second claim cannot arrive until completion of the first. The pending
+/// control confirms one second after the diagnostic deadline. A slow worker
+/// can lengthen the interval, so only assert the lower bound.
+#[tokio::test]
+async fn the_next_writer_waits_past_the_cleanup_diagnostic() -> Result<()> {
+    let hub = Shared::default();
+    {
+        let mut state = hub.lock().unwrap();
+        state.offer = Some(offer("one", "crash"));
+        state.next = Some(offer("two", "ok"));
+    }
+    launch(&hub, "pending").await?;
+    let state = hub.lock().unwrap();
+    assert_eq!(state.done.len(), 1);
+    assert_eq!(state.done[0].0["outcome"], "failed");
+    assert!(state.events.iter().any(|row| {
+        row["payload"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Timed out waiting for the Codex app-server"))
+    }));
+    let elapsed = state
+        .second_started
+        .expect("next turn did not start")
+        .duration_since(state.started.unwrap());
+    assert!(
+        elapsed >= LIMIT + Duration::from_secs(1),
+        "started after {elapsed:?}"
+    );
+    assert_eq!(
+        state.second_result.as_ref().unwrap()["outcome"],
+        "completed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unconfirmed_exit_refuses_the_next_writer() -> Result<()> {
+    let hub = Shared::default();
+    {
+        let mut state = hub.lock().unwrap();
+        state.offer = Some(offer("one", "crash"));
+        state.next = Some(offer("two", "ok"));
+    }
+    launch(&hub, "interrupted").await?;
+    let state = hub.lock().unwrap();
+    assert_eq!(state.done.len(), 1);
+    assert_eq!(state.done[0].0["outcome"], "failed");
+    assert!(state.second_started.is_none());
+    assert_eq!(
+        state.second_result.as_ref().unwrap()["outcome"],
+        "interrupted"
+    );
+    assert!(
+        state
+            .second_events
+            .iter()
+            .any(|row| row["kind"] == "diagnostic"
+                && row["payload"]["text"]
+                    == "Previous provider exit unconfirmed. No replacement started.")
+    );
     Ok(())
 }

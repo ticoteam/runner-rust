@@ -427,6 +427,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// A plan change can rotate the working home while retaining the same
+    /// conversation. Its previous writer still belongs to this slot.
+    pub(crate) fn writer_lane(&self) -> &str {
+        self.slot.as_deref().unwrap_or(&self.key)
+    }
+
     pub fn native_goal(&self) -> Option<&str> {
         self.previous.prompt.native_goal.as_deref()
     }
@@ -1122,6 +1128,31 @@ pub fn prune(store: &Store) -> Result<()> {
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
+
+    #[test]
+    fn claude_plan_changes_rotate_home_but_keep_the_writer_lane() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        let mut prior = None;
+        for (id, payer) in [("seed", "a"), ("switch", "b"), ("again", "a")] {
+            let turn = json!({"id":id,"bot":"ops","lane":"main","conversation":{"id":"room"},
+                "message":{"id":id},"subscriptions":[{"runtime":"claude","id":payer,"revision":1}],
+                "config":{"runtime":"claude","model":"fixture"}});
+            let mut settings = turn["config"].clone();
+            settings["subscription"] = json!(payer);
+            settings["source"] = json!("subscription");
+            let mut plan = Plan::open(&store, &turn, &mut settings, false)?;
+            if let Some((lane, home)) = prior {
+                assert_eq!(plan.writer_lane(), lane);
+                assert_ne!(plan.key, home);
+                assert_eq!(settings["thread_id"], "thread");
+            }
+            prior = Some((plan.writer_lane().to_owned(), plan.key.clone()));
+            plan.stage(Some("thread"), "completed", &Value::Null)?;
+            settle(&store, id, true)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_rejected_drain_cannot_commit_a_new_goal_receipt_or_cursor() -> Result<()> {

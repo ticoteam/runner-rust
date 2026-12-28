@@ -1445,6 +1445,7 @@ impl Engine {
                 && !space.disposable()
                 && relay.environment().is_empty();
             let key = plan.key.clone();
+            let writer_lane = plan.writer_lane().to_owned();
             flight::mark(&self.store, id, "harness_started");
             let staged = skills.stage().await;
             let skill_dir = staged.as_ref().map(|s| s.directory().to_owned());
@@ -1469,12 +1470,12 @@ impl Engine {
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
             let codex = runtime == "codex";
             if !keep {
-                self.keeper.lock().unwrap().discard(&key);
+                self.keeper.lock().unwrap().discard(&writer_lane);
             }
             let acquired = tokio::select! {
                 biased;
                 _ = control.wait_for(|state| *state != Control::Run) => None,
-                result = tokio::time::timeout(Duration::from_secs(6), Keeper::acquire(&self.keeper, &key, !codex)) => Some(result),
+                result = tokio::time::timeout(Duration::from_secs(6), Keeper::acquire(&self.keeper, &writer_lane, !codex)) => Some(result),
             };
             let candidate = match acquired {
                 Some(Ok(Ok(child))) => child,
@@ -2065,9 +2066,11 @@ impl Engine {
                 }
                 worker.capture = None;
                 worker.last_attempt = id.to_owned();
-                parked = Some((key, worker));
+                parked = Some((writer_lane, worker));
             } else if codex {
-                let diagnostic = worker.retire(self.codex_reaper, &self.keeper, &key).await;
+                let diagnostic = worker
+                    .retire(self.codex_reaper, &self.keeper, &writer_lane)
+                    .await;
                 if !lost
                     && *control.borrow() != Control::Lost
                     && let Some(row) = diagnostic
@@ -2075,7 +2078,7 @@ impl Engine {
                     stream.append("diagnostic", row).await?;
                 }
             } else {
-                self.keeper.lock().unwrap().retire(&key, worker);
+                self.keeper.lock().unwrap().retire(&writer_lane, worker);
             }
             if lost
                 || !held::may_move(attempt, &report, source_continuation.is_some())

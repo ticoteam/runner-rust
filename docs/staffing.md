@@ -73,8 +73,10 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 206 | Replacement wait tests | 20:18:28 | 20:20:06 | 99 |
 | 207 | Prune wait tests | 20:18:28 | 20:19:58 | 90 |
 | 208 | Keeper integration review | 20:18:28 | 20:19:51 | 83 |
+| 209 | Managed cleanup tests | 20:24:58 | 20:25:59 | 62 |
+| 210 | Writer identity review | 20:24:58 | 20:25:45 | 47 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 208 there were 69 Opus assignments. The 65 with both timestamps sum to 17,704 worker seconds (about 4.92 worker hours) across 10,371 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Through assignment 210 there were 71 Opus assignments. The 67 with both timestamps sum to 17,813 worker seconds (about 4.95 worker hours) across 10,724 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
 The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Assignments 193–196 returned inline reviews without a separate completion receipt. I could retrieve only the opening portion of each response. From 197 on I supplied excerpts and allowed the handoff alone. I integrated the resulting changes myself. Testing is centralized and reported separately.
 
