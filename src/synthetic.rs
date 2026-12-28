@@ -31,8 +31,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
             ))?,
             (_, "initialized") => (),
-            ("codex", "thread/start" | "thread/resume") => {
-                if let Some(old) = p["threadId"].as_str() {
+            ("codex", "thread/start" | "thread/resume" | "thread/fork") => {
+                if method == "thread/fork" {
+                    thread = Uuid::new_v4().to_string();
+                } else if let Some(old) = p["threadId"].as_str() {
                     thread = old.into();
                 }
                 send(answer(json!({"thread":{"id":thread}})))?;

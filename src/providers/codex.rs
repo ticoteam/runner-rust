@@ -90,6 +90,9 @@ impl Adapter {
             params["threadId"] = json!(saved);
             params["excludeTurns"] = json!(true);
             self.request("thread/resume", params);
+        } else if let Some(parent) = self.settings["fork_from"].as_str() {
+            params["threadId"] = json!(parent);
+            self.request("thread/fork", params);
         } else {
             self.request("thread/start", params);
         }
@@ -199,8 +202,15 @@ impl Adapter {
                 }
             }
             "thread/unarchive" | "skills/extraRoots/set" => self.codex_open(),
-            "thread/start" | "thread/resume" => {
+            "thread/start" | "thread/resume" | "thread/fork" => {
                 if let Some(tid) = result["thread"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    if (method == "thread/fork" && self.settings["fork_from"] == tid)
+                        || (self.settings["require_existing_session"] == true
+                            && self.thread_id() != Some(tid))
+                    {
+                        self.fail(failure("Codex returned an unexpected thread"));
+                        return;
+                    }
                     self.thread = Some(tid.to_owned());
                     self.connected = true;
                     self.codex_prompt();

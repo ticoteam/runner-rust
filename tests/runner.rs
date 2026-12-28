@@ -36,6 +36,10 @@ struct Data {
     lose_claim: bool,
     fail_completion: bool,
     release: bool,
+    paused: bool,
+    start_keys: Vec<String>,
+    compute: bool,
+    job_receipts: Vec<Value>,
 }
 type Shared = Arc<Mutex<Data>>;
 struct Fixture {
@@ -70,7 +74,14 @@ async fn route(
             if hub.legacy && body["readiness"]["isolated"].is_boolean() {
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
-            json!({"start_places":!hub.legacy})
+            let mut reply = json!({"start_places":!hub.legacy});
+            if hub.paused {
+                reply["turns_at_once"] = json!(0);
+            }
+            if hub.compute {
+                reply["compute_jobs"] = json!([{"id":"worker","assigned_at":"a1","stop":false}]);
+            }
+            reply
         }
         ["jobs", "claim"] => {
             hub.claims.push((k.clone(), body.clone()));
@@ -106,10 +117,17 @@ async fn route(
             json!({"reserved":true})
         }
         ["attempts", id, "started"] => {
+            hub.start_keys.push(k.clone());
+            if *id == "wait" && k == "started:wait" {
+                return bad(StatusCode::CONFLICT, "start_wait");
+            }
             hub.starts.push(id.to_string());
             json!({"started":true})
         }
         ["attempts", id, "events"] => {
+            if *id == "lost_upload" {
+                return bad(StatusCode::CONFLICT, "stale_lease");
+            }
             let rows = hub.events.entry(id.to_string()).or_default();
             for row in body["events"].as_array().unwrap() {
                 let seq = row["seq"].as_u64().unwrap() as usize;
@@ -187,6 +205,12 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr()?);
         let app = Router::new()
             .route("/api/v2/{*path}", post(route))
+            .route("/api/v2/runners/compute/worker",get(||async{
+                Json(json!({"id":"worker","assigned_at":"a1","command":"echo completed","memory_gb":1.0,"hours":1.0,"files_base64":""}))
+            }).post(|State(shared):State<Shared>,Json(body):Json<Value>|async move{
+                shared.lock().unwrap().job_receipts.push(body);
+                Json(json!({"stop":false}))
+            }))
             .route(
                 "/api/v2/runners/assignments",
                 get(|| async { Json(json!([{"bot":"ops","config":{"runtime":"codex"}}])) }),
@@ -398,14 +422,14 @@ async fn operator_commands_only_use_synthetic_state() -> Result<()> {
     for args in [
         "doctor",
         "status",
-        "adopt --bot ops",
+        "adopt --bot ops --json",
         "screen on",
         "screen status",
         "screen off",
         "profile add one",
         "profile login one codex",
         "profile list",
-        "flight summary --since 90s",
+        "flight summary --since 90s --json",
     ] {
         let out = f.command().args(args.split_whitespace()).output().await?;
         assert!(out.status.success(), "command failed: {args}");
@@ -427,5 +451,88 @@ async fn operator_commands_only_use_synthetic_state() -> Result<()> {
                 .success()
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_hub_never_claims_but_runs_assigned_compute() -> Result<()> {
+    let f = Fixture::new(vec![attempt("deferred", "codex", "ok")]).await?;
+    {
+        let mut h = f.hub.lock().unwrap();
+        h.paused = true;
+        h.compute = true;
+    }
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert!(h.claims.is_empty());
+    assert_eq!(h.job_receipts.first().unwrap()["starting"], true);
+    let result = h.job_receipts.last().unwrap();
+    assert_eq!(result["assigned_at"], "a1");
+    assert_eq!(result["exit_code"], 0);
+    assert!(result["log"].as_str().unwrap().contains("completed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_start_reservation_gets_a_new_idempotency_key() -> Result<()> {
+    let f = Fixture::new(vec![attempt("wait", "pi", "ok")]).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.start_keys, ["started:wait", "started:wait:1"]);
+    assert_eq!(h.starts, ["wait"]);
+    assert_eq!(h.saved["complete:wait"]["outcome"], "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_upload_stops_a_silent_provider_and_survives_restart() -> Result<()> {
+    let f = Fixture::new(vec![attempt("lost_upload", "codex", "hang")]).await?;
+    f.run(true).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.starts, ["lost_upload"]);
+    assert!(h.saved.is_empty());
+    assert!(
+        f.root
+            .path()
+            .join("runner-state/delivery/lost_upload.lost")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hard_kill_mid_turn_preserves_committed_prefix() -> Result<()> {
+    let f = Fixture::new(vec![attempt("killed", "codex", "hang")]).await?;
+    let mut runner = f.command().arg("run").spawn()?;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if f.hub.lock().unwrap().events.contains_key("killed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    runner.kill().await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.starts, ["killed"]);
+    assert_eq!(h.saved["complete:killed"]["outcome"], "interrupted");
+    assert!(h.saved["complete:killed"]["last_seq"].as_u64().unwrap() >= 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_deadline_and_quota_fallback_complete_independently() -> Result<()> {
+    let mut limited = attempt("limited", "codex", "limit");
+    limited["config"]["fallback"] = json!({"runtime":"claude","model":"fixture"});
+    let mut timed = attempt("expired", "pi", "hang");
+    timed["config"]["max_run_minutes"] = json!(0.005);
+    let f = Fixture::new(vec![limited, timed]).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.saved["complete:limited"]["outcome"], "completed");
+    assert_eq!(h.saved["complete:expired"]["outcome"], "interrupted");
     Ok(())
 }

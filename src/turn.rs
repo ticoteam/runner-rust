@@ -1,10 +1,11 @@
 use crate::{
     accounts::{Accounts, Lease},
+    continuity,
     delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
     hub::{Ack, Hub, Place, Refusal, Renewal, segment},
     integrations::Integrations,
     lifecycle::{Keeper, Phase},
-    providers::{Adapter, Effect, choices, history},
+    providers::{Adapter, Effect, choices},
     state::{self, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -150,9 +151,9 @@ struct Report {
     undelivered: Vec<(String, String)>,
 }
 impl Report {
-    fn completion(self, session: &str) -> Value {
+    fn completion(self, session: Value) -> Value {
         let mut body = json!({"outcome":self.outcome,"text":if self.text.is_empty(){self.partial}else{self.text},
-            "session":{"kind":session,"why":if session=="new"{"first"}else{"continuity"}}});
+            "session":session});
         if self.error.is_string() {
             body["error"] = self.error;
         }
@@ -245,9 +246,11 @@ impl Engine {
             }
             Err(e) => return Err(e),
         }
+        continuity::settle(&self.store, id, true)?;
         self.store.finish(id)
     }
     pub async fn recover(&self) -> Result<()> {
+        continuity::prune(&self.store)?;
         let legacy = crate::delivery::compat::import_fixture(&self.store.0)?;
         self.delivery
             .recover(&self.store.0, self.publisher())
@@ -279,6 +282,7 @@ impl Engine {
             match self.delivery.start(&self.store.0, id, self.publisher()) {
                 Ok(stream) => body["last_seq"] = json!(stream.finish().await?),
                 Err(err) if err.is::<LeaseLost>() => {
+                    continuity::settle(&self.store, id, false)?;
                     self.store.finish(id)?;
                     continue;
                 }
@@ -286,6 +290,7 @@ impl Engine {
             }
             if let Err(e) = self.complete(id, &body).await {
                 if e.is::<LeaseLost>() {
+                    continuity::settle(&self.store, id, false)?;
                     self.store.finish(id)?;
                 } else {
                     return Err(e);
@@ -296,11 +301,12 @@ impl Engine {
     }
     pub async fn run(
         &self,
-        attempt: Value,
+        mut attempt: Value,
         control: watch::Sender<Control>,
         wake: Arc<Notify>,
         places: bool,
     ) -> Result<()> {
+        continuity::apply_source(&mut attempt)?;
         let id = segment(attempt["id"].as_str().context("missing attempt id")?)?;
         if self.store.done(id)?.exists() {
             return Ok(());
@@ -311,13 +317,14 @@ impl Engine {
             json!({"outcome":"interrupted","text":"","error":"runner restarted during turn"});
         state::write(&self.store.pending(id)?, &body)?;
         let mut lost = control.subscribe();
-        let renew = tokio::spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
+        let mut supervisors = tokio::task::JoinSet::new();
+        supervisors.spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
         let interrupted = control.clone();
         let minutes = attempt["config"]["max_run_minutes"]
             .as_f64()
             .filter(|v| *v > 0.)
             .unwrap_or(1440.);
-        let deadline = tokio::spawn(async move {
+        supervisors.spawn(async move {
             sleep(Duration::from_secs_f64((minutes * 60.).min(86400.0 * 365.))).await;
             interrupted.send_if_modified(|v| {
                 if *v == Control::Run {
@@ -333,18 +340,41 @@ impl Engine {
             _=lost.wait_for(|v|*v==Control::Lost)=>Err(LeaseLost.into()),
             result=self.execute(id,&attempt,control.clone(),wake,places)=>result,
         };
-        renew.abort();
-        deadline.abort();
+        supervisors.shutdown().await;
         if result.as_ref().err().is_some_and(|e| {
             e.is::<LeaseLost>() || e.downcast_ref::<Refusal>().is_some_and(Refusal::lost)
         }) {
             self.delivery.retire(&self.store.0, id)?;
+            continuity::settle(&self.store, id, false)?;
             self.store.finish(id)?;
             return Ok(());
         }
         self.store.flight("runner.turn",json!({"attempt":id,"bot":attempt["bot"],"runtime":attempt["config"]["runtime"],
             "total_ms":start.elapsed().as_millis(),"outcome":if result.is_ok(){"reported"}else{"pending"}}))?;
         result
+    }
+
+    async fn reserve(&self, id: &str, control: &mut watch::Receiver<Control>) -> Result<bool> {
+        loop {
+            if *control.borrow() != Control::Run {
+                return Ok(false);
+            }
+            let grant: Place = serde_json::from_value(
+                self.hub
+                    .post(&format!("attempts/{id}/start-place"), &json!({}), "")
+                    .await?,
+            )?;
+            if grant.stop == Some(true) {
+                return Ok(false);
+            }
+            if grant.reserved {
+                return Ok(true);
+            }
+            tokio::select! {
+                _=control.changed()=>return Ok(false),
+                _=sleep(Duration::from_millis(250))=>(),
+            }
+        }
     }
 
     async fn start(
@@ -360,19 +390,8 @@ impl Engine {
                     _=control.wait_for(|v|*v!=Control::Run)=>return Ok(false),
                     _=sleep(Duration::from_secs(1 << (pass-1)))=>(),
                 }
-                while managed {
-                    let grant: Place = serde_json::from_value(
-                        self.hub
-                            .post(&format!("attempts/{id}/start-place"), &json!({}), "")
-                            .await?,
-                    )?;
-                    if grant.stop == Some(true) || *control.borrow() != Control::Run {
-                        return Ok(false);
-                    }
-                    if grant.reserved {
-                        break;
-                    }
-                    sleep(Duration::from_millis(250)).await;
+                if managed && !self.reserve(id, control).await? {
+                    return Ok(false);
                 }
             }
             if *control.borrow() != Control::Run {
@@ -418,23 +437,10 @@ impl Engine {
                 .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
                 .await;
         };
-        if places && attempt["start_reserved"] != true {
-            loop {
-                let answer: Place = serde_json::from_value(
-                    self.hub
-                        .post(&format!("attempts/{id}/start-place"), &json!({}), "")
-                        .await?,
-                )?;
-                if answer.stop == Some(true) || *control.borrow() != Control::Run {
-                    return self
-                        .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
-                        .await;
-                }
-                if answer.reserved {
-                    break;
-                }
-                sleep(Duration::from_millis(250)).await;
-            }
+        if places && attempt["start_reserved"] != true && !self.reserve(id, &mut control).await? {
+            return self
+                .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
+                .await;
         }
         let publisher = self.publisher();
         let stream = self.delivery.start(&self.store.0, id, move |upload| {
@@ -449,21 +455,26 @@ impl Engine {
             }
         })?;
         let mut parked = None;
-        let mut confirmed = None;
-        let mut options = choices(&attempt["config"]).into_iter().peekable();
+        let mut source_continuation = None;
+        let mut options = choices(&attempt["config"])
+            .into_iter()
+            .enumerate()
+            .peekable();
         let mut report = Report {
             outcome: "failed",
             error: json!("no available provider"),
             ..Default::default()
         };
-        let mut session = "new";
-        let fresh = attempt["fresh_session"] == true;
+        let mut session = json!({"kind":"new","why":"first"});
         let mut first = true;
-        while let Some(mut settings) = options.next() {
+        while let Some((index, mut settings)) = options.next() {
             let account = match self.accounts.choose(attempt, &settings) {
                 Ok(selected) => selected,
                 Err(err) => {
                     report.error = json!(err.to_string());
+                    if !attempt["continue_thread"].is_null() {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -471,32 +482,46 @@ impl Engine {
             settings["source"] = json!(account.source);
             settings["subscription"] = json!(account.subscription);
             let relay = self.integrations.start_turn(id, &settings).await?;
-            let keep = !fresh && relay.environment().is_empty();
-            let key = state::session(attempt, &settings);
+            let mut plan =
+                match continuity::Plan::open(&self.store, attempt, &mut settings, index > 0) {
+                    Ok(value) => value,
+                    Err(err) if err.is::<continuity::LostThread>() => {
+                        if !self
+                            .start(
+                                id,
+                                &json!({"thread_id":attempt["continue_thread"]}),
+                                places,
+                                &mut control,
+                            )
+                            .await?
+                        {
+                            report.outcome = "interrupted";
+                        }
+                        report.error = json!("continuation thread unavailable");
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
+            let keep = plan.keep && relay.environment().is_empty();
+            let key = plan.key.clone();
             if let Ok(Some(dir)) =
                 crate::services::prepare_skills(&self.store.0, &self.hub, attempt).await
             {
                 settings["skill_roots"] = json!([dir]);
             }
-            let path = self.store.0.join("threads").join(format!("{key}.json"));
             let folder = self.store.0.join("work").join(&key);
             ensure!(!folder.is_symlink());
             std::fs::create_dir_all(&folder)?;
-            if !fresh && path.exists() {
-                settings["thread_id"] = state::read(&path)?;
-                session = "resumed";
-            } else {
-                session = "new";
-            }
             let mut warm = if keep {
                 self.keeper.lock().unwrap().take(&key)
             } else {
                 None
             };
+            let mut reused = false;
             let mut worker = if let Some(w) = warm.as_mut()
                 && w.child.try_wait()?.is_none()
             {
-                session = "kept";
+                reused = true;
                 warm.take().unwrap()
             } else {
                 Worker::launch(&folder, &settings, &relay)?
@@ -511,19 +536,7 @@ impl Engine {
                 }
                 stream.append("status", json!({"waiting":""})).await?;
             }
-            let prompt = attempt["message"]["body"]
-                .as_str()
-                .or_else(|| attempt["prompt"].as_str())
-                .unwrap_or("");
-            let prompt = if first && session != "new" {
-                prompt.to_owned()
-            } else {
-                format!(
-                    "{}{}",
-                    history(attempt, 8192),
-                    crate::services::prompt(attempt)
-                )
-            };
+            let prompt = plan.prompt(attempt);
             let prompt =
                 if let Some(goal) = crate::services::task_goal(&self.store.0, &key, attempt)? {
                     format!("{prompt}\n{goal}")
@@ -554,11 +567,15 @@ impl Engine {
                     .await?;
             }
             report.account.take();
-            if !fresh
-                && worker.adapter.confirmed()
-                && let Some(thread) = worker.adapter.thread_id()
-            {
-                confirmed = Some((path, thread.to_owned()));
+            let thread = worker
+                .adapter
+                .thread_id()
+                .filter(|_| worker.adapter.confirmed());
+            plan.stage(thread, report.outcome, &report.error)?;
+            session = plan.session(reused);
+            let has_text = !report.text.is_empty() || !report.partial.is_empty();
+            if report.limit && (report.used_tool || has_text) {
+                source_continuation = plan.source(thread);
             }
             if keep
                 && report.outcome == "completed"
@@ -568,7 +585,9 @@ impl Engine {
                 worker.last_attempt = id.to_owned();
                 parked = Some((key, worker));
             }
-            if !report.limit || report.used_tool || options.peek().is_none() {
+            if !continuity::may_fallback(attempt, report.limit, report.used_tool, has_text)
+                || options.peek().is_none()
+            {
                 break;
             }
             stream
@@ -580,16 +599,14 @@ impl Engine {
             first = false;
         }
         let mut body = report.completion(session);
+        if let Some(source) = source_continuation {
+            body["source_continuation"] = source;
+        }
         let pending = self.store.pending(id)?;
         state::write(&pending, &body)?;
         body["last_seq"] = json!(stream.finish().await?);
         state::write(&pending, &body)?;
         self.complete(id, &body).await?;
-        if let Some((path, thread)) = confirmed
-            && *control.borrow() != Control::Lost
-        {
-            state::write(&path, &thread)?;
-        }
         if let Some((key, worker)) = parked {
             let result = self.keeper.lock().unwrap().park(
                 &key,

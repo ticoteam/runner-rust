@@ -1,15 +1,25 @@
 //! Development control surface. Never discover existing installations.
+mod diagnostics;
+
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use runner_rust::{
-    hub::Hub,
+    hub::{Hub, Refusal, segment},
     jobs::Jobs,
-    services,
-    state::{self, Config},
+    state::Config,
     supervisor, synthetic,
 };
-use serde_json::json;
-use std::{path::PathBuf, process::ExitCode};
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, Read},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+const BUILD_ID: &str = match option_env!("BUILD_REVISION") {
+    Some(revision) => revision,
+    None => "development",
+};
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +61,9 @@ enum Action {
         team: Option<String>,
         #[arg(long)]
         bot: Vec<String>,
+        /// Print the assigned names as JSON.
+        #[arg(long)]
+        json: bool,
     },
     Profile {
         #[command(subcommand)]
@@ -61,6 +74,7 @@ enum Action {
         action: Flight,
     },
     Screen {
+        #[command(subcommand)]
         action: Screen,
     },
     GitCredential {
@@ -95,9 +109,12 @@ enum Flight {
         since: String,
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Print recent records as JSON, sorted by elapsed time.
+        #[arg(long)]
+        json: bool,
     },
 }
-#[derive(ValueEnum, Clone, Copy)]
+#[derive(Subcommand, Clone, Copy)]
 enum Screen {
     On,
     Off,
@@ -124,9 +141,22 @@ enum Tree {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().collect();
+    if args
+        .first()
+        .and_then(|s| Path::new(s).file_stem())
+        .is_some_and(|name| name == "gh")
+    {
+        return match gh(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("tico-runner: no matching synthetic gh fixture");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = match args.get(1).map(String::as_str) {
         Some("--build-id") => {
-            println!("{}", option_env!("BUILD_REVISION").unwrap_or("development"));
+            println!("{BUILD_ID}");
             Ok(true)
         }
         Some("--release") => {
@@ -136,20 +166,42 @@ fn main() -> ExitCode {
         Some("__synthetic") if args.len() >= 4 => {
             synthetic::child(&args[2], &args[3]).map(|()| true)
         }
-        _ => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(anyhow::Error::from)
-            .and_then(|rt| rt.block_on(dispatch(Cli::parse()))),
+        _ => execute(Cli::parse()),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("tico-runner: {e}");
-            ExitCode::from(2)
+            if e.is::<Refusal>() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::from(2)
+            }
         }
     }
+}
+
+fn execute(cli: Cli) -> Result<bool> {
+    if let Action::GitCredential {
+        socket,
+        bot,
+        action,
+    } = &cli.command
+    {
+        if action.as_deref().is_none_or(|a| a == "get")
+            && let Some(path) = cli.config.as_deref()
+        {
+            git_get(path, socket.as_deref(), bot.as_deref())?;
+        }
+        return Ok(true);
+    }
+    let mut runtime = if matches!(cli.command, Action::Run { .. }) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    runtime.enable_all().build()?.block_on(dispatch(cli))
 }
 
 async fn signal() {
@@ -165,15 +217,16 @@ async fn signal() {
 async fn dispatch(cli: Cli) -> Result<bool> {
     match &cli.command {
         Action::Enroll { .. } => bail!("enrollment disabled in the development runner"),
-        Action::GitCredential { .. } => return Ok(true),
         Action::Flight {
-            action:
-                Flight::Summary {
-                    since,
-                    dir: Some(dir),
-                },
+            action: Flight::Summary { since, dir, json },
         } => {
-            println!("{}", state::summary(dir, since)?);
+            let dir = match dir {
+                Some(dir) => dir.clone(),
+                None => Config::open(cli.config.as_deref().context("supply --config or --dir")?)?
+                    .root()
+                    .join("runner-state"),
+            };
+            diagnostics::flight(&dir, since, *json)?;
             return Ok(true);
         }
         _ => (),
@@ -191,57 +244,36 @@ async fn dispatch(cli: Cli) -> Result<bool> {
             return Ok(true);
         }
         Action::Doctor => {
-            let mut state = services::readiness(&hub.get("runners/assignments").await?);
-            let accounts = runner_rust::accounts::Accounts::new(&cfg)?;
-            state["runtimes"] = accounts.readiness();
-            success = state["bots"]
-                .as_object()
-                .context("invalid readiness")?
-                .values()
-                .all(|row| row["ready"] == true);
-            json!({"readiness":state})
+            let (report, ready) = diagnostics::doctor(&cfg, &hub).await?;
+            success = ready;
+            report
         }
-        Action::Status => {
-            json!({"assignments":hub.get("runners/assignments").await?,"eligible":hub.get("runners/eligible").await?})
-        }
-        Action::Adopt { team, bot } => {
-            let rows = hub.get("runners/eligible").await?;
-            let mut assigned = vec![];
-            for row in rows.as_array().context("expected eligible bots")? {
-                let name = row["bot"].as_str().context("missing bot name")?;
-                if team.as_deref().is_some_and(|v| row["team"] != v)
-                    || !bot.is_empty() && !bot.iter().any(|v| v == name)
-                {
-                    continue;
+        Action::Status => json!({
+            "runner_id":diagnostics::runner_id(&cfg)?,
+            "assignments":hub.get("runners/assignments").await?,
+            "eligible":hub.get("runners/eligible").await?
+        }),
+        Action::Adopt { team, bot, json } => {
+            let assigned = diagnostics::adopt(&cfg, &hub, team.as_deref(), &bot).await?;
+            if !json {
+                for name in assigned {
+                    println!("Assigned {name} to this machine");
                 }
-                ensure!(row["generation"].is_u64(), "missing assignment generation");
-                hub.post(
-                    "runners/adopt",
-                    &json!({"bot":name,"expected_generation":row["generation"]}),
-                    "",
-                )
-                .await?;
-                assigned.push(name);
+                return Ok(true);
             }
             json!({"assigned":assigned})
         }
-        Action::Profile { action } => {
-            match action {
-                Profile::Add {
-                    name,
-                    share_operator,
-                } => cfg.add(&name, share_operator)?,
-                Profile::Login { name, runtime } => cfg.login(&name, &runtime)?,
-                Profile::List => (),
-            }
-            json!({"profiles":cfg.profiles,"default_profile":cfg.default_profile,"synthetic":true})
-        }
+        Action::Profile { action } => profile(&mut cfg, action)?,
         Action::Screen { action } => {
             if !matches!(action, Screen::Status) {
                 cfg.screen = matches!(action, Screen::On);
                 cfg.save()?;
             }
-            json!({"screen":if cfg.screen{"on"}else{"off"},"set_by":"runner.json","synthetic":true})
+            let mut report = json!({"screen":if cfg.screen{"on"}else{"off"},"set_by":"runner config","synthetic":true});
+            if cfg.screen {
+                report["available"] = json!(true);
+            }
+            report
         }
         Action::Worktree { action } => {
             let (op, repo, path, task) = match action {
@@ -270,11 +302,169 @@ async fn dispatch(cli: Cli) -> Result<bool> {
             }
             jobs.worktree(op, &row).await?
         }
-        Action::Flight {
-            action: Flight::Summary { since, .. },
-        } => state::summary(&cfg.store()?.0, &since)?,
-        Action::Enroll { .. } | Action::GitCredential { .. } => unreachable!(),
+        Action::Flight { .. } | Action::Enroll { .. } | Action::GitCredential { .. } => {
+            unreachable!()
+        }
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(success)
+}
+
+fn profile(cfg: &mut Config, action: Profile) -> Result<Value> {
+    let mut result = match action {
+        Profile::Add {
+            name,
+            share_operator,
+        } => {
+            cfg.add(&name, share_operator)?;
+            json!({"profile":name, "dir":format!("profiles/{name}"), "share_operator":share_operator})
+        }
+        Profile::Login { name, runtime } => {
+            ensure!(cfg.profiles.contains_key(&name), "unknown profile");
+            cfg.login(&name, &runtime)?;
+            json!({"profile":name, "runtime":runtime, "signed_in":true})
+        }
+        Profile::List => {
+            let mut profiles = serde_json::to_value(&cfg.profiles)?;
+            for name in cfg.profiles.keys() {
+                segment(name)?;
+                profiles[name]["dir"] = json!(format!("profiles/{name}"));
+            }
+            json!({"profiles":profiles})
+        }
+    };
+    result["default_profile"] = json!(cfg.default_profile.as_deref().unwrap_or_default());
+    result["synthetic"] = json!(true);
+    Ok(result)
+}
+
+// The helper reads an allowlist of fixture names. No Git configuration,
+// sockets, provider credentials or external commands participate.
+fn git_fixture(config: &Config) -> Result<&Value> {
+    let fixture = &config.integrations["git_helper"];
+    ensure!(
+        fixture["synthetic"] == true,
+        "missing synthetic Git fixture"
+    );
+    Ok(fixture)
+}
+
+fn repository(value: &str) -> Option<String> {
+    let path = value.trim().to_ascii_lowercase();
+    let path = [
+        "https://github.com/",
+        "git@github.com:",
+        "https://github.test/",
+    ]
+    .iter()
+    .find_map(|prefix| path.strip_prefix(prefix))
+    .unwrap_or(&path);
+    let mut parts = path.trim_matches('/').split('/');
+    let owner = segment(parts.next()?).ok()?;
+    let name = parts.next()?;
+    let name = segment(name.strip_suffix(".git").unwrap_or(name)).ok()?;
+    Some(format!("{owner}/{name}"))
+}
+
+fn allows(fixture: &Value, repo: &str) -> bool {
+    fixture["repositories"].as_array().is_some_and(|repos| {
+        repos
+            .iter()
+            .any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case(repo)))
+    })
+}
+
+fn git_get(path: &Path, socket: Option<&str>, bot: Option<&str>) -> Result<()> {
+    let config = Config::open(path)?;
+    let fixture = git_fixture(&config)?;
+    let mut input = io::stdin().lock().take(4097);
+    let mut line = String::new();
+    let mut fields = std::collections::BTreeMap::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        ensure!(input.limit() > 0, "oversized helper request");
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key @ ("host" | "protocol" | "path"), value)) = line.split_once('=') {
+            ensure!(
+                fields.insert(key.to_owned(), value.to_owned()).is_none(),
+                "duplicate helper field"
+            );
+        }
+    }
+    let field = |key: &str| fields.get(key).map(String::as_str);
+    if !matches!(field("host"), Some("github.test" | "github.com"))
+        || field("protocol").is_some_and(|p| p != "https")
+    {
+        return Ok(());
+    }
+    let requested = field("path").or_else(|| fixture["default_repo"].as_str());
+    if requested
+        .and_then(repository)
+        .is_some_and(|repo| allows(fixture, &repo))
+        && socket.is_none_or(|s| s == "synthetic")
+        && bot.is_none_or(|name| fixture["bot"] == name)
+    {
+        println!("username=x-access-token\npassword=synthetic-placeholder");
+    } else {
+        println!("quit=true");
+        eprintln!("tico-runner: repository unavailable in this synthetic fixture");
+    }
+    Ok(())
+}
+
+fn gh_repository(args: &[String], fallback: Option<&str>) -> Option<String> {
+    let mut values = args.iter().map(String::as_str);
+    let mut words = Vec::new();
+    while let Some(arg) = values.next() {
+        match arg {
+            "-R" | "--repo" => return repository(values.next()?),
+            "--body" | "-b" | "--title" | "-t" | "--body-file" | "-F" | "--field" | "-f"
+            | "--raw-field" | "--header" | "-H" | "--comment" | "--notes" | "-m" | "--message"
+            | "--jq" | "-q" | "--search" | "--template" => {
+                values.next()?;
+            }
+            _ => {
+                if let Some(value) = arg
+                    .strip_prefix("--repo=")
+                    .or_else(|| arg.strip_prefix("-R"))
+                {
+                    return repository(value);
+                }
+                if !arg.starts_with('-') {
+                    words.push(arg);
+                }
+            }
+        }
+    }
+    for word in &words {
+        if word.starts_with("https://github.com/") || word.starts_with("https://github.test/") {
+            return repository(word);
+        }
+        if let Some(repo) = word.trim_start_matches('/').strip_prefix("repos/") {
+            return repository(repo);
+        }
+    }
+    if let ["repo", "view" | "clone" | "fork", name, ..] = words.as_slice() {
+        return repository(name);
+    }
+    fallback.and_then(repository)
+}
+
+fn gh(args: &[String]) -> Result<()> {
+    let [flag, path, rest @ ..] = args else {
+        bail!("missing synthetic fixture");
+    };
+    ensure!(flag == "--config" && !rest.is_empty());
+    let cfg = Config::open(Path::new(path))?;
+    let fixture = git_fixture(&cfg)?;
+    let repo = gh_repository(rest, fixture["default_repo"].as_str()).context("no repository")?;
+    ensure!(allows(fixture, &repo));
+    println!("{}", json!({"synthetic":true, "repository":repo}));
+    Ok(())
 }

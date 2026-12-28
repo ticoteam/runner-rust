@@ -12,3 +12,4 @@ pub mod synthetic;
 pub mod turn;
 pub mod services;
 pub mod supervisor;
+pub mod continuity;
