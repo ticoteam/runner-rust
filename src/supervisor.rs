@@ -4,9 +4,9 @@ mod side;
 use crate::{
     delivery::notices::{self, Notice, Notices},
     drain::{Clock, Gate, Wake},
+    follow::Policy,
     hub::{Heartbeat, Hub, Listing, Refusal, segment},
     jobs::{Jobs, Probes, SideJobs, assignment_key},
-    lifecycle::{Follower, Update},
     placement::{self, Lane},
     services::{self, Services},
     state::Config,
@@ -75,8 +75,7 @@ struct Supervisor {
     turns: JoinSet<(String, Result<()>)>,
     assigned: BTreeSet<String>,
     background: JoinSet<(String, Result<()>)>,
-    update: Follower,
-    desired: String,
+    update: Policy,
     report_compute: bool,
     disk: Option<crate::disk_cleanup::DiskCleanup>,
     disk_details: bool,
@@ -192,7 +191,7 @@ impl Supervisor {
             psi_some10: pressure["psi_some10"].as_f64(),
         });
         let hub = &self.engine.hub;
-        if let Ok(answer) = hub.get("runners/desired").await {
+        if let Some(answer) = self.update.poll(hub).await? {
             let features = &answer["features"];
             *self.engine.usage_features.lock().unwrap() = crate::meter::Features {
                 usage_requests: features["usage_requests"] == true,
@@ -215,19 +214,6 @@ impl Supervisor {
                 features["load_snapshot"] == true,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            if let Some(version) = answer["version"]
-                .as_str()
-                .filter(|v| !v.is_empty() && v.len() <= 128 && *v != self.desired)
-            {
-                self.desired = version.to_owned();
-                let behind = version != "dev" && version != "0.5.4";
-                self.update.decide(self.update.observe(), behind);
-                if behind {
-                    self.clock.update(Instant::now());
-                } else {
-                    self.clock.cancel_update();
-                }
-            }
         }
         let refreshed = if let Ok(rows) = hub.get("runners/assignments").await {
             self.assignments = rows;
@@ -304,6 +290,11 @@ impl Supervisor {
         if self.report_compute {
             body["compute_running"] = work["compute_running"].clone();
         }
+        self.update.fields(&mut body);
+        let kept = self.engine.working();
+        if !kept.is_empty() {
+            body["kept_sessions"] = json!(kept);
+        }
         self.negotiation.prepare(&mut body);
         let offered = body["agent_instructions"]
             .as_object()
@@ -341,8 +332,10 @@ impl Supervisor {
             .diagnostics
             .set_enabled(heartbeat.performance == Some(true));
         self.engine.integrations.heartbeat(&heartbeat);
-        self.engine
-            .reap(heartbeat.end_kept.as_deref().unwrap_or_default());
+        self.send_more |= self
+            .engine
+            .reap(heartbeat.end_kept.as_deref().unwrap_or_default())
+            > 0;
         self.limit = heartbeat
             .turns_at_once
             .unwrap_or(self.config.capacity)
@@ -360,7 +353,7 @@ impl Supervisor {
         if let Some(list) = heartbeat.compute_jobs {
             self.jobs.reconcile(&json!(list))?;
             for row in list {
-                if self.closing || !self.assigned.insert(row.id.clone()) {
+                if self.closing || self.update.draining() || !self.assigned.insert(row.id.clone()) {
                     continue;
                 }
                 let jobs = self.jobs.clone();
@@ -396,6 +389,9 @@ impl Supervisor {
             }
         }
         for row in heartbeat.worktree_actions.unwrap_or_default() {
+            if self.closing || self.update.draining() {
+                break;
+            }
             if let Some(bot) = row["bot"].as_str()
                 && self.active.values().any(|turn| {
                     turn.lane
@@ -420,7 +416,7 @@ impl Supervisor {
                 .await?;
             }
         }
-        if !self.closing {
+        if !self.closing && !self.update.draining() {
             if self.refreshes.is_empty() {
                 self.refresh_due = false;
                 let accounts = self.engine.accounts.clone();
@@ -441,6 +437,17 @@ impl Supervisor {
             );
         }
         Ok(())
+    }
+
+    fn sync_drain(&mut self, now: Instant) {
+        if !self.closing {
+            if self.update.blocks_turns() {
+                self.clock.update(now);
+            } else {
+                self.clock.cancel_update();
+            }
+            self.jobs.close(self.update.draining());
+        }
     }
 
     async fn claim(&mut self) -> Result<bool> {
@@ -518,12 +525,18 @@ impl Supervisor {
         );
         tokio::pin!(shutdown);
         let mut heartbeat = Instant::now();
+        let mut prune = heartbeat;
         let mut next = heartbeat;
         let mut backoff = Duration::from_millis(250);
         let mut idle = false;
         let mut failure = None;
         loop {
             let now = Instant::now();
+            self.sync_drain(now);
+            if now >= prune {
+                self.engine.prune_kept();
+                prune = now + Duration::from_secs(15);
+            }
             self.engine.diagnostics.set_active(self.active.len());
             self.closing |= self.clock.burst_closed(now);
             let mut deadline: Option<Instant> = None;
@@ -557,27 +570,19 @@ impl Supervisor {
             }
             if once
                 && !self.send_more
+                && !self.update.draining()
                 && (idle || self.limit == 0)
                 && !busy
                 && !self.claims.pending()
             {
                 break;
             }
-            let allow = !self.closing && self.update.allow_claim(busy || self.claims.pending());
-            if self.update.state == Update::Updating {
-                let result = self
-                    .engine
-                    .hub
-                    .post("synthetic/update", &json!({"release":self.desired}), "")
-                    .await;
-                let accepted = result.is_ok_and(|v| v["accepted"] == true);
-                self.update.finished(accepted);
-                self.clock.cancel_update();
-                if accepted {
-                    self.closing = true;
-                    continue;
-                }
+            let allow = !self.closing && self.update.allow_claim(busy || self.claims.pending())?;
+            if !self.closing && self.update.launch(&self.engine.hub).await? {
+                self.closing = true;
+                continue;
             }
+            self.sync_drain(Instant::now());
             let capacity = self.claims.available(self.active.len(), self.limit);
             let ask = (allow && capacity && !idle) || self.claims.pending();
             tokio::select! {
@@ -647,11 +652,7 @@ impl Supervisor {
                         next=Instant::now();idle=false;
                     }
                     if hint.channels.iter().any(|c|*c!="claim"){heartbeat=Instant::now();}
-                    if let Some(release)=hint.data["release"].as_str().filter(|s|!s.is_empty() && *s!="dev" && *s!=self.desired){
-                        self.desired=release.into();
-                        self.update.decide(self.update.observe(),true);
-                        self.clock.update(Instant::now());
-                    }
+                    if let Some(release)=hint.data["release"].as_str(){self.update.hint(release)?;}
                     for active in self.active.values(){if hint.wakes_turn(&active.lane.bot){active.wake.notify_one();}}
                 },
             }
@@ -675,6 +676,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
     });
     let services = Services::new(&engine.store.0, engine.hub.clone())?.background_watchers();
     let side = SideJobs::new(&engine.store.0)?;
+    let update = Policy::new(&config)?;
     let mut runner = Supervisor {
         limit: config.capacity,
         config,
@@ -686,8 +688,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         assigned: BTreeSet::new(),
         turns: JoinSet::new(),
         background: JoinSet::new(),
-        update: Follower::default(),
-        desired: String::new(),
+        update,
         report_compute: false,
         disk: None,
         disk_details: false,

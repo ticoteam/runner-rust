@@ -1,6 +1,13 @@
 //! Ownership of idle children is transferred, never shared with a turn.
+mod output;
+
+pub use output::SessionOutput;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
+
+const IDLE: Duration = Duration::from_secs(120);
+const PIN_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -17,23 +24,29 @@ pub struct Ticket {
 struct Entry<T> {
     generation: u64,
     parked: Instant,
+    pinned: Option<Instant>,
     child: T,
 }
 pub struct Keeper<T> {
     serial: u64,
+    limit: usize,
     entries: HashMap<String, Entry<T>>,
 }
 
 impl<T> Default for Keeper<T> {
     fn default() -> Self {
-        Self {
-            serial: 0,
-            entries: HashMap::new(),
-        }
+        Self::with_capacity(8)
     }
 }
 
 impl<T> Keeper<T> {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            serial: 0,
+            limit: capacity.max(8),
+            entries: HashMap::new(),
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -54,6 +67,7 @@ impl<T> Keeper<T> {
             Entry {
                 generation,
                 parked: Instant::now(),
+                pinned: None,
                 child,
             },
         );
@@ -81,6 +95,101 @@ impl<T> Keeper<T> {
     pub fn reap(&mut self, ttl: Duration, keep: impl Fn(&T) -> bool) {
         self.entries
             .retain(|_, entry| entry.parked.elapsed() < ttl && keep(&entry.child));
+    }
+}
+
+/// The process owner provides nonblocking probes. The keeper performs no
+/// asynchronous work under its caller's lock.
+pub trait KeptSession {
+    fn last_attempt(&self) -> &str;
+    fn alive(&mut self) -> bool;
+    fn busy(&self) -> bool;
+    fn park_output(&mut self);
+    fn resume_output(&mut self);
+}
+
+impl<T: KeptSession> Entry<T> {
+    fn usable(&mut self, now: Instant) -> bool {
+        if !self.child.alive() {
+            return false;
+        }
+        if now.duration_since(self.parked) < IDLE {
+            return true;
+        }
+        // Refresh only when a check is due. Frequent heartbeats must never
+        // extend a quiet session or move the first pin forward.
+        if !self.child.busy() || now.duration_since(*self.pinned.get_or_insert(now)) >= PIN_LIMIT {
+            return false;
+        }
+        self.parked = now;
+        true
+    }
+}
+
+impl<T: KeptSession> Keeper<T> {
+    /// Park a finished provider, replacing an older generation for this lane.
+    pub fn keep(
+        &mut self,
+        lane: &str,
+        mut child: T,
+        phase: Phase,
+        lost: bool,
+    ) -> Result<Ticket, T> {
+        if lost || phase != Phase::Ended || !child.alive() {
+            return Err(child);
+        }
+        self.entries.remove(lane);
+        self.prune();
+        if self.entries.len() >= self.limit
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.parked, entry.generation))
+                .map(|(lane, _)| lane.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        child.park_output();
+        self.park(lane, child, phase, lost)
+    }
+
+    /// Check the deadline here too, including while heartbeat delivery stalls.
+    pub fn resume(&mut self, lane: &str) -> Option<T> {
+        let mut entry = self.entries.remove(lane)?;
+        if !entry.usable(Instant::now()) {
+            return None;
+        }
+        entry.child.resume_output();
+        Some(entry.child)
+    }
+
+    pub fn prune(&mut self) {
+        let now = Instant::now();
+        self.entries.retain(|_, entry| entry.usable(now));
+    }
+
+    pub fn working(&mut self) -> Vec<String> {
+        self.prune();
+        let mut ids: Vec<_> = self
+            .entries
+            .values()
+            .filter(|e| e.child.busy())
+            .map(|e| e.child.last_attempt())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A delayed reply names an attempt, never a lane or a provider thread.
+    pub fn end_kept(&mut self, attempts: &[String]) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            let id = entry.child.last_attempt();
+            id.is_empty() || !attempts.iter().any(|attempt| attempt == id)
+        });
+        before - self.entries.len()
     }
 }
 

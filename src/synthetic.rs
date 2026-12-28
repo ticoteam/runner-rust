@@ -137,6 +137,11 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
                 )?;
+                if case == "background" {
+                    send(
+                        json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":{"type":"commandExecution","id":"bg-task","command":"synthetic"}}}),
+                    )?;
+                }
             }
             ("codex", "turn/interrupt" | "turn/steer") => {
                 if method == "turn/steer" {

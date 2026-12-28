@@ -14,7 +14,7 @@ The top level sums served input, cached and output tokens across segments. The l
 
 ## Evidence
 
-The [reference tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs) map to [seven synthetic regressions](../tests/meter.rs). All outcomes are pending hosted verification. Run `cargo test --locked --test meter` on a trusted revision in the standard GitHub-hosted Ubuntu 24.04 workflow. The project ledger tracks CI outcomes.
+The [reference tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs) map to [seven synthetic regressions](../tests/meter.rs). All seven [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294). Run `cargo test --locked --test meter` on a trusted revision in the standard GitHub-hosted Ubuntu 24.04 workflow. The project ledger tracks CI outcomes.
 
 | Reference behavior | Independent test |
 |---|---|

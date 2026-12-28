@@ -4,6 +4,8 @@ This repository contains a development-only Rust implementation of the [pinned T
 
 Do not install, enroll, deploy or point this program at an existing Tico directory. It requires a configuration in a private temporary directory with `synthetic` set to true and an HTTP loopback address with an explicit unprivileged port. It launches its own fake providers. A synthetic update request ends at the test hub.
 
+The [CLI checks](docs/cli_parity.md) cover registration and diagnostics. The turn fixtures exercise [resident voice sessions](docs/voice_turns.md), [metering](docs/meter.md), [parked children](docs/kept_sessions.md) and [simulated updates](docs/follow.md).
+
 ## Follow a turn
 
 1. [The supervisor](src/supervisor.rs) advertises readiness, listens for events, negotiates server capabilities, and retries an unanswered claim with its original key and body. The [admission controller](src/admission.rs) separates reserved work from local execution capacity.

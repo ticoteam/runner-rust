@@ -6,11 +6,11 @@ This slice covers the call loop in the [pinned execution code](https://github.co
 
 | Behavior | Check | Outcome |
 | --- | --- | --- |
-| Only keeper claims with a live meeting call ID enter the loop. The run header precedes the final warm-up instruction. Codex gets a brevity instruction once. A matching notes stamp suppresses redundant context. | `only_keeper_primes_and_header_precedes_the_last_instruction` | Pending hosted run |
-| Targeted wake notification, unrelated call isolation and cleanup when the registration drops | `voice_notice_is_scoped_and_unregisters_on_drop` | Pending hosted run |
-| Real runner subprocess and line-oriented Codex and Claude child processes, one attempt start, private primer, busy and ready reads with unique keys, repeated question suppression, ordered deltas, reply timing, cancellation followed by a replacement, closure during speech and acknowledged final sequence | `resident_codex_and_claude_replace_questions_and_close_mid_reply` | Pending hosted run |
-| A missing grant or unsupported host prevents starting. A stale lease on the input endpoint prevents completion. | `voice_requires_a_subscription_and_lease_loss_fences_completion` | Pending hosted run |
-| Subsequent voice deltas bypass adaptive delay. Ordinary follow-up text keeps its deadline. | `later_voice_deltas_do_not_wait_for_the_adaptive_window` | Pending hosted run |
+| Only keeper claims with a live meeting call ID enter the loop. The run header precedes the final warm-up instruction. Codex gets a brevity instruction once. A matching notes stamp suppresses redundant context. | `only_keeper_primes_and_header_precedes_the_last_instruction` | [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294) |
+| Targeted wake notification, unrelated call isolation and cleanup when the registration drops | `voice_notice_is_scoped_and_unregisters_on_drop` | [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294) |
+| Real runner subprocess and line-oriented Codex and Claude child processes, one attempt start, private primer, busy and ready reads with unique keys, repeated question suppression, ordered deltas, reply timing, cancellation followed by a replacement, closure during speech and acknowledged final sequence | `resident_codex_and_claude_replace_questions_and_close_mid_reply` | [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294) |
+| A missing grant or unsupported host prevents starting. A stale lease on the input endpoint prevents completion. | `voice_requires_a_subscription_and_lease_loss_fences_completion` | [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294) |
+| Subsequent voice deltas bypass adaptive delay. Ordinary follow-up text keeps its deadline. | `later_voice_deltas_do_not_wait_for_the_adaptive_window` | [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294) |
 
 For reproduction on a trusted GitHub-hosted worker, run `cargo test --locked --test voice_turns`, `cargo test --locked --lib turn::voice` and `cargo test --locked --lib later_voice_deltas`. Existing integration and delivery notice tests cover relay registration, reset wakeups, transcript overlap and closed calls. Their results remain separate from the subprocess tests.
 

@@ -37,6 +37,8 @@ struct Data {
     lose_claim: bool,
     fail_completion: bool,
     release: bool,
+    check_background: bool,
+    ended_background: bool,
     desired: Value,
     performance: bool,
     start_bodies: Vec<Value>,
@@ -95,6 +97,16 @@ async fn route(
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
             let mut reply = json!({"start_places":!hub.legacy,"performance":hub.performance});
+            if hub.check_background {
+                if body.get("kept_sessions").is_some() {
+                    assert_eq!(body["kept_sessions"], json!(["background"]));
+                    assert!(!hub.ended_background);
+                    reply["end_kept"] = json!(["background"]);
+                    hub.ended_background = true;
+                } else if hub.ended_background {
+                    reply["restart"] = json!(true);
+                }
+            }
             if hub.burst {
                 reply["burst_lease"] =
                     json!({"confirmed_at_ms":1,"run_seconds":1,"draining":false});
@@ -277,7 +289,10 @@ impl Fixture {
             .route(
                 "/api/v2/runners/me/events",
                 get(|State(h): State<Shared>| async move {
-                    if h.lock().unwrap().release {
+                    let hub=h.lock().unwrap();
+                    if hub.check_background {
+                        "event: runner\ndata: {\"kind\":\"kept_sessions\"}\n\n"
+                    } else if hub.release {
                         "event: ready\ndata: {\"seq\":1,\"release\":\"next\"}\n\n"
                     } else {
                         ""
@@ -974,5 +989,20 @@ async fn oversized_prompt_recovery_compacts_once_or_replaces_the_provider() -> R
                 .any(|event| event.to_string().contains("Synthetic summary"))
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_reports_background_work_and_confirms_end_on_the_next_exchange() -> Result<()> {
+    let f = Fixture::new(vec![attempt("background", "codex", "background")]).await?;
+    f.hub.lock().unwrap().check_background = true;
+    let status = timeout(Duration::from_secs(12), f.command().arg("run").status()).await??;
+    assert!(status.success());
+    let h = f.hub.lock().unwrap();
+    assert!(h.ended_background);
+    assert_eq!(h.completed, ["background"]);
+    let n = h.beats.len();
+    assert_eq!(h.beats[n - 2]["kept_sessions"], json!(["background"]));
+    assert!(h.beats[n - 1].get("kept_sessions").is_none());
     Ok(())
 }

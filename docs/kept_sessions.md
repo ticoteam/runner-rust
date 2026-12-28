@@ -1,0 +1,34 @@
+# Warm process lifecycle
+
+The comparison targets [keeper.rs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/keeper.rs) and [the heartbeat exchange](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L1051-L1146). Tests use synthetic children and an in-memory stream. No provider accounts are involved.
+
+## Ownership and reporting
+
+An ended worker can move from a turn into the keeper. Its lane identifies the reusable process, its generation protects against a late lease revocation and its last attempt identifies the work that a person can stop. The heartbeat carries the sorted last attempt IDs in `kept_sessions` only while those parked children report background work. An answer with `end_kept` removes children still parked under the named attempts. A successful removal requests another heartbeat. A turn that has already taken the process owns it exclusively.
+
+The active turn reads its buffered stream directly. Between turns a task polls the same stream, updating the set of outstanding tool IDs and dropping complete idle frames. Reclaiming the pipe takes the reader out of a shared slot before the next prompt is written. It does not wait for a newline. The same reader retains any partial frame. Dropping a parked worker aborts its reader and relies on the synthetic child's kill-on-drop setting.
+
+The keeper checks liveness and expiry during maintenance, reporting and insertion. It checks the chosen entry again at reuse. A quiet process expires at 120 seconds. If work remains, the first check starts a four-hour pin and each successful renewal schedules another check after 120 seconds. Completed work disappears from reports before the next expiry check. After removing dead or expired processes the pool evicts the oldest when necessary, with a limit of at least eight or the configured capacity if greater.
+
+## Scope by provider
+
+* [Codex](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L1788-L1875) tracks tool IDs across item starts and completions. Child agents have their own status and thread IDs. Non-tool messages do not pin a process. Missing command completions can overstate activity because the synthetic runner lacks the terminal-list reconciliation request.
+* [Antigravity](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/antigravity.rs#L1396-L1444) tracks non-daemon commands and schedules through completion or failure. Reading child-agent records, waking a thread for late replies and holding idle permission requests remain gaps.
+* [Claude Code](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/claude.rs#L635-L636) expects background work to settle in the active turn. Its parked process reports no work. These tests do not establish shell or timeout parity. Pi shares the synthetic keeper here. The reference uses a separate pool.
+
+The synthetic implementation does not answer requests while idle, rotate live credentials, wait for process groups to stop, or prove that descendant processes have exited before replacement. The supervisor checks its maintenance deadline when it regains control. A stalled network operation can delay periodic cleanup. The isolated generation methods remain available for the [existing model schedules](proof_fidelity.md). Those schedules alone do not establish the timed behavior below.
+
+## Evidence
+
+Run `cargo test --locked --test kept_sessions` in the trusted GitHub-hosted workflow. All rows in this table await hosted verification at authoring time.
+
+| Test | Behavior exercised |
+| --- | --- |
+| `only_current_parked_attempts_can_be_ended` | Sorted reports, stale attempts and generations, active ownership, repeated cancellation and quiet children |
+| `refused_handoffs_leave_the_parked_generation_intact` | Run, interrupt and lost-lease rejection, matching revocation |
+| `expiry_applies_without_a_heartbeat_and_pin_renewal_is_bounded` | Paused clock, direct reuse expiry, short pin and four-hour ceiling |
+| `prune_dead_children_before_evicting_the_oldest_valid_child` | Exited process, minimum capacity and oldest eviction |
+| `late_completions_clear_the_pin_and_resume_preserves_the_partial_line` | Codex idle completions, partial line larger than pipe capacity, reclaim and EOF |
+| `acp_schedules_and_non_daemon_commands_pin_until_their_own_end` | Overlapping operations, daemon exclusion, success and failure |
+
+One contributor worked on this slice on 2026-12-28 UTC. Reference inspection was underway at 13:03:42 and the initial synthetic tests were written by 13:06:57. Exact start, model time, usage and cost are unknown. The previous keeper had a five-minute expiry on heartbeat responses and did not read late completions. Separating the process lookup key from the attempt and generation made the two cancellation races testable independently. Designing the reader exposed a second race where waiting for the first foreground read to reclaim the pipe could consume a reply to a new prompt. Reclaim now precedes any send. No local build, tests or lint were run for this slice.

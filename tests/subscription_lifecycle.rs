@@ -190,6 +190,163 @@ async fn rotation_retries_the_same_proposal_without_holding_capacity() -> Result
 }
 
 #[tokio::test]
+async fn failed_rotation_yields_to_another_plan_and_usage_poll() -> Result<()> {
+    let mut fixture = config();
+    fixture["integrations"]["accounts"]["subscriptions"][1] =
+        json!({"id":"b","runtime":"codex","revision":5,"active":true});
+    let accounts = Accounts::new(&serde_json::from_value(fixture)?)?;
+    let (hub, log) = hub(vec![
+        (503, json!({})),
+        (503, json!({})),
+        (503, json!({})),
+        (200, json!({"refreshes":[]})),
+        (200, json!({"stored":true,"revision":6})),
+        (409, json!({})),
+    ])
+    .await?;
+    let mut other = rotate();
+    other["id"] = json!("turn-2");
+    other["subscriptions"][0]["id"] = json!("b");
+    for claim in [rotate(), other.clone()] {
+        accounts
+            .choose(&claim, &codex())?
+            .finish(&hub, claim["id"].as_str().unwrap())
+            .await?;
+    }
+    accounts.poll_refreshes(&hub, true).await?;
+    accounts.poll_refreshes(&hub, false).await?;
+    assert!(accounts.choose(&other, &codex()).is_err());
+    other["subscriptions"][0]["revision"] = json!(6);
+    assert!(accounts.choose(&other, &codex()).is_ok());
+    accounts.poll_refreshes(&hub, false).await?;
+    accounts.poll_refreshes(&hub, false).await?;
+    assert!(accounts.choose(&rotate(), &codex()).is_ok());
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 6);
+    assert_eq!(log[0], log[2]);
+    assert_eq!(log[3]["path"], "/api/v2/runner-subscription-refreshes");
+    assert_eq!(log[1], log[4]);
+    assert_eq!(log[0], log[5]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_acknowledgement_cannot_replace_a_newer_proposal() -> Result<()> {
+    let accounts = accounts()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let hub = Hub::new(&format!("http://{}", listener.local_addr()?))?;
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let received = waiting.clone();
+    let resume = release.clone();
+    let app = Router::new().fallback(move |Json(request): Json<Value>| {
+        let received = received.clone();
+        let resume = resume.clone();
+        async move {
+            if request["attempt"] == "turn-1" {
+                received.notify_one();
+                resume.notified().await;
+                Json(json!({"stored":true,"revision":99}))
+            } else {
+                Json(json!({"stored":request["attempt"] == "turn-2","revision":6}))
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let first = accounts.choose(&rotate(), &codex())?;
+    let sender = hub.clone();
+    let in_flight = tokio::spawn(async move { first.finish(&sender, "turn-1").await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified()).await?;
+    let mut claim = rotate();
+    claim["id"] = json!("turn-2");
+    accounts
+        .choose(&claim, &codex())?
+        .finish(&hub, "turn-2")
+        .await?;
+    release.notify_one();
+    in_flight.await??;
+    assert!(accounts.choose(&claim, &codex()).is_ok());
+    accounts.poll_refreshes(&hub, false).await?;
+    claim["subscriptions"][0]["revision"] = json!(6);
+    assert!(accounts.choose(&claim, &codex()).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopen_keeps_only_acknowledged_rotations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("synthetic.json");
+    state::write(&file, &config())?;
+    let cfg = Config::open(&file)?;
+    let (hub, log) = hub(vec![
+        (503, json!({})),
+        (200, json!({"stored":true,"revision":6})),
+    ])
+    .await?;
+    let accounts = Accounts::open(&cfg)?;
+    let lease = accounts.choose(&rotate(), &codex())?;
+    lease.try_record(&json!({"kind":"tokens","usage":{"input":9}}))?;
+    lease.finish(&hub, "turn-1").await?;
+    // Exercise a snapshot write while the unsent proposal is still in memory.
+    let next = accounts.choose(&rotate(), &codex())?;
+    next.try_record(&json!({"kind":"tokens","usage":{"input":1}}))?;
+    drop(next);
+    drop(accounts);
+
+    let reopened = Accounts::open(&cfg)?;
+    reopened.poll_refreshes(&hub, false).await?;
+    assert_eq!(log.lock().unwrap().len(), 1);
+    let mut claim = rotate();
+    claim["id"] = json!("turn-2");
+    reopened
+        .choose(&claim, &codex())?
+        .finish(&hub, "turn-2")
+        .await?;
+    drop(reopened);
+
+    let restored = Accounts::open(&cfg)?;
+    restored.poll_refreshes(&hub, false).await?;
+    assert!(restored.choose(&claim, &codex()).is_err());
+    claim["subscriptions"][0]["revision"] = json!(6);
+    assert!(restored.choose(&claim, &codex()).is_ok());
+    let rows = restored.subscription_report(0);
+    let row = rows.iter().find(|r| r["id"] == "a").unwrap();
+    assert_eq!(row["usage"]["input"], 10);
+    assert_eq!(row["busy"], 0);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1]["key"], "subscription:turn-2:a");
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_identity_and_external_replacement_cancel_retries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("synthetic.json");
+    state::write(&file, &config())?;
+    let cfg = Config::open(&file)?;
+    let sender = Accounts::open(&cfg)?;
+    let sibling = Accounts::open(&cfg)?;
+    let (hub, log) = hub(vec![(503, json!({})), (503, json!({}))]).await?;
+    let first = sender.choose(&rotate(), &codex())?;
+    first.try_identity(&json!({"account":{"type":"chatgpt","email":"one@example.test"}}))?;
+    first.finish(&hub, "turn-1").await?;
+    let mut claim = rotate();
+    claim["id"] = json!("turn-2");
+    let second = sender.choose(&claim, &codex())?;
+    second.try_identity(&json!({"account":{"type":"chatgpt","email":"two@example.test"}}))?;
+    sender.poll_refreshes(&hub, false).await?;
+    assert_eq!(log.lock().unwrap().len(), 1);
+    second.finish(&hub, "turn-2").await?;
+    sibling.refresh("codex", "a", 7, false)?;
+    sender.poll_refreshes(&hub, false).await?;
+    assert_eq!(log.lock().unwrap().len(), 2);
+    claim["subscriptions"][0]["revision"] = json!(7);
+    assert!(sender.choose(&claim, &codex()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn refusal_or_replacement_discards_a_pending_rotation() -> Result<()> {
     let accounts = accounts()?;
     let (hub, log) = hub(vec![

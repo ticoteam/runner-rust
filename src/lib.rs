@@ -4,6 +4,7 @@ pub mod continuity;
 pub mod delivery;
 pub mod disk_cleanup;
 mod drain;
+pub mod follow;
 pub mod harnesses;
 pub mod hub;
 pub mod integrations;

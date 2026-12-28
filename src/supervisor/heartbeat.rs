@@ -18,6 +18,11 @@ const ROOT: &[&str] = &[
     "restart",
     "device_id",
     "kept_sessions",
+    "release",
+    "kind",
+    "commit",
+    "entry",
+    "update",
     "compute_running",
     "mail_agent_instructions",
 ];

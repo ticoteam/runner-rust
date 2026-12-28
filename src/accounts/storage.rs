@@ -162,6 +162,9 @@ impl Store {
             if entry.state.id != state.id || entry.state.generation != state.generation {
                 entry.models = None;
                 entry.account = None;
+                entry.pending = None;
+            } else if entry.state.revision != state.revision || !state.active {
+                entry.pending = None;
             }
             entry.state = state;
         }

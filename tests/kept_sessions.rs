@@ -1,0 +1,213 @@
+use runner_rust::lifecycle::{Keeper, KeptSession, Phase, SessionOutput};
+use serde_json::{Value, json};
+use std::{cell::Cell, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex},
+    time::{advance, timeout},
+};
+
+#[derive(Debug)]
+struct Child {
+    id: String,
+    running: Cell<bool>,
+    exited: Cell<bool>,
+    idle: bool,
+}
+
+impl Child {
+    fn new(id: &str, running: bool) -> Self {
+        Self {
+            id: id.to_owned(),
+            running: Cell::new(running),
+            exited: Cell::new(false),
+            idle: false,
+        }
+    }
+}
+
+impl KeptSession for Child {
+    fn last_attempt(&self) -> &str {
+        &self.id
+    }
+    fn alive(&mut self) -> bool {
+        !self.exited.get()
+    }
+    fn busy(&self) -> bool {
+        self.running.get()
+    }
+    fn park_output(&mut self) {
+        assert!(!self.idle);
+        self.idle = true;
+    }
+    fn resume_output(&mut self) {
+        assert!(self.idle);
+        self.idle = false;
+    }
+}
+
+#[test]
+fn only_current_parked_attempts_can_be_ended() {
+    let mut pool = Keeper::default();
+    let old = pool
+        .keep("lane", Child::new("z", true), Phase::Ended, false)
+        .unwrap();
+    for (lane, busy) in [("a", true), ("b", false)] {
+        pool.keep(lane, Child::new(lane, busy), Phase::Ended, false)
+            .unwrap();
+    }
+    assert_eq!(pool.working(), ["a", "z"]);
+    let mut child = pool.resume("lane").unwrap();
+    assert_eq!(pool.working(), ["a"]);
+    assert_eq!(pool.end_kept(&["z".into()]), 0);
+    child.id = "new".into();
+    let latest = pool.keep("lane", child, Phase::Ended, false).unwrap();
+    assert!(pool.resolve(old, true).is_none());
+    assert_eq!(pool.end_kept(&["z".into(), "a".into(), "a".into()]), 1);
+    assert_eq!(pool.working(), ["new"]);
+    pool.peek("lane").unwrap().running.set(false);
+    assert!(pool.working().is_empty());
+    assert_eq!(pool.end_kept(&["new".into()]), 1);
+    assert!(pool.resolve(latest, true).is_none());
+    assert!(pool.resume("b").is_some());
+    assert!(pool.is_empty());
+}
+
+#[test]
+fn refused_handoffs_leave_the_parked_generation_intact() {
+    let mut pool = Keeper::default();
+    let ticket = pool
+        .keep("lane", Child::new("good", true), Phase::Ended, false)
+        .unwrap();
+    for (phase, lost) in [
+        (Phase::Running, false),
+        (Phase::Interrupted, false),
+        (Phase::Ended, true),
+    ] {
+        let returned = pool
+            .keep("lane", Child::new("bad", true), phase, lost)
+            .unwrap_err();
+        assert!(!returned.idle);
+    }
+    assert_eq!(pool.resolve(ticket, true).unwrap().id, "good");
+    assert!(pool.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_applies_without_a_heartbeat_and_pin_renewal_is_bounded() {
+    let mut pool = Keeper::default();
+    for (lane, busy) in [("quiet", false), ("short", true), ("long", true)] {
+        pool.keep(lane, Child::new(lane, busy), Phase::Ended, false)
+            .unwrap();
+    }
+    advance(Duration::from_secs(119)).await;
+    assert_eq!(pool.working(), ["long", "short"]);
+    assert!(pool.peek("quiet").is_some());
+    advance(Duration::from_secs(1)).await;
+    assert!(pool.resume("quiet").is_none());
+    pool.prune();
+    pool.peek("short").unwrap().running.set(false);
+    advance(Duration::from_secs(119)).await;
+    assert_eq!(pool.working(), ["long"]);
+    assert!(pool.peek("short").is_some());
+    advance(Duration::from_secs(1)).await;
+    pool.prune();
+    assert!(pool.peek("short").is_none());
+    // The original pin began after the first idle interval. Only the last
+    // successful renewal moves the next probe, never the four-hour bound.
+    advance(Duration::from_secs(4 * 3600 - 240)).await;
+    assert_eq!(pool.working(), ["long"]);
+    advance(Duration::from_secs(120)).await;
+    assert!(pool.resume("long").is_none());
+    assert!(pool.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_dead_children_before_evicting_the_oldest_valid_child() {
+    let mut pool = Keeper::with_capacity(1);
+    for lane in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        pool.keep(lane, Child::new(lane, true), Phase::Ended, false)
+            .unwrap();
+        advance(Duration::from_secs(1)).await;
+    }
+    pool.peek("c").unwrap().exited.set(true);
+    for lane in ["i", "j"] {
+        pool.keep(lane, Child::new(lane, true), Phase::Ended, false)
+            .unwrap();
+    }
+    assert_eq!(pool.working(), ["b", "d", "e", "f", "g", "h", "i", "j"]);
+}
+
+fn stream(runtime: &str) -> (DuplexStream, SessionOutput<BufReader<DuplexStream>>) {
+    let (tx, rx) = duplex(1024);
+    (tx, SessionOutput::new(BufReader::new(rx).lines(), runtime))
+}
+
+async fn send(tx: &mut DuplexStream, frame: Value) {
+    tx.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+}
+
+async fn until(condition: impl Fn() -> bool) {
+    timeout(Duration::from_secs(2), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn late_completions_clear_the_pin_and_resume_preserves_the_partial_line() {
+    let (mut tx, mut output) = stream("codex");
+    let item = |method: &str, item: Value| json!({"method":method,"params":{"item":item}});
+    let agent =
+        |status: &str| json!({"type":"subAgentActivity","kind":status,"agentThreadId":"child"});
+    let tool = json!({"type":"commandExecution","id":"tool"});
+    send(&mut tx, item("item/started", tool.clone())).await;
+    output.next_line().await.unwrap().unwrap();
+    assert!(output.busy());
+    output.park();
+    send(&mut tx, item("item/started", agent("started"))).await;
+    send(&mut tx, item("item/completed", tool)).await;
+    send(&mut tx, item("item/completed", agent("interrupted"))).await;
+    until(|| !output.busy()).await;
+    // More than one buffer's worth guarantees the idle reader has consumed
+    // at least part of this unterminated frame before the handoff.
+    let prefix = "q".repeat(2048);
+    timeout(Duration::from_secs(2), tx.write_all(prefix.as_bytes()))
+        .await
+        .unwrap()
+        .unwrap();
+    output.resume();
+    let (sent, received) = timeout(Duration::from_secs(2), async {
+        tokio::join!(tx.write_all(b"!\n"), output.next_line())
+    })
+    .await
+    .unwrap();
+    sent.unwrap();
+    assert_eq!(received.unwrap().unwrap(), format!("{prefix}!"));
+    output.park();
+    drop(tx);
+    until(|| !output.open()).await;
+}
+
+#[tokio::test]
+async fn acp_schedules_and_non_daemon_commands_pin_until_their_own_end() {
+    let (mut tx, mut output) = stream("antigravity");
+    for (update, busy) in [
+        (
+            json!({"toolCallId":"d","kind":"execute","rawInput":{"IsDaemon":true}}),
+            false,
+        ),
+        (json!({"toolCallId":"s","title":"Run schedule"}), true),
+        (json!({"toolCallId":"c","kind":"execute"}), true),
+        (json!({"toolCallId":"s","status":"completed"}), true),
+        (json!({"toolCallId":"c","status":"failed"}), false),
+    ] {
+        let mut frame = json!({"method":"session/update","params":{"update":update}});
+        frame["params"]["update"]["sessionUpdate"] = json!("tool_call_update");
+        send(&mut tx, frame).await;
+        output.next_line().await.unwrap().unwrap();
+        assert_eq!(output.busy(), busy);
+    }
+}

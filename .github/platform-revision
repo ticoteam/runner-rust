@@ -1,1 +1,1 @@
-Verify the recorded host after a refused compaction forces a cold replacement.
+Exercise release policy, parked children and subscription fairness on both ARM platforms

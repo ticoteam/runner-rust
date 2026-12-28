@@ -706,6 +706,7 @@ impl Lease {
                 };
                 self.generation.store(generation, Ordering::Relaxed);
                 entry.models = None;
+                entry.pending = None;
             }
             entry.state.identity = Some(identity);
             entry.account = Some(account);

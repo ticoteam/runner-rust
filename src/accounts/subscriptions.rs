@@ -6,7 +6,10 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::{
+    ops::Bound::{Excluded, Unbounded},
+    sync::atomic::Ordering,
+};
 use uuid::Uuid;
 
 pub(super) fn runtime(hop: &Value) -> Result<&str> {
@@ -267,6 +270,9 @@ impl Lease {
             generation: self.generation.load(Ordering::Relaxed),
         };
         let accounts = self.accounts.clone();
+        // Reserve the sender before publishing. Otherwise a poll could finish
+        // sending this proposal before this turn acquires the sender.
+        let sending = accounts.poll.try_lock().ok();
         let staged = accounts.access(false, |reg| {
             let Some(entry) = reg.entries.get_mut(&self.login).filter(|e| self.matches(e)) else {
                 return Ok(false);
@@ -275,7 +281,7 @@ impl Lease {
             Ok(true)
         })?;
         drop(self);
-        if staged && let Ok(_sending) = accounts.poll.try_lock() {
+        if staged && let Some(_sending) = sending {
             update.send(&accounts, hub).await?;
         }
         Ok(())
@@ -289,6 +295,29 @@ fn terminal(error: &anyhow::Error) -> bool {
 #[derive(Default)]
 pub(super) struct RefreshPoll {
     report: Option<(String, Value)>,
+    after: Option<Login>,
+}
+
+impl RefreshPoll {
+    fn next_proposal(&mut self, reg: &Registry) -> Option<Pending> {
+        fn pending((login, entry): (&Login, &Entry)) -> Option<(Login, Pending)> {
+            let proposal = entry.pending.as_ref().filter(|p| p.current(entry))?;
+            Some((login.clone(), proposal.clone()))
+        }
+        let (login, proposal) = self
+            .after
+            .as_ref()
+            .and_then(|last| {
+                reg.entries
+                    .range((Excluded(last), Unbounded))
+                    .find_map(pending)
+            })
+            .or_else(|| reg.entries.iter().find_map(pending))?;
+        // Advance even on timeout or cancellation. Keep the one-send budget
+        // per poll so usage reporting also gets a turn during an outage.
+        self.after = Some(login);
+        Some(proposal)
+    }
 }
 
 #[derive(Deserialize)]
@@ -375,11 +404,7 @@ impl Accounts {
         let (enabled, proposal) = self.access(false, |reg| {
             let enabled = reg.profiles.values().any(|v| !v.is_empty())
                 || reg.entries.values().any(|e| e.configured_active.is_some());
-            let next = reg
-                .entries
-                .values()
-                .find_map(|e| e.pending.as_ref().filter(|p| p.current(e)).cloned());
-            Ok((enabled, next))
+            Ok((enabled, poll.next_proposal(reg)))
         })?;
         if let Some(proposal) = proposal {
             proposal.send(self, hub).await?;

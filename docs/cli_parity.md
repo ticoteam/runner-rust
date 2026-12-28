@@ -26,15 +26,15 @@ Parsed worktree commands emit a single JSON line. Exit 0 reports the local link 
 
 ## Binary evidence
 
-The coordinator can run `cargo test --locked --test cli_parity` in the trusted GitHub-hosted workflow. Every test launches the compiled binary with an empty environment except the temporary directory setting. Each uses a separate disposable directory and an ephemeral loopback listener. The five results below await hosted verification.
+The coordinator can run `cargo test --locked --test cli_parity` in the trusted GitHub-hosted workflow. Every test launches the compiled binary with an empty environment except the temporary directory setting. Each uses a separate disposable directory and an ephemeral loopback listener. All five [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52301600294).
 
 | Test in `tests/cli_parity.rs` | Contract exercised | Result at handoff |
 | --- | --- | --- |
-| `diagnostics_retry_transient_inventory_without_starting_a_runner` | Status and doctor retry a transient assignment failure once and leave the fixture directory unchanged | Pending |
-| `offline_registration_is_repeatable_and_attach_checks_the_branch` | Missing task refusal, source reuse, retained edits, mismatched branch refusal and valid attach without a hub request | Pending |
-| `worktree_grants_and_refusals_precede_local_state` | Path rejection, read-only grant, projected worktree limit and rejection of incomplete proof before creating state | Pending |
-| `registered_setup_retries_explicitly_and_reuses_the_checkout` | Task lookup, stable POST key after a 502, failed setup, explicit retry from serialized link detail, UUID normalization, verified reuse and missing checkout refusal | Pending |
-| `registered_attach_checks_existing_local_proof_before_reporting_ready` | Attach an existing linked checkout after removing the fixture registration, verify the branch and publish the local proof | Pending |
+| `diagnostics_retry_transient_inventory_without_starting_a_runner` | Status and doctor retry a transient assignment failure once and leave the fixture directory unchanged | Passed |
+| `offline_registration_is_repeatable_and_attach_checks_the_branch` | Missing task refusal, source reuse, retained edits, mismatched branch refusal and valid attach without a hub request | Passed |
+| `worktree_grants_and_refusals_precede_local_state` | Path rejection, read-only grant, projected worktree limit and rejection of incomplete proof before creating state | Passed |
+| `registered_setup_retries_explicitly_and_reuses_the_checkout` | Task lookup, stable POST key after a 502, failed setup, explicit retry from serialized link detail, UUID normalization, verified reuse and missing checkout refusal | Passed |
+| `registered_attach_checks_existing_local_proof_before_reporting_ready` | Attach an existing linked checkout after removing the fixture registration, verify the branch and publish the local proof | Passed |
 
 ## Remaining gaps
 

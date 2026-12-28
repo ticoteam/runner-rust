@@ -6,7 +6,7 @@ use crate::{
     drain::Gate,
     hub::{Ack, Hub, Refusal, segment},
     integrations::Integrations,
-    lifecycle::{Keeper, Phase},
+    lifecycle::{Keeper, KeptSession, Phase, SessionOutput},
     placement::{Pressure, Start, renew},
     providers::{Adapter, Effect, choices},
     shared,
@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
     sync::{Notify, watch},
     time::{Instant, sleep, sleep_until},
@@ -47,9 +47,27 @@ struct Worker {
     last_attempt: String,
     claude: bool,
     child: Child,
-    output: Lines<BufReader<ChildStdout>>,
+    output: SessionOutput<BufReader<ChildStdout>>,
     adapter: Adapter,
 }
+impl KeptSession for Worker {
+    fn last_attempt(&self) -> &str {
+        &self.last_attempt
+    }
+    fn alive(&mut self) -> bool {
+        self.output.open() && matches!(self.child.try_wait(), Ok(None))
+    }
+    fn busy(&self) -> bool {
+        self.output.busy()
+    }
+    fn park_output(&mut self) {
+        self.output.park();
+    }
+    fn resume_output(&mut self) {
+        self.output.resume();
+    }
+}
+
 impl Worker {
     fn launch(
         root: &Path,
@@ -81,7 +99,7 @@ impl Worker {
             last_attempt: String::new(),
             claude: matches!(runtime, "claude" | "claude-code"),
             child,
-            output,
+            output: SessionOutput::new(output, runtime),
             adapter,
         })
     }
@@ -359,7 +377,7 @@ impl Engine {
             accounts: Accounts::open(config)?,
             integrations,
             delivery: Delivery::with_retry_ms(config.upload_retry_ms),
-            keeper: Arc::default(),
+            keeper: Arc::new(Mutex::new(Keeper::with_capacity(config.capacity))),
         })
     }
     pub fn checkout_warning(&self, bot: &str) -> Option<String> {
@@ -375,11 +393,14 @@ impl Engine {
     pub(crate) fn has_kept(&self) -> bool {
         !self.keeper.lock().unwrap().is_empty()
     }
-    pub fn reap(&self, end: &[String]) {
-        self.keeper
-            .lock()
-            .unwrap()
-            .reap(Duration::from_secs(300), |w| !end.contains(&w.last_attempt));
+    pub fn reap(&self, end: &[String]) -> usize {
+        self.keeper.lock().unwrap().end_kept(end)
+    }
+    pub(crate) fn prune_kept(&self) {
+        self.keeper.lock().unwrap().prune();
+    }
+    pub(crate) fn working(&self) -> Vec<String> {
+        self.keeper.lock().unwrap().working()
     }
     fn publisher(
         &self,
@@ -837,7 +858,7 @@ impl Engine {
                 .as_ref()
                 .map_or(&home, |selected| &selected.directory);
             let mut warm = if keep {
-                self.keeper.lock().unwrap().take(&key)
+                self.keeper.lock().unwrap().resume(&key)
             } else {
                 None
             };
@@ -1106,7 +1127,7 @@ impl Engine {
         self.complete(id, &body).await?;
         if let Some((key, worker)) = parked {
             let phase = worker.adapter.phase();
-            let result = self.keeper.lock().unwrap().park(
+            let result = self.keeper.lock().unwrap().keep(
                 &key,
                 worker,
                 phase,
