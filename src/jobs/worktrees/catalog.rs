@@ -90,7 +90,7 @@ impl Fixture {
         Ok(false)
     }
 
-    pub(crate) async fn bootstrap(&self, seed: Option<&Template>) -> Result<bool> {
+    pub(crate) async fn bootstrap(&self, seed: Option<&Template<'_>>) -> Result<bool> {
         if !self.repo.base.try_exists()? {
             if !self.repo.source.try_exists()? {
                 let Some(template) = seed else {
@@ -108,7 +108,7 @@ impl Fixture {
         self.present()
     }
 
-    pub(crate) async fn refresh(&self, template: &Template) -> Result<(Value, Option<String>)> {
+    pub(crate) async fn refresh(&self, template: &Template<'_>) -> Result<(Value, Option<String>)> {
         if !self.repo.base.try_exists()? && !self.repo.source.try_exists()? {
             return Ok((Value::Null, None));
         }

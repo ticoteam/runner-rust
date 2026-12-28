@@ -40,6 +40,8 @@ struct Data {
     check_background: bool,
     ended_background: bool,
     desired: Value,
+    assignments: Option<Value>,
+    template_reports: Vec<Value>,
     performance: bool,
     start_bodies: Vec<Value>,
     beats: Vec<Value>,
@@ -229,6 +231,10 @@ async fn route(
             }
             json!({"accepted":true})
         }
+        ["bots", "ops", "template", "refresh"] => {
+            hub.template_reports.push(body);
+            json!({})
+        }
         ["synthetic", "update"] => {
             hub.updates += 1;
             json!({"accepted":true})
@@ -280,7 +286,7 @@ impl Fixture {
             }))
             .route(
                 "/api/v2/runners/assignments",
-                get(|| async { Json(json!([{"bot":"ops","config":{"runtime":"codex"}}])) }),
+                get(|State(hub): State<Shared>| async move { Json(hub.lock().unwrap().assignments.clone().unwrap_or_else(||json!([{"bot":"ops","config":{"runtime":"codex"}}]))) }),
             )
             .route(
                 "/api/v2/runners/eligible",
@@ -1033,5 +1039,49 @@ async fn independent_pi_rpc_receives_real_arguments_and_reuses_its_isolated_chil
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervisor_bootstraps_the_checkout_and_publishes_a_template_after_the_turn() -> Result<()>
+{
+    let f = Fixture::new(vec![]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    let source = config.store()?.0.join("jobs/sources/acme__demo/AGENTS.md");
+    for (id, release, contents) in [
+        ("bootstrap", "1.0.0", "Original"),
+        ("upgrade", "2.0.0", "Revised"),
+    ] {
+        config.integrations = json!({"catalog":{"runner_id":"fixture","release":release,
+            "templates":{"starter":{"files":{"AGENTS.md":contents}}}}});
+        config.save()?;
+        let mut claim = attempt(id, "codex", "checkout");
+        claim["lane"] = json!("main");
+        claim["config"]["repo"] = json!("acme/demo");
+        claim["config"]["template"] = json!("starter");
+        claim["config"]["materialize"] = json!(true);
+        {
+            let mut h = f.hub.lock().unwrap();
+            h.assignments = Some(json!([{"bot":"ops","runner_id":"fixture","generation":1,
+                "repository_present":false,"config":claim["config"]}]));
+            h.queue.push_back(claim);
+        }
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        assert_eq!(
+            h.beats.last().unwrap()["readiness"]["bots"]["ops"]["repository_present"],
+            true
+        );
+        assert_eq!(h.saved[&format!("complete:{id}")]["text"], "base");
+        assert_eq!(std::fs::read_to_string(&source)?, contents);
+    }
+    let h = f.hub.lock().unwrap();
+    let changes = h
+        .template_reports
+        .iter()
+        .filter(|v| v["to_version"] == "2.0.0")
+        .collect::<Vec<_>>();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["updated"], json!(["AGENTS.md"]));
     Ok(())
 }
