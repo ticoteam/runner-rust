@@ -28,6 +28,28 @@ def relate(module, target, checks, *cases):
 relate("manifest", "src/manifest", "yaml_compatibility",
        "yaml_reads_into_json_with_the_old_names_as_fallbacks",
        "plain_scalars_resolve_as_pyyaml_reads_yaml_1_1")
+relate("cli_compat", "tests/manifests", "strict_rules_fuzzy_probes_and_fallback_selection",
+       "ranges_are_one_version_or_comparators_that_all_hold",
+       "minimum_and_broken_name_the_problem_with_an_installed_release",
+       "an_install_past_a_broken_newest_takes_the_newest_plain_release_below_it")
+relate("readiness", "tests/manifests", "drift_accepts_only_migrated_gemini_picks",
+       "a_bot_yaml_from_before_antigravity_had_its_own_runtime_is_no_drift_but_other_changes_are")
+relate("harness_tools", "tests/manifests", "schema_defaults_and_negative_corpus",
+       "a_host_without_a_rust_adapter_is_refused")
+relate("harness_tools", "tests/manifests", "shipped_contracts_and_static_script_digest "
+       "catalog_rejects_colliding_claims_and_bad_names schema_defaults_and_negative_corpus",
+       "shipped_manifests_parse_and_claim_once")
+relate("harness_tools", "tests/manifests", "login_paths_and_destinations_are_constrained",
+       "a_login_moves_only_files_inside_its_home_and_seeds_only_those")
+relate("harness_tools", "tests/manifests", "strict_rules_fuzzy_probes_and_fallback_selection",
+       "versions_compare_by_numbers")
+relate("harness_tools", "tests/manifests", "shipped_contracts_and_static_script_digest",
+       "only_antigravity_is_installed_read_only")
+relate("harness_tools", "tests/manifests", "discovery_and_idle_reports_do_not_run_the_fixture",
+       "tools_bin_goes_last_on_path_once", "tools_bin_goes_first_on_path_once_on_a_machine_tico_owns",
+       "a_refused_login_reads_failed_on_the_harness_row_and_rejected_only_on_the_runtime",
+       "an_installed_release_below_the_minimum_or_known_broken_is_reported",
+       "a_daily_update_skips_a_known_broken_release_and_says_why")
 relate("wire", "src/hub", "retained_contracts",
        "this_runner_reads_every_answer_the_server_recorded_today_and_in_each_kept_release")
 relate("wire", "src/hub", "rejects_malformed",
