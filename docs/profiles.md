@@ -37,17 +37,17 @@ Codex and Claude support the synthetic switch, subject to Claude's macOS keychai
 
 ## Evidence
 
-The following cases are in `tests/profiles.rs`. Run `cargo test --locked --test profiles` on a trusted standard GitHub-hosted workflow. Each result was pending at contributor handoff.
+The following cases are in `tests/profiles.rs`. Run `cargo test --locked --test profiles` on a trusted standard GitHub-hosted workflow. [All seven passed at cf4c330](https://github.com/ticoteam/runner-rust/actions/runs/52303317163).
 
 | Test | Behavior | Result |
 | --- | --- | --- |
-| `virtual_registration_migrates_on_save_and_rejects_ambiguous_metadata` | Old assignments select the right profile, save normalizes metadata, unrelated settings survive, invalid directory labels and conflicts fail | Pending |
-| `confirmed_remove_retains_other_tools_then_unlists_and_cleans_assignments` | Cancellation before commit, exclusive removal, partial and final removal, assignment cleanup | Pending |
-| `refused_or_unverified_actions_do_not_mutate_or_echo_input` | Protected targets, unsupported actions, invalid status and path validation | Pending |
-| `sign_out_shared_restore_and_switch_reset_only_the_replaced_login` | Sign-out, shared sign-in, default action, switch, hold isolation, stale lease and stable final retry | Pending |
-| `delayed_confirmation_cannot_remove_a_changed_profile` | A transient failure followed by local replacement blocks the stale removal | Pending |
-| `connect_retries_with_a_fixed_marker_and_leaves_the_computer_alone` | Stable subscription retry, no input echo, unchanged computer login | Pending |
-| `uncertain_logout_suppresses_shared_key_but_uncertain_removal_keeps_profile` | Unknown verdict fails both operations and suppresses automatic key sign-in only for the computer | Pending |
+| `virtual_registration_migrates_on_save_and_rejects_ambiguous_metadata` | Old assignments select the right profile, save normalizes metadata, unrelated settings survive, invalid directory labels and conflicts fail | Passed |
+| `confirmed_remove_retains_other_tools_then_unlists_and_cleans_assignments` | Cancellation before commit, exclusive removal, partial and final removal, assignment cleanup | Passed |
+| `refused_or_unverified_actions_do_not_mutate_or_echo_input` | Protected targets, unsupported actions, invalid status and path validation | Passed |
+| `sign_out_shared_restore_and_switch_reset_only_the_replaced_login` | Sign-out, shared sign-in, default action, switch, hold isolation, stale lease and stable final retry | Passed |
+| `delayed_confirmation_cannot_remove_a_changed_profile` | A transient failure followed by local replacement blocks the stale removal | Passed |
+| `connect_retries_with_a_fixed_marker_and_leaves_the_computer_alone` | Stable subscription retry, no input echo, unchanged computer login | Passed |
+| `uncertain_logout_suppresses_shared_key_but_uncertain_removal_keeps_profile` | Unknown verdict fails both operations and suppresses automatic key sign-in only for the computer | Passed |
 
 ## Boundaries and work record
 

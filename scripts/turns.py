@@ -59,6 +59,11 @@ class Turns(Hub):
             except FileNotFoundError:
                 pass
         self.children = children
+        if self.record["mix"].startswith("python"):
+            self.record["python_processes"] = sum(
+                Path(f"/proc/{pid}/exe").resolve() == Path("/usr/bin/python3").resolve()
+                for pid in children)
+            assert self.record["python_processes"] == self.count
         sizes = [rss(pid) for pid in children]
         self.record.update(children=len(children), child_rss_sum_kib=sum(sizes),
                            runner_rss_kib=rss(self.owner))
@@ -96,7 +101,8 @@ class Turns(Hub):
                     "conversation": {"id": key}, "lease_seconds": 60,
                     "config": {"runtime": runtime, "model": "fixture",
                                "synthetic_case": "measure-prompt" if self.record["mix"] == "pi-held" else "ok"},
-                    "message": {"id": key, "from_actor": "human:test", "body": "reply"},
+                    "message": {"id": key, "from_actor": "human:test", "body": (
+                        "hold-for-pi-measurement" if self.record["mix"] == "python-held" else "reply")},
                     "start_reservation_seconds": 30,
                 }}
             if path.endswith("/inputs/release/ack"):
@@ -124,7 +130,7 @@ class Turns(Hub):
                 for event in body["events"]:
                     assert event["seq"] == len(rows) + 1
                     rows.append(event)
-                    if self.record["mix"] == "pi-held" and event["kind"] == "delta":
+                    if self.record["mix"].endswith("-held") and event["kind"] == "delta":
                         assert key not in self.prompted
                         self.prompted.add(key)
                         if len(self.prompted) == self.count:
@@ -172,6 +178,7 @@ def measure(count, mix):
         with tempfile.TemporaryDirectory() as root, Turns(count, row) as hub:
             config = Path(root, "runner.json")
             config.write_text(json.dumps(dict(synthetic=True, capacity=count,
+                                              integrations={"python_pi_fixture": mix.startswith("python")},
                                               url=f"http://127.0.0.1:{hub.server_port}")))
             hub.begin = time.monotonic()
             with subprocess.Popen([binary, "--config", config, "run", "--once"], cwd=root,
@@ -198,8 +205,13 @@ def measure(count, mix):
                     server.join()
             row.update(starts=len(hub.starts), completions=len(hub.completions),
                        events=sum(map(len, hub.events.values())), releases=len(hub.acked))
-        row["verified"] = (not row["timed_out"] and row["exit_code"] == row["errors"] == 0
-                           and (mix != "pi-held" or (row["releases"] == count and "snapshot_ms" in row))
+            deadline = time.monotonic() + 3
+            while any(Path(f"/proc/{pid}").exists() for pid in hub.children) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            row["remaining"] = sum(Path(f"/proc/{pid}").exists() for pid in hub.children)
+            row["scripts_left"] = len(list(Path(root, "runner-state", "work").glob("*/fixture-pi-*.py")))
+        row["verified"] = (row["remaining"] == row["scripts_left"] == 0 and not row["timed_out"] and row["exit_code"] == row["errors"] == 0
+                           and (not mix.endswith("-held") or (row["releases"] == count and "snapshot_ms" in row))
                            and row["completions"] == row["starts"] == row.get("children") == count)
     except Exception as error:
         row["error"] = type(error).__name__
@@ -223,7 +235,7 @@ if __name__ == "__main__":
         raise SystemExit("Run with assertions on the standard x64 hosted workflow")
     if len(sys.argv) == 3:
         mix, size = sys.argv[1:]
-        assert mix in ("mixed", "pi", "pi-held") and size in ("1", "10", "30")
+        assert mix in ("mixed", "pi", "pi-held", "python", "python-held") and size in ("1", "10", "30")
         raise SystemExit(0 if measure(int(size), mix) else 1)
     # Matched comparison. Alternate first provider by load and round.
     failed = False
@@ -231,7 +243,7 @@ if __name__ == "__main__":
         order = ("mixed", "pi")
         if (int(os.environ["ROUND"]) + index) % 2:
             order = order[::-1]
-        for mix in (*order, "pi-held"):
+        for mix in (*order, "python", "pi-held", "python-held"):
             result = subprocess.run([sys.executable, __file__, mix, str(count)])
             failed |= result.returncode != 0
     raise SystemExit(1 if failed else 0)

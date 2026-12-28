@@ -50,6 +50,10 @@ impl<T> Keeper<T> {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    pub(crate) fn take_all(&mut self) -> Vec<T> {
+        self.entries.drain().map(|(_, entry)| entry.child).collect()
+    }
+
     pub fn take(&mut self, lane: &str) -> Option<T> {
         self.entries.remove(lane).map(|entry| entry.child)
     }

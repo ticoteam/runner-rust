@@ -163,6 +163,11 @@ impl Adapter {
         let Some(method) = self.pending.remove(&key) else {
             return;
         };
+        if matches!(method, "thread/goal/set" | "thread/goal/clear")
+            && self.turn.interrupt.is_some()
+        {
+            return;
+        }
         if !msg["error"].is_null() && method != "skills/extraRoots/set" {
             let fields = error_fields(&msg["error"], true);
             let text = string(&fields["error"]).to_ascii_lowercase();

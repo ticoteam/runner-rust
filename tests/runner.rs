@@ -1006,3 +1006,32 @@ async fn heartbeat_reports_background_work_and_confirms_end_on_the_next_exchange
     assert!(h.beats[n - 1].get("kept_sessions").is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn independent_pi_rpc_receives_real_arguments_and_reuses_its_isolated_child() -> Result<()> {
+    let mut second = attempt("again", "pi", "ok");
+    second["lane"] = json!("first");
+    let f = Fixture::new(vec![attempt("first", "pi", "ok"), second]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    config.integrations = json!({"python_pi_fixture":true});
+    config.save()?;
+    f.run(true).await?;
+    let hub = f.hub.lock().unwrap();
+    for key in ["complete:first", "complete:again"] {
+        assert_eq!(hub.saved[key]["outcome"], "completed");
+        assert_eq!(hub.saved[key]["text"], "Synthetic reply");
+    }
+    assert_eq!(hub.saved["complete:again"]["timings"]["warm"], true);
+    for home in config.store()?.0.join("work").read_dir()? {
+        for file in home?.path().read_dir()? {
+            assert!(
+                !file?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("fixture-pi-")
+            );
+        }
+    }
+    Ok(())
+}

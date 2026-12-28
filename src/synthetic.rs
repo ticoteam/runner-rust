@@ -205,11 +205,17 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("claude" | "claude-code", "user") => {
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
-                if case == "goal-task" && frame["priority"] != "next" {
-                    let objective = frame["message"]["content"][0]["text"]
+                if case == "goal-task" {
+                    anyhow::ensure!(
+                        frame.get("priority").is_none(),
+                        "task frame marked as steer"
+                    );
+                }
+                if case == "goal-task"
+                    && let Some(objective) = frame["message"]["content"][0]["text"]
                         .as_str()
                         .and_then(|s| s.strip_prefix("/goal "))
-                        .ok_or_else(|| anyhow::anyhow!("missing task objective"))?;
+                {
                     send(
                         json!({"type":"attachment","uuid":"goal-sentinel","attachment":{"type":"goal_status","sentinel":true,"condition":objective}}),
                     )?;

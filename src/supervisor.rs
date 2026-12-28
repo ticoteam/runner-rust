@@ -720,5 +720,5 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
     let result = runner.drive(once, shutdown).await;
     runner.report_shutdown.send_replace(true);
     runner.side.stop().await;
-    result
+    result.and(runner.engine.close_kept().await)
 }

@@ -6,7 +6,7 @@ This slice compares [the pinned execution path](https://github.com/ticoteam/tico
 
 The driver holds the first batch of provider inputs until the hub acknowledges the start. At that point the adapter knows the actual thread and can replace the pending request while keeping the request identifier. Claude also uses this identifier to reject late output until the new user message is echoed. A control first fetches the current goal from `GET attempts/{id}/goal`. A changed id or revision completes the control without sending provider input. A failed lookup fails the turn. Cancellation during lookup suppresses the prepared input.
 
-For an active task whose goal matches the chat goal, Codex receives `thread/goal/set` and then `turn/start` with the task prompt. A refused set can fall back to the prompt. A managed approval or sandbox policy refusal ends the turn. Claude receives the goal command and the task prompt in one ordered batch, with the latter marked for next priority. Pi and Antigravity retain their text prompts. A carried input inherits the original goal ownership. An explicit pause can fall back to clear on Codex and uses clear directly on Claude.
+For an active task whose goal matches the chat goal, Codex receives `thread/goal/set` and then `turn/start` with the task prompt. A refused set can fall back to the prompt. A managed approval or sandbox policy refusal ends the turn. Claude receives the goal command and the task prompt in one ordered batch, without a steer priority on the second frame. Pi and Antigravity retain their text prompts. A carried input inherits the original goal ownership. An explicit pause can fall back to clear on Codex and uses clear directly on Claude.
 
 The continuity proposal holds a digest of the actual thread, goal id and revision. The provider, account and session are part of the existing binding. A confirmed completed turn and hub acceptance are required to reuse a new receipt. This is more conservative than recording the revision on provider start. An interrupted attempt can repeat a native set. The earlier `services::task_goal` helper records on issue and remains separate from this path. The reminder digest in [prompt state](prompt_parity.md) also remains separate, so a refused native set can be retried even if the ordinary reminder was delivered. The main task objective and the reminder can still overlap.
 
@@ -18,7 +18,8 @@ All tests below are in `tests/native_goals.rs`. Hosted results are pending at th
 | --- | --- |
 | `receipt_needs_both_the_native_turn_and_hub_acceptance` | Start order, unchanged task input, lease rejection, accepted retry, carry, repeated loads, revised goal and replacement thread |
 | `refused_task_set_keeps_the_prompt_but_never_retries_policy_failure` | Unsupported Codex request, duplicate response, retry on the same session and managed refusal |
-| `stale_and_unreadable_controls_write_nothing` | Different goal, different revision and failed lookup yield no writes |
+| `late_goal_responses_cannot_start_work_after_interrupt` | A late success cannot send a task prompt and a late pause refusal cannot trigger clear |
+| `stale_and_unreadable_controls_write_nothing` | Different goal, different revision, malformed action and failed lookup yield no writes |
 | `controls_use_revision_checked_input_and_pause_can_clear` | Codex pause refusal, clear completion, resume and Claude pause |
 | `claude_carries_prompt_and_scopes_judgments_to_the_main_turn` | Paired frames, separate UUIDs, ignored child, duplicate judge record, ownership, removal of internal fields and waiting line |
 | `codex_distinguishes_waiting_limits_and_clear` | Wrong thread, unknown state, complete, blocked, usage and budget limits, waiting, clear |

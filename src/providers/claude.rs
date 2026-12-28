@@ -190,13 +190,16 @@ impl Adapter {
         self.connected = true;
     }
 
+    pub(super) fn claude_message(prompt: &str) -> Value {
+        json!({"type":"user","uuid":id(),"message":{"role":"user","content":[{"type":"text","text":prompt}]}})
+    }
+
     pub(super) fn claude_input(&mut self, prompt: &str, steer: bool) {
-        let uuid = id();
-        let mut frame = json!({"type":"user","uuid":uuid,"message":{"role":"user","content":[{"type":"text","text":prompt}]}});
+        let mut frame = Self::claude_message(prompt);
         if steer {
             frame["priority"] = json!("next");
         } else if self.connected {
-            self.turn.claude.awaiting_echo = Some(uuid);
+            self.turn.claude.awaiting_echo = frame["uuid"].as_str().map(str::to_owned);
         }
         self.write(frame);
     }

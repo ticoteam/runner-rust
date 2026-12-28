@@ -47,6 +47,7 @@ struct Worker {
     last_attempt: String,
     claude: bool,
     child: Child,
+    _fixture: Option<tempfile::NamedTempFile>,
     output: SessionOutput<BufReader<ChildStdout>>,
     adapter: Adapter,
 }
@@ -74,31 +75,53 @@ impl Worker {
         folder: &Path,
         settings: &Value,
         relay: &crate::integrations::Lease,
+        python_pi: bool,
     ) -> Result<Self> {
         let runtime = settings["runtime"].as_str().context("runtime missing")?;
         let adapter = Adapter::new(runtime, settings.clone())?;
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.args([
-            "__synthetic",
-            runtime,
-            settings["synthetic_case"].as_str().unwrap_or("ok"),
-        ])
-        .args(adapter.args())
-        .env_clear()
-        .envs(relay.environment())
-        .env("HOME", root)
-        .env("TMPDIR", root)
-        .current_dir(folder)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        let mut fixture = None;
+        let mut cmd = if python_pi && runtime == "pi" {
+            ensure!(
+                cfg!(target_os = "linux") && folder == root && relay.environment().is_empty(),
+                "Python fixture requires a private standalone Linux turn"
+            );
+            // Only the compiled-in source can be launched. Never search PATH
+            // or accept an interpreter, executable or script from a claim.
+            let mut script = tempfile::Builder::new()
+                .prefix("fixture-pi-")
+                .suffix(".py")
+                .tempfile_in(root)?;
+            std::io::Write::write_all(&mut script, include_bytes!("../tests/fixtures/pi_rpc.py"))?;
+            let mut cmd = Command::new("/usr/bin/python3");
+            cmd.args(["-I", "-B", "-u"]).arg(script.path());
+            fixture = Some(script);
+            cmd
+        } else {
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args([
+                "__synthetic",
+                runtime,
+                settings["synthetic_case"].as_str().unwrap_or("ok"),
+            ]);
+            cmd
+        };
+        cmd.args(adapter.args())
+            .env_clear()
+            .envs(relay.environment())
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         let mut child = cmd.spawn()?;
         let output = BufReader::new(child.stdout.take().context("missing pipe")?).lines();
         Ok(Self {
             last_attempt: String::new(),
             claude: matches!(runtime, "claude" | "claude-code"),
             child,
+            _fixture: fixture,
             output: SessionOutput::new(output, runtime),
             adapter,
         })
@@ -351,6 +374,7 @@ pub struct Engine {
     pub integrations: Integrations,
     pub slots: crate::admission::Slots,
     pub pressure: Arc<Pressure>,
+    python_pi: bool,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
@@ -371,6 +395,7 @@ impl Engine {
             snapshot_enabled: Default::default(),
             slots,
             pressure: Arc::default(),
+            python_pi: config.integrations["python_pi_fixture"] == true,
             checkouts: Arc::default(),
             hub,
             store,
@@ -396,6 +421,24 @@ impl Engine {
     pub fn reap(&self, end: &[String]) -> usize {
         self.keeper.lock().unwrap().end_kept(end)
     }
+    pub(crate) async fn close_kept(&self) -> Result<()> {
+        let mut children = self.keeper.lock().unwrap().take_all();
+        // Send EOF to the whole pool together. A slow exit consumes only
+        // the remaining portion of the pool's shared grace period.
+        for worker in &mut children {
+            worker.child.stdin.take();
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        for mut worker in children {
+            if let Ok(status) = tokio::time::timeout_at(until, worker.child.wait()).await {
+                status?;
+            } else {
+                worker.child.kill().await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn prune_kept(&self) {
         self.keeper.lock().unwrap().prune();
     }
@@ -869,7 +912,7 @@ impl Engine {
                 reused = true;
                 warm.take().unwrap()
             } else {
-                Worker::launch(&home, folder, &settings, &relay)?
+                Worker::launch(&home, folder, &settings, &relay, self.python_pi)?
             };
             admission.start.allocated();
             if worker.claude && !reused {
@@ -910,7 +953,7 @@ impl Engine {
                         drop(worker);
                         plan.replace_after_compaction();
                         settings.as_object_mut().unwrap().remove("thread_id");
-                        worker = Worker::launch(&home, folder, &settings, &relay)?;
+                        worker = Worker::launch(&home, folder, &settings, &relay, self.python_pi)?;
                         reused = false;
                     }
                 }

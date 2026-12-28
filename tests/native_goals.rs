@@ -194,12 +194,34 @@ fn control(action: &str) -> Value {
 }
 
 #[tokio::test]
+async fn late_goal_responses_cannot_start_work_after_interrupt() -> Result<()> {
+    let hub = latest().await?;
+    for (attempt, reject) in [(task(), false), (control("pause"), true)] {
+        let (mut adapter, batch) = codex(json!({}), "Input", "thread")?;
+        let batch = adapter.sync_goal(&hub, &attempt, None, batch).await;
+        let request = first(&batch);
+        assert_eq!(request["method"], "thread/goal/set");
+        assert!(adapter.interrupt().contains(&Effect::Close));
+        let response = if reject {
+            json!({"id":request["id"],"error":{"message":"unsupported"}})
+        } else {
+            json!({"id":request["id"],"result":{}})
+        };
+        assert!(writes(&adapter.receive(response)).is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_and_unreadable_controls_write_nothing() -> Result<()> {
     let hub = latest().await?;
-    for key in ["goal_id", "goal_revision", "lookup_failed"] {
+    for key in ["goal_id", "goal_revision", "lookup_failed", "malformed"] {
         let mut attempt = control("pause");
         let expected = if key == "lookup_failed" {
             attempt["id"] = json!("missing");
+            "turn_failed"
+        } else if key == "malformed" {
+            attempt["message"]["refs"]["goal_action"] = json!({"unknown":true});
             "turn_failed"
         } else {
             attempt["message"]["refs"][key] = json!("older");
@@ -267,12 +289,15 @@ async fn claude_carries_prompt_and_scopes_judgments_to_the_main_turn() -> Result
         format!("/goal {objective}")
     );
     assert_eq!(frames[1]["message"]["content"][0]["text"], "Task prompt");
-    assert_eq!(frames[1]["priority"], "next");
+    assert!(frames[1].get("priority").is_none());
     assert_ne!(frames[0]["uuid"], frames[1]["uuid"]);
     let mut line = json!({"type":"attachment","uuid":"record","parent_tool_use_id":"child",
         "attachment":{"type":"goal_status","condition":objective,"reason":"Keep going"}});
     assert!(adapter.receive(line.clone()).is_empty());
     line["parent_tool_use_id"] = Value::Null;
+    line["isSidechain"] = json!(true);
+    assert!(adapter.receive(line.clone()).is_empty());
+    line["isSidechain"] = json!(false);
     let out = adapter.receive(line.clone());
     let event = row(&out, "goal");
     assert_eq!(event["status"], "active");

@@ -24,8 +24,8 @@ struct Owner {
 
 impl Owner {
     fn from_goal(goal: &Value) -> Option<Self> {
-        let id = goal["id"].as_str()?.trim();
-        (!id.is_empty()).then(|| Self {
+        let id = goal["id"].as_str()?;
+        (!id.trim().is_empty()).then(|| Self {
             id: id.into(),
             revision: goal["updated_at"].clone(),
         })
@@ -80,6 +80,12 @@ impl Adapter {
             ..Default::default()
         };
         let action = string(&refs["goal_action"]);
+        if !refs["goal_action"].is_null()
+            && !refs["goal_action"].is_string()
+            && refs["goal_action"] != false
+        {
+            return self.goal_failure("Invalid goal action");
+        }
         let supported = matches!(self.runtime, Runtime::Codex | Runtime::Claude);
         let request = if !action.is_empty() {
             let path = format!("attempts/{}/goal", string(&attempt["id"]));
@@ -116,8 +122,9 @@ impl Adapter {
             }
         } else {
             let task = &attempt["task"]["goal"];
+            let command = &refs["command"];
             if !supported
-                || !string(&refs["command"]).is_empty()
+                || !(command.is_null() || command == "" || command == false)
                 || matches!(
                     self.turn.prompt.split_whitespace().next(),
                     Some("/compact" | "/review" | "/goal")
@@ -185,8 +192,8 @@ impl Adapter {
                 };
                 frame["message"]["content"][0]["text"] = json!(command);
                 if self.turn.goal.task_start {
-                    self.claude_input(&self.turn.prompt.clone(), true);
-                    batch.extend(self.drain());
+                    // Keep the first frame as the echo fence. The task is ordinary input.
+                    batch.push(Effect::Write(Self::claude_message(&self.turn.prompt)));
                 }
             }
             _ => unreachable!(),
@@ -238,6 +245,7 @@ impl Adapter {
         let mut fields = match self.runtime {
             Runtime::Claude => {
                 if !frame["parent_tool_use_id"].is_null()
+                    || frame["isSidechain"] == true
                     || (frame["attachment"]["type"] != "goal_status"
                         && frame["type"] != "goal_status")
                 {

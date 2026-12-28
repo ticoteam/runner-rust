@@ -475,6 +475,134 @@ relate("profiles", "tests/account_state", "shared_windows_private_logins_and_bot
        "a_spent_window_gives_the_limits_reset")
 
 
+# See docs/iteration_crosswalk.md for the particular shared assertions.
+relate("execute/voice", "src/turn/voice",
+       "only_keeper_primes_and_header_precedes_the_last_instruction",
+       "a_call_primer_takes_the_run_header_before_its_warm_up_line")
+relate("execute/tests", "tests/voice_turns",
+       "resident_codex_and_claude_replace_questions_and_close_mid_reply",
+       "voice_restarts_for_context_and_a_stalled_interrupt_and_meters_the_whole_call",
+       "codex_voice_streams_interrupts_and_resumes_the_call")
+
+fields = "server_selects_compatible_fields_independently"
+relate("execute/tests", "tests/meter",
+       "malformed_counts_are_bounded_and_empty_hops_vanish repeated_codex_progress_counts_only_new_usage",
+       "meter_reports_uncached_input")
+relate("execute/tests", "tests/meter", fields + " fallback_retains_each_used_provider_and_summarizes_the_last",
+       "meter_reports_cache_writes_apart_from_input")
+relate("execute/tests", "tests/meter", fields + " hourly_split_requires_every_positive_write_to_report_it",
+       "meter_reports_one_hour_cache_writes_only_to_a_server_that_takes_them")
+relate("execute/tests", "tests/meter", "request_limit_preserves_order_and_keeps_counting_later_increments",
+       "meter_lists_each_request_up_to_the_cap")
+relate("execute/tests", "tests/meter", fields,
+       "a_segments_usage_carries_the_requests_and_marks_only_a_server_takes")
+relate("execute/tests", "tests/meter", "sign_in_requires_a_matching_marker_and_key_sources_override_it",
+       "replies_lose_local_links_and_billing_reads_the_sign_in")
+
+setup = "registered_setup_retries_explicitly_and_reuses_the_checkout"
+refusal = "worktree_grants_and_refusals_precede_local_state"
+for module, original, current in [
+    ("commands", "doctor_reports_the_summarized_keys_and_a_bot_that_is_not_ready",
+     "diagnostics_retry_transient_inventory_without_starting_a_runner"),
+    ("client", "a_5xx_then_success_retries_with_the_same_idempotency_key", setup),
+    ("client", "a_refusal_keeps_what_the_server_put_beside_code_and_detail", refusal),
+    ("client", "a_4xx_is_not_retried_and_its_error_is_parsed", refusal),
+    ("worktrees", "worktree_paths_stay_inside_the_workspace_and_outside_repos", refusal),
+]:
+    LINKS[(module + ".rs", original)].append(("tests/cli_parity.rs", current))
+relate("gittests", "tests/cli_parity", setup,
+       "a_turns_worktree_add_checks_out_sets_up_and_then_finds_it_ready",
+       "a_failed_setup_is_kept_until_worktree_setup_runs_it_again")
+relate("gittests", "tests/cli_parity", "registered_attach_checks_existing_local_proof_before_reporting_ready",
+       "an_attached_worktree_is_registered_and_certified_ready")
+relate("gittests", "tests/cli_parity", refusal + " offline_registration_is_repeatable_and_attach_checks_the_branch",
+       "worktree_refusals_keep_the_servers_words_and_say_what_is_missing")
+relate("gittests", "tests/worktree_lifecycle", "release_requires_publication_even_after_backup_and_a_stale_fetch",
+       "a_copy_is_not_published_work", "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
+relate("gittests", "tests/worktree_lifecycle", "published_patch_after_a_rebase_allows_release",
+       "a_released_tree_on_the_pre_rebase_copy_of_a_merged_commit_is_freed")
+relate("gittests", "tests/worktree_lifecycle", "interrupted_release_can_be_cancelled_without_losing_new_edits",
+       "a_finished_checkout_on_its_bots_own_computer_still_keeps_ignored_files")
+LINKS[("worktrees.rs", "restore_and_recovery_choose_the_newest_saved_history")].append(
+    ("tests/worktree_lifecycle.rs", "missing_checkout_recovery_spares_other_registrations_and_restores_the_local_tip"))
+
+relate("follow", "tests/follow", "release_order_handles_numeric_preview_segments_and_unknown_builds",
+       "versions_sort_as_release_update_does")
+relate("follow", "tests/follow", "desired_poll_negotiates_reporting_preserves_blips_and_forgets_old_servers",
+       "the_release_report_says_whether_this_runner_started_through_the_old_runner_package")
+relate("follow", "tests/follow", "pinned_status_matrix_covers_retry_and_claim_decisions",
+       "deferral_statuses_obey_the_due_and_claim_rules")
+relate("follow", "tests/follow", "old_and_modern_claim_windows_timeout_only_when_configured",
+       "old_servers_keep_the_update_claim_window",
+       "unfinished_drains_release_claims_on_the_short_schedule_and_reset_after_a_new_release",
+       "a_checkout_without_a_drain_timeout_keeps_claims_closed_until_its_turns_finish")
+relate("follow", "tests/follow", "repeated_launch_refusals_escalate_and_quiet_a_busy_loop",
+       "every_native_prelaunch_failure_defers_and_releases_claims")
+repair = "synthetic_liveness_and_repair_evidence_are_target_specific"
+relate("follow", "tests/follow", repair,
+       "a_repaired_launcher_retries_a_start_failure_once_then_obeys_the_retry_delay",
+       "a_cleared_git_lock_retries_immediately_without_waiting_six_hours")
+relate("follow", "tests/follow", repair + " failed_rollback_and_interrupted_updates_obey_retry_boundaries",
+       "a_live_updater_holds_even_with_stale_status_or_a_new_target_and_a_dead_one_can_retry",
+       "a_refused_update_is_tried_again_once_the_checkout_is_clean_and_on_every_start",
+       "a_failed_update_waits_and_a_due_one_starts_once_idle")
+
+relate("keeper", "tests/kept_sessions", "only_current_parked_attempts_can_be_ended",
+       "only_the_session_an_ended_turn_left_working_is_named_and_ended",
+       "release_if_never_evicts_a_newer_session_for_the_same_thread")
+relate("keeper", "tests/kept_sessions", "expiry_applies_without_a_heartbeat_and_pin_renewal_is_bounded",
+       "an_unused_session_goes_after_two_minutes_and_is_never_taken_after",
+       "background_work_pins_a_session_until_it_ends_or_four_hours_pass")
+relate("keeper", "tests/kept_sessions", "prune_dead_children_before_evicting_the_oldest_valid_child",
+       "the_oldest_goes_past_the_limit_and_every_one_when_the_runner_stops")
+relate("hosts/codex", "tests/kept_sessions", "late_completions_clear_the_pin_and_resume_preserves_the_partial_line",
+       "a_kept_app_server_whose_commands_ended_goes_idle_after_its_turn")
+LINKS[("keeper.rs", "only_the_session_an_ended_turn_left_working_is_named_and_ended")].append(
+    ("tests/runner.rs", "heartbeat_reports_background_work_and_confirms_end_on_the_next_exchange"))
+relate("hosts/antigravity", "tests/kept_sessions", "only_current_parked_attempts_can_be_ended",
+       "a_command_left_after_its_turn_ends_with_its_process_when_that_turn_is_to_end")
+
+relate("execute/tests", "tests/subscription_lifecycle",
+       "rotation_retries_the_same_proposal_without_holding_capacity",
+       "a_login_refreshed_in_a_kept_app_server_goes_back_to_the_hub")
+LINKS[("model_subscriptions.rs", "a_refresh_the_server_refused_is_never_the_next_turns_login_and_an_unsent_one_is")].extend([
+    ("tests/subscription_lifecycle.rs", "reopen_keeps_only_acknowledged_rotations"),
+    ("tests/subscription_lifecycle.rs", "late_acknowledgement_cannot_replace_a_newer_proposal"),
+])
+
+judgments = "claude_carries_prompt_and_scopes_judgments_to_the_main_turn"
+LINKS[("goals.rs", "waiting_lines_and_objectives_read_as_python_does")].extend([
+    ("tests/native_goals.rs", "objective_suffix_fits_by_character_count"),
+    ("tests/native_goals.rs", "codex_distinguishes_waiting_limits_and_clear"),
+    ("tests/native_goals.rs", judgments),
+])
+LINKS[("goals.rs", "claude_goal_records_become_goal_events")].append(("tests/native_goals.rs", judgments))
+relate("hosts/claude", "tests/native_goals", judgments,
+       "start_goal_turn_delivers_task_prompt_behind_goal_without_pipe_race",
+       "transcript_goal_records_are_each_seen_once_across_polls")
+# Policy refusal occurs on goal/set here and on turn/start in the reference.
+relate("execute/tests", "tests/native_goals", "refused_task_set_keeps_the_prompt_but_never_retries_policy_failure",
+       "a_codex_managed_requirement_refusing_a_task_goal_turn_is_not_sent_again_as_a_plain_turn")
+
+registration = "virtual_registration_migrates_on_save_and_rejects_ambiguous_metadata"
+for original in ("computer_login_selection_waits_for_the_server_handshake_and_survives_rollback",
+                 "add_and_list_write_the_registration"):
+    LINKS[("profiles.rs", original)].append(("tests/profiles.rs", registration))
+remove = "confirmed_remove_retains_other_tools_then_unlists_and_cleans_assignments"
+refused = "refused_or_unverified_actions_do_not_mutate_or_echo_input"
+relate("profiles", "tests/profiles", f"{remove} {refused}",
+       "a_removed_profile_leaves_runner_json_and_its_folder_but_not_the_default_or_a_foreign_folder")
+relate("login_tests", "tests/profiles",
+       f"{remove} {refused} uncertain_logout_suppresses_shared_key_but_uncertain_removal_keeps_profile",
+       "remove_waits_for_tico_runs_alone_on_the_subscription_and_keeps_a_login_it_cannot_check")
+relate("login_tests", "tests/profiles",
+       f"{refused} sign_out_shared_restore_and_switch_reset_only_the_replaced_login",
+       "sign_out_and_switch_account_on_the_computers_own_codex_login")
+relate("login_tests", "tests/profiles", "connect_retries_with_a_fixed_marker_and_leaves_the_computer_alone",
+       "an_antigravity_connect_signs_in_on_the_side_and_counts_only_what_agy_accepts",
+       "connect_captures_the_result_and_leaves_the_computers_own_login")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
@@ -588,8 +716,9 @@ def main():
     print(f"The mappings use {len(linked)} distinct rewrite checks. Each mapping indicates "
           "a shared assertion only. Results are for individual rewrite checks. "
           "No reference tests ran here. A passing check establishes neither a full match nor parity. "
-          f"See [scope and gaps]({base}/docs/coverage.md) and "
-          f"[assertion limits]({base}/docs/crosswalk.md).\n")
+          f"See [scope and gaps]({base}/docs/coverage.md), "
+          f"[assertion limits]({base}/docs/crosswalk.md) and "
+          f"[additional assertion limits]({base}/docs/iteration_crosswalk.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:
