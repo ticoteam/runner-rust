@@ -84,7 +84,7 @@ impl Hub {
         Ok(Self { base, client })
     }
 
-    fn request(&self, path: &str, post: Option<(&Value, &str)>) -> Result<reqwest::RequestBuilder> {
+    pub(crate) fn request(&self, path: &str, post: Option<(&Value, &str)>) -> Result<reqwest::RequestBuilder> {
         for part in path.split('/') {
             segment(part)?;
         }

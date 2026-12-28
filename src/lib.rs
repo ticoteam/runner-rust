@@ -3,3 +3,4 @@ pub mod delivery;
 pub mod hub;
 pub mod manifest;
 pub mod jobs;
+pub mod state;
