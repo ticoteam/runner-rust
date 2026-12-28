@@ -34,6 +34,7 @@ struct Record {
 enum Case {
     Features,
     Pushes,
+    ReplayClaim,
     Empty,
     NoHost,
 }
@@ -133,11 +134,14 @@ async fn post_to_hub(
                 if hub.case == Case::NoHost {
                     config["harness"] = json!("codex");
                 }
-                return Json(json!({"attempt":{"id":"live","lane":"main","bot":"ops",
+                let mut attempt = json!({"id":"live","lane":"main","bot":"ops",
                     "job_id":"job","task":{"id":"issue"},"conversation":{"id":"room"},
                     "message":{"id":"message","body":"reply","from_actor":"human:fixture"},
-                    "config":config,"lease_seconds":60}}))
-                .into_response();
+                    "config":config,"lease_seconds":60});
+                if hub.case == Case::ReplayClaim {
+                    attempt["worktrees"] = json!([{"path":"tasks/issue"}]);
+                }
+                return Json(json!({"attempt":attempt})).into_response();
             }
             json!({"attempt":{"id":"live","lane":"main","bot":"ops","job_id":"job",
                 "message":{"id":"message","body":"reply","from_actor":"human:fixture"},
@@ -222,21 +226,25 @@ async fn run_case(initial: bool, change: Option<bool>, case: Case) -> Result<()>
         &config,
         json!({"url":url,"synthetic":true,"capacity":1}).to_string(),
     )?;
-    let mut runner = Command::new(env!("CARGO_BIN_EXE_tico-runner"))
-        .env_clear()
-        .env("TMPDIR", std::env::temp_dir())
-        .current_dir(root.path())
-        .arg("--config")
-        .arg(&config)
-        .args(["run", "--once"])
-        .kill_on_drop(true)
-        .spawn()?;
+    let launch = || {
+        Command::new(env!("CARGO_BIN_EXE_tico-runner"))
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .current_dir(root.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["run", "--once"])
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let mut runner = launch()?;
     if case != Case::NoHost {
         timeout(Duration::from_secs(10), hub.partial.notified()).await?;
         advance(&hub, 1).await?;
         assert!(hub.record.lock().unwrap().results.is_empty());
     }
-    if case == Case::Pushes {
+    let publishes = matches!(case, Case::Pushes | Case::ReplayClaim);
+    if publishes {
         pushes::publish(tree.as_ref().unwrap(), "first")?;
         pushes::publish(tree.as_ref().unwrap(), "second")?;
     }
@@ -253,6 +261,12 @@ async fn run_case(initial: bool, change: Option<bool>, case: Case) -> Result<()>
         pushes::publish(path, "after the saved result")?;
     }
     advance(&hub, 2).await?;
+    if case == Case::ReplayClaim {
+        // The hub has the completion but the first process can never see
+        // the receipt. Startup must deliver the saved observation as is.
+        runner.kill().await?;
+        runner = launch()?;
+    }
     hub.retry.notify_one();
     let status = timeout(Duration::from_secs(12), runner.wait()).await??;
     server.abort();
@@ -278,7 +292,7 @@ async fn run_case(initial: bool, change: Option<bool>, case: Case) -> Result<()>
     if case != Case::Features {
         let enabled = change.unwrap_or(initial) && case != Case::NoHost;
         assert_eq!(r.listings, usize::from(enabled));
-        if enabled && case == Case::Pushes {
+        if enabled && publishes {
             assert_eq!(result["pushes"], json!([{"path":"tasks/issue","count":2}]));
         } else {
             assert!(result.get("pushes").is_none());
@@ -337,11 +351,14 @@ mod pushes {
         Ok(store.join("jobs/workspace/tasks/issue"))
     }
 
-    pub(super) async fn links(State(hub): State<Shared>) -> Json<Value> {
+    pub(super) async fn links(State(hub): State<Shared>) -> Response {
         hub.record.lock().unwrap().listings += 1;
+        if hub.case == Case::ReplayClaim {
+            return refused();
+        }
         let row = json!({"owner":"bot:ops","task_id":"issue","path":"tasks/issue",
                          "repo":"test/project","link_id":"reference","branch":"topic"});
-        Json(json!({"worktrees":[row,row]}))
+        Json(json!({"worktrees":[row,row]})).into_response()
     }
 
     pub(super) fn publish(tree: &FsPath, message: &str) -> Result<()> {
@@ -378,6 +395,11 @@ mod pushes {
     #[tokio::test]
     async fn pushes_disabled_during_output_stay_absent_on_retry() -> Result<()> {
         run_case(true, Some(false), Case::Pushes).await
+    }
+
+    #[tokio::test]
+    async fn claimed_pushes_survive_listing_failure_and_restart_without_a_receipt() -> Result<()> {
+        run_case(true, Some(true), Case::ReplayClaim).await
     }
 
     #[tokio::test]
