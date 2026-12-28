@@ -179,13 +179,13 @@ impl Attempt {
     fn check(&self, id: &str, ran: bool, db: &Connection, flights: &[Value]) -> Result<Instant> {
         assert_eq!(self.completions.len(), 1, "{id}");
         let (received, body) = &self.completions[0];
-        let (phase, ack, saved): (String, usize, String) = db.query_row(
+        let (phase, ack, saved): (String, i64, String) = db.query_row(
             "SELECT phase,ack,completion FROM attempts WHERE id=?1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!(phase, "synced");
-        assert_eq!(ack, self.events.len());
+        assert_eq!(usize::try_from(ack)?, self.events.len());
         assert_eq!(serde_json::from_str::<Value>(&saved)?, *body);
 
         let mut rows = flights

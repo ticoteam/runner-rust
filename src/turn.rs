@@ -1818,8 +1818,12 @@ impl Engine {
             let claude_due = worker.adapter.claude_deadline();
             effects = tokio::select! {
                 _=async{if let Some(at)=claude_due{sleep_until(at).await}},if grace.is_none() && claude_due.is_some()=>{
-                    let _=worker.child.kill().await;
-                    worker.adapter.claude_timeout()
+                    if let Some(done) = worker.adapter.claude_summary_ready() {
+                        done
+                    } else {
+                        let _=worker.child.kill().await;
+                        worker.adapter.claude_timeout()
+                    }
                 },
                 _=inbox.timeout(),if grace.is_none() && worker.adapter.steer_pending()=>{
                     let _=worker.child.kill().await;

@@ -10,6 +10,7 @@ pub(super) struct Stream {
     calls_by_task: HashMap<String, String>,
     background: HashSet<String>,
     awaiting_summary: bool,
+    summary_by: Option<Instant>,
     answered: Option<Answer>,
     sent: Vec<String>,
     unread: HashSet<String>,
@@ -463,6 +464,8 @@ impl Adapter {
         let uuid = string(&frame["uuid"]).to_owned();
         let state = &mut self.turn.claude;
         state.answered = None;
+        state.summary_by = None;
+        state.awaiting_summary = false;
         state.unread.insert(uuid.clone());
         state.sent.push(uuid);
         self.write(frame);
@@ -482,6 +485,15 @@ impl Adapter {
                 return;
             }
             state.echo_by = None;
+        }
+        if main
+            && matches!(
+                string(&frame["type"]),
+                "assistant" | "stream_event" | "result"
+            )
+        {
+            state.awaiting_summary = false;
+            state.summary_by = None;
         }
         if main && frame["type"] == "user" && state.replay(frame) {
             return;
@@ -675,6 +687,7 @@ impl Adapter {
         match string(&frame["subtype"]) {
             "init" if main => {
                 self.turn.claude.awaiting_summary = false;
+                self.turn.claude.summary_by = None;
                 if let Some(sid) = frame["session_id"].as_str().filter(|sid| !sid.is_empty()) {
                     self.thread = Some(sid.to_owned());
                     self.confirmed = true;
@@ -689,6 +702,16 @@ impl Adapter {
                     .filter(|task| task["ambient"] != true && task["awaited"] != true)
                     .map(|task| string(&task["task_id"]).to_owned())
                     .collect();
+                // Give an already queued summary a chance to arrive. A
+                // notification does not promise that another init will follow.
+                let state = &mut self.turn.claude;
+                if !state.background.is_empty() {
+                    state.summary_by = None;
+                } else if state.awaiting_summary && state.answered.is_some() {
+                    state
+                        .summary_by
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(500));
+                }
                 self.claude_finish_ready();
             }
             "task_started" => {
@@ -951,10 +974,26 @@ impl Adapter {
             return None;
         }
         let state = &self.turn.claude;
-        [state.echo_by, state.read_by, state.limit_by]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            state.echo_by,
+            state.read_by,
+            state.limit_by,
+            state.summary_by,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(crate) fn claude_summary_ready(&mut self) -> Option<Vec<Effect>> {
+        let at = self.turn.claude.summary_by?;
+        if self.claude_deadline()? != at || Instant::now() < at {
+            return None;
+        }
+        self.turn.claude.summary_by = None;
+        self.turn.claude.awaiting_summary = false;
+        self.claude_finish_ready();
+        Some(self.drain())
     }
 
     pub(crate) fn claude_timeout(&mut self) -> Vec<Effect> {
