@@ -678,19 +678,27 @@ impl Plan {
     }
 
     pub fn prompt(&self, attempt: &Value) -> String {
+        self.render_prompt(attempt, self.why)
+    }
+
+    pub(crate) fn replacement_prompt(&self, attempt: &Value) -> String {
+        self.render_prompt(attempt, Some("not_found"))
+    }
+
+    fn render_prompt(&self, attempt: &Value, why: Option<&str>) -> String {
         let mut input = attempt.clone();
-        let replacement = matches!(
-            self.why,
-            Some("not_found" | "resume_failed" | "compact_failed")
-        );
-        if replacement && self.previous.thread.is_none() && input["moved_history"].is_array() {
+        let replacement = matches!(why, Some("not_found" | "resume_failed" | "compact_failed"));
+        if replacement
+            && (self.previous.thread.is_none() || why != self.why)
+            && input["moved_history"].is_array()
+        {
             input["history"] = input["moved_history"].take();
         }
         let after = self.previous.cursor.as_deref().filter(|id| !id.is_empty());
         let pack = !self.clear
-            && ((self.side && self.why.is_some())
+            && ((self.side && why.is_some())
                 || (self.previous.away && after.is_none())
-                || (self.replay && matches!(self.why, Some("none_saved" | "fresh" | "forked")))
+                || (self.replay && matches!(why, Some("none_saved" | "fresh" | "forked")))
                 || (replacement
                     && (after.is_none()
                         || matches!(self.runtime.as_str(), "antigravity" | "agy"))));
@@ -709,7 +717,7 @@ impl Plan {
         input["config"]["runtime"] = json!(self.runtime);
         input["config"]["model"] = json!(self.model);
         input["_task_lane"] = json!(self.task);
-        input["_resumed"] = json!(self.why.is_none());
+        input["_resumed"] = json!(why.is_none());
         input["_replaced"] = json!(replacement);
         input["_side"] = json!(self.side);
         input["_side_ran"] = json!(self.previous.away || self.side);
@@ -720,7 +728,7 @@ impl Plan {
                 "This fallback turn uses model {}. Check for work in the main session.",
                 json!(self.model)
             ));
-            if self.why.is_none() {
+            if why.is_none() {
                 tail.push("This fallback session has resumed. Check changes made elsewhere since your previous turn.".into());
             }
         }
@@ -737,9 +745,9 @@ impl Plan {
             );
         }
         if replacement {
-            let reason = if self.why == Some("compact_failed") {
+            let reason = if why == Some("compact_failed") {
                 "The previous session could not be compacted."
-            } else if self.why == Some("not_found") {
+            } else if why == Some("not_found") {
                 "The prior transcript is unavailable here."
             } else {
                 "The provider could not resume the prior transcript."
@@ -790,6 +798,16 @@ impl Plan {
     /// Stage a confirmed ID under this reservation. A later Clear can delete
     /// the reservation even while the provider is still running.
     pub fn stage(&mut self, confirmed: Option<&str>, outcome: &str, error: &Value) -> Result<()> {
+        self.stage_with_drain(confirmed, outcome, error, None)
+    }
+
+    pub(crate) fn stage_with_drain(
+        &mut self,
+        confirmed: Option<&str>,
+        outcome: &str,
+        error: &Value,
+        drained_goal: Option<String>,
+    ) -> Result<()> {
         let Some(slot) = &self.slot else {
             return Ok(());
         };
@@ -809,12 +827,16 @@ impl Plan {
         let job = self.job.clone().filter(|_| {
             outcome == "interrupted" || (outcome == "failed" && providers::is_limit(text(error)))
         });
+        let mut prompt = PromptState::default();
+        if !switched && outcome == "completed" {
+            prompt = self.draft.get_mut().unwrap().clone();
+        } else if !switched && outcome == "interrupted" && self.resumable() {
+            // Only a native set witnessed before a safe drain may survive.
+            // The interrupted prompt and context are still uncommitted.
+            prompt.native_goal = drained_goal;
+        }
         let proposal = Proposal {
-            prompt: if outcome == "completed" && !switched {
-                self.draft.get_mut().unwrap().clone()
-            } else {
-                PromptState::default()
-            },
+            prompt,
             discard: self.chat_side && job.is_none(),
             thread: thread.to_owned(),
             cursor: if outcome == "completed" {
@@ -951,6 +973,46 @@ pub fn prune(store: &Store) -> Result<()> {
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_drain_cannot_commit_a_new_goal_receipt_or_cursor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        let open = |id: &str| {
+            let turn = json!({"id":id,"bot":"test","conversation":{"id":"c"},
+                "message":{"id":id},"config":{"session":"task","runtime":"codex","model":"synthetic"}});
+            let mut settings = turn["config"].clone();
+            Plan::open(&store, &turn, &mut settings, false)
+        };
+        let mut prior = open("prior")?;
+        prior.set_native_goal(Some("prior-receipt".into()));
+        prior.stage(Some("thread"), "completed", &Value::Null)?;
+        settle(&store, "prior", true)?;
+
+        let mut rejected = open("rejected")?;
+        rejected.stage_with_drain(
+            Some("thread"),
+            "interrupted",
+            &Value::Null,
+            Some("next-receipt".into()),
+        )?;
+        settle(&store, "rejected", false)?;
+        let mut resumed = open("resumed")?;
+        assert_eq!(resumed.native_goal(), Some("prior-receipt"));
+        assert_eq!(resumed.previous.cursor.as_deref(), Some("prior"));
+        assert!(resumed.previous.interrupted);
+        resumed.stage_with_drain(
+            Some("replacement"),
+            "interrupted",
+            &Value::Null,
+            Some("next-receipt".into()),
+        )?;
+        settle(&store, "resumed", true)?;
+        let next = open("later")?;
+        assert_eq!(next.previous.thread.as_deref(), Some("replacement"));
+        assert!(next.native_goal().is_none());
+        Ok(())
+    }
 
     #[test]
     fn a_stale_confirmation_cannot_reclaim_a_cleared_primary() -> Result<()> {

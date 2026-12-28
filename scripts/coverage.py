@@ -1444,6 +1444,42 @@ relate("model_exit/tests", "src/integrations/model_exit/wire",
        "model_exit_caps_the_body_at_32_mib_including_on_the_wire")
 
 
+relate("browser_exit", "tests/model_fixture",
+       "managed_browser_selection_reads_only_fixed_pages_and_cancels_pending_reads",
+       "an_open_names_a_tunnel_and_a_one_use_ticket")
+
+retired = "src/jobs/worktrees/retired/tests"
+relate("worktrees", retired, "published_history_advances_a_compatible_local_branch "
+       "separate_local_work_blocks_registration_until_a_snapshot_joins_it",
+       "retired_recovery_fetches_published_history_and_rejects_separate_local_work")
+relate("worktrees", retired, "missing_source_ignores_a_stale_fetch_and_local_tip_on_replay "
+       "fallback_must_be_new_and_match_the_record",
+       "retired_recovery_missing_origin_branch_uses_a_new_default_branch")
+relate("worktrees", retired, "rewritten_or_incomplete_reports_leave_the_branch_absent",
+       "retired_recovery_refuses_origin_history_without_the_published_head",
+       "retired_recovery_checks_the_computer_head_when_the_push_report_is_older")
+relate("drive", "tests/goal_drain",
+       "repeated_updates_yield_the_same_active_goal_until_the_continuation_finishes",
+       "drain_keeps_a_native_goal_active_for_its_continuation")
+agy_turn = "tests/agy_usage"
+relate("hosts/antigravity", agy_turn, "newest_prompt_decides_in_both_orders_and_usage_is_per_turn",
+       "usage_counts_read_as_python_int_reads_them_in_an_answer_and_across_steers")
+relate("hosts/antigravity", agy_turn, "mask_complete_question_and_diagnostics_before_character_limits",
+       "a_question_is_redacted_whole_before_it_is_shortened")
+relate("hosts/antigravity", agy_turn, "only_an_optional_missing_session_may_be_replaced",
+       "a_turn_that_must_continue_its_conversation_stops_rather_than_start_another",
+       "a_conversation_agy_did_not_resume_is_replaced_and_the_turn_runs_once")
+relate("hosts/antigravity", "tests/acp_selection",
+       "managed_selection_failure_retires_the_worker_and_preserves_the_binding",
+       "a_conversation_agy_did_not_resume_is_given_everything_when_there_is_more",
+       "a_replacement_refused_before_any_work_keeps_the_saved_record")
+relate("hosts/antigravity", agy_turn, "resume_never_replaces_auth_or_google_transport_failures",
+       "signed_out_ignores_oauth_network_and_dns_errors")
+relate("hosts/antigravity", agy_turn, "newest_rpc_error_waits_for_earlier_answers_and_exposes_only_safe_details",
+       "a_quota_error_sent_as_json_keeps_its_reset")
+relate("hosts/antigravity", agy_turn, "work_or_success_commits_a_replacement_even_if_the_prior_id_was_lost",
+       "a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

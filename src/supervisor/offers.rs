@@ -6,6 +6,7 @@ use serde_json::Value;
 enum Gate {
     Base,
     ModelExit,
+    BrowserExit,
     Logins,
     Claude,
     Plain,
@@ -38,6 +39,7 @@ const OFFERS: &[(&str, Gate, i8)] = &[
     ("inbox_rewrites_v2", Inbox, 4),
     ("attempt_credentials_v1", Grants, 12),
     ("model_subscription_activation_v1", Base, 27),
+    ("browser_exit_v1", BrowserExit, 28),
     ("threads_v1", Base, 26),
     ("harness_allocation_v1", Base, 25),
     ("make_page", Base, 24),
@@ -65,6 +67,7 @@ const OFFERS: &[(&str, Gate, i8)] = &[
 ];
 
 pub(super) struct Enabled {
+    pub browser_exit: bool,
     pub model_exit: bool,
     pub logins: bool,
     pub claude: bool,
@@ -86,6 +89,7 @@ impl Enabled {
                 match gate {
                     Base => true,
                     ModelExit => self.model_exit,
+                    BrowserExit => self.browser_exit,
                     Linux => cfg!(target_os = "linux"),
                     Logins => self.logins,
                     Claude => self.claude,

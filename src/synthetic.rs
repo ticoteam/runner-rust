@@ -16,7 +16,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     }
     let mut drain_observer = None;
     let mut thread = Uuid::new_v4().to_string();
-    if matches!(runtime, "claude" | "claude-code") && case == "plan-resume" {
+    let mut claude_resume = false;
+    if matches!(runtime, "claude" | "claude-code") && matches!(case, "plan-resume" | "drain-wait") {
         // The adapter puts its own session last, after any parent fork ID.
         let args: Vec<_> = std::env::args().skip(4).collect();
         let target = args
@@ -25,6 +26,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             .find(|pair| matches!(pair[0].as_str(), "--session-id" | "--resume"))
             .ok_or_else(|| anyhow::anyhow!("missing Claude fixture session"))?;
         thread = Uuid::parse_str(&target[1])?.to_string();
+        claude_resume = target[0] == "--resume";
     }
     let mut turn = String::new();
     let mut pi_round = 0;
@@ -334,7 +336,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
                 )?;
-                if case == "goal-continue" {
+                if matches!(case, "goal-continue" | "goal-drain") {
                     turn = Uuid::new_v4().to_string();
                     let continuation = "Synthetic continuation";
                     send(
@@ -346,6 +348,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     send(
                         json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{"id":"second","type":"agentMessage","phase":"final_answer","text":continuation}}}),
                     )?;
+                    if case == "goal-drain"
+                        && !p["input"][0]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("Finish the draft"))
+                    {
+                        // Hold this autonomous turn for a supervisor interrupt.
+                        continue;
+                    }
                     send(
                         json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":{"status":"complete","objective":"Complete the report"}}}),
                     )?;
@@ -360,6 +370,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
             }
             ("codex", "turn/interrupt" | "turn/steer") => {
+                if case == "goal-drain" {
+                    anyhow::ensure!(method == "turn/interrupt");
+                    anyhow::ensure!(p["turnId"] == turn && p["threadId"] == thread);
+                    send(
+                        json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":{"status":"blocked"}}}),
+                    )?;
+                    send(json!({"method":"thread/goal/cleared","params":{"threadId":thread}}))?;
+                }
                 if method == "turn/steer" {
                     anyhow::ensure!(p["expectedTurnId"] == turn && p["threadId"] == thread);
                     let item = json!({"type":"userMessage","id":"input",
@@ -445,6 +463,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                                 .and_then(|n| n.to_str())
                                 .is_some_and(|v| Uuid::parse_str(v).is_ok())
                     );
+                    if claude_resume {
+                        let marker = home.join(".drain-interrupt").symlink_metadata()?;
+                        anyhow::ensure!(marker.is_file() && marker.len() > 0);
+                        let text = "Resumed report";
+                        send(
+                            json!({"type":"assistant","message":{"id":"finished","role":"assistant",
+                            "content":[{"type":"text","text":text}]}}),
+                        )?;
+                        send(json!({"type":"result","subtype":"success","is_error":false,
+                            "result":text,"stop_reason":"end_turn"}))?;
+                        continue;
+                    }
                     drain_observer =
                         Some(std::fs::File::create_new(home.join(".drain-interrupt"))?);
                     send(
@@ -541,6 +571,11 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("antigravity" | "agy", "session/new" | "session/resume" | "session/load") => {
                 if let Some(old) = p["sessionId"].as_str() {
+                    if case == "acp-refuse-replacement" {
+                        resumed = true;
+                        send(json!({"id":id,"error":{"code":-32603,"message":"Unavailable"}}))?;
+                        continue;
+                    }
                     thread = old.into();
                 }
                 send(answer(json!({"sessionId":thread,"configOptions":[]})))?;
@@ -577,6 +612,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("antigravity" | "agy", "session/prompt") => {
                 anyhow::ensure!(!waiting_for_cancel, "unanswered idle permission");
+                if case == "acp-refuse-replacement" && resumed {
+                    let prompt = p["prompt"][0]["text"].as_str().unwrap_or_default();
+                    anyhow::ensure!(prompt.contains("earlier public fixture"));
+                    anyhow::ensure!(!prompt.contains("limited fixture"));
+                    send(json!({"id":id,"error":{"code":-32603,
+                        "message":"Replacement refused token=fixture-canary"}}))?;
+                    continue;
+                }
                 let text = if approval_cancelled {
                     "permission cancelled"
                 } else {

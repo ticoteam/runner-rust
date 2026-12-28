@@ -276,6 +276,7 @@ async fn managed_selection_failure_retires_the_worker_and_preserves_the_binding(
     for (case, reason) in [
         ("acp-refuse-model", "session/set_config_option"),
         ("acp-bare-effort", "model list"),
+        ("acp-refuse-replacement", "Replacement refused"),
     ] {
         let root = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -335,17 +336,30 @@ async fn managed_selection_failure_retires_the_worker_and_preserves_the_binding(
             assert!(saved.is_string());
             let mut required = claim("required");
             required["continue_thread"] = saved.clone();
-            hub.queue.extend([claim("resume"), required]);
+            let mut resume = claim("resume");
+            resume["history"] = json!([
+                {"id":"prior","from_actor":"bot:test","body":"earlier public fixture"},
+                {"id":"private","body":"limited fixture","audience_limited":true}
+            ]);
+            hub.queue.extend([resume, required]);
             saved
         };
         run().await?;
         server.abort();
         let hub = state.lock().unwrap();
-        assert_eq!(hub.started, [saved.clone(), saved.clone(), saved]);
+        assert_eq!(hub.started.len(), 3);
+        assert_eq!(hub.started[2], saved);
+        assert_eq!(hub.started[1] != saved, case == "acp-refuse-replacement");
         assert_eq!(hub.completed.len(), 3);
-        for result in &hub.completed[1..] {
+        for (index, result) in hub.completed.iter().enumerate().skip(1) {
             assert_eq!(result["outcome"], "failed");
+            let reason = if case == "acp-refuse-replacement" && index == 2 {
+                "No conversation found"
+            } else {
+                reason
+            };
             assert!(result["text"].as_str().unwrap().contains(reason));
+            assert!(!result.to_string().contains("fixture-canary"));
             assert_eq!(result["session"]["kind"], "resumed");
             assert_eq!(result["timings"]["warm"], false);
         }

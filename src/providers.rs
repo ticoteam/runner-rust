@@ -400,7 +400,7 @@ impl Adapter {
             Ok(frame) => self.receive(frame),
             Err(_) => {
                 if self.runtime == Runtime::Antigravity && self.active() {
-                    self.turn.acp.note(line);
+                    self.acp_banner(line);
                 }
                 vec![]
             }
@@ -507,11 +507,16 @@ impl Adapter {
             if self.active() && self.turn.interrupt.is_some() {
                 self.finish(json!({"status":"interrupted"}));
             } else if self.active() {
-                let detail = if self.turn.acp.junk.is_empty() {
-                    stderr.trim()
-                } else {
-                    self.turn.acp.junk.trim()
-                };
+                let safe;
+                let detail =
+                    if self.runtime == Runtime::Antigravity && self.turn.acp.junk.is_empty() {
+                        safe = self.acp_diagnostic(stderr);
+                        safe.trim()
+                    } else if self.turn.acp.junk.is_empty() {
+                        stderr.trim()
+                    } else {
+                        self.turn.acp.junk.trim()
+                    };
                 let mut reason = format!("Process exited (exit code {code})");
                 if !detail.is_empty() {
                     reason.push_str(": ");
@@ -538,6 +543,8 @@ impl Adapter {
         if self.turn.active {
             if self.runtime == Runtime::Pi {
                 self.pi_report.record(&self.turn);
+            } else if self.runtime == Runtime::Antigravity {
+                self.acp_settle();
             }
             self.turn.active = false;
             self.emit(kind, fields);

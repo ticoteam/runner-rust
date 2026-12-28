@@ -99,3 +99,7 @@ input, output and cost are unknown.
 All four interruptions arrived near the 1,000 ms cap. All four completions arrived before the ordinary 10,000 ms request timeout. The extra 635 ms between interrupt and completion on fallback has no phase attribution in this sample. This run does not establish a latency distribution.
 
 The supervisor previously ignored the update override in the running-turn clock. The driver also awaited an outstanding poll even after the cap. The new clock applies the local override to both kinds of update deadline. The terminal read consumes a ready response first and can abandon a pending request at drain or lease loss. The pause-clock case covers both poll states. The separate [post-stop regression](../tests/runner.rs) passed in [74c600c](https://github.com/ticoteam/runner-rust/actions/runs/52333040534). A late human message was persisted as carried without acknowledgment or a second prompt.
+
+## Follow-up restart probe
+
+The next revision extends the normal case with a second managed runner on the same temporary store. During the held poll the hub writes a small binary draft into the active workspace. The synthetic Claude child reads the adapter's final session argument, requires a nonempty interrupt marker on resume and returns a distinct answer. The test checks the thread, completed reply, resumed session classification, cleared interruption bit, single workspace and exact draft bytes. This extension postdates the timing table. No timing of the restart is included there.

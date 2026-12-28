@@ -1,6 +1,7 @@
 //! A single owner mutates the in-memory windows. Network waits are concurrent
 //! across profiles, while each profile waits for its preceding report.
 mod window;
+pub(in crate::integrations) use window::notebook;
 
 #[cfg(test)]
 mod tests;

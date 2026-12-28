@@ -436,6 +436,7 @@ struct Report {
     busy: Option<Value>,
     continues: bool,
     yielded: bool,
+    drained_goal: Option<String>,
     refused: bool,
     undelivered: Vec<(String, String)>,
     inputs_seen: HashSet<String>,
@@ -1299,7 +1300,7 @@ impl Engine {
                 _=control.wait_for(|v| *v!=Control::Run)=>None,
                 result=tokio::time::timeout(Duration::from_secs(30),worker.open_session(opening,&self.store,id))=>Some(result),
             };
-            let effects = match prepared {
+            let mut effects = match prepared {
                 None => {
                     stream.abort().await;
                     return self.unstarted(id, &control).await;
@@ -1324,6 +1325,11 @@ impl Engine {
                     break;
                 }
             };
+            if call.is_none() {
+                worker
+                    .adapter
+                    .acp_replacement_prompt(&mut effects, || plan.replacement_prompt(&placed));
+            }
             if first {
                 let started =
                     json!({"thread_id":original.as_deref().or_else(||worker.adapter.thread_id())});
@@ -1458,7 +1464,12 @@ impl Engine {
                 .adapter
                 .thread_id()
                 .filter(|_| worker.adapter.confirmed());
-            plan.stage(thread, report.outcome, &report.error)?;
+            let drained_goal = if matches!(*control.borrow(), Control::Drain { safe: true }) {
+                report.drained_goal.take()
+            } else {
+                None
+            };
+            plan.stage_with_drain(thread, report.outcome, &report.error, drained_goal)?;
             notes = plan.notes();
             if index == 0 {
                 primary_limited = report.limit;
@@ -1734,6 +1745,16 @@ impl Engine {
                 report,
                 grace.is_none() && *control.borrow() == Control::Run,
             );
+            if grace.is_none() && *control.borrow() != Control::Run {
+                if matches!(*control.borrow(), Control::Drain { safe: true }) {
+                    report.drained_goal = worker.adapter.prepare_goal_drain();
+                }
+                if worker.adapter.active() {
+                    grace = Some(Instant::now() + Duration::from_secs(2));
+                    effects = worker.adapter.interrupt();
+                    continue;
+                }
+            }
             if grace.is_none()
                 && *control.borrow() == Control::Run
                 && let Some(batch) = worker.adapter.advance_goal(report.outcome == "completed")
@@ -1785,11 +1806,6 @@ impl Engine {
                 }
                 break;
             }
-            if *control.borrow() != Control::Run && grace.is_none() {
-                grace = Some(Instant::now() + Duration::from_secs(2));
-                effects = worker.adapter.interrupt();
-                continue;
-            }
             let timer = worker.adapter.goal_timer();
             let watching = grace.is_none() && worker.adapter.goal_running();
             checking_goal &= watching;
@@ -1825,6 +1841,7 @@ impl Engine {
                             authority.signal.send_replace(Control::Lost);
                             Vec::new()
                         }
+                        Ok(_) if *control.borrow() != Control::Run => Vec::new(),
                         Ok(latest) => {
                             let effects = worker.adapter.check_goal(&latest);
                             if can_poll && !worker.adapter.goal_controlled() {

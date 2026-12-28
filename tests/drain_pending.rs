@@ -18,6 +18,7 @@ use std::{
 use tempfile::TempDir;
 use tokio::{net::TcpListener, process::Command, sync::Notify, time::timeout};
 
+const DRAFT: &[u8] = b"Draft during provider output\x00\xff\n";
 struct Stamp {
     mono: Instant,
     wall_us: u128,
@@ -80,7 +81,8 @@ impl Hub {
         for entry in fs::read_dir(&self.work)? {
             let path = entry?.path().join(".drain-interrupt");
             if path.is_file() && path.metadata()?.len() == 0 {
-                ensure!(observer.replace(File::open(path)?).is_none());
+                ensure!(observer.replace(File::open(&path)?).is_none());
+                fs::write(path.with_file_name("draft.bin"), DRAFT)?;
             }
         }
         trace.held = Some((arrived, observer.context("no active Claude observer")?));
@@ -147,6 +149,7 @@ fn claim(case: &str) -> Value {
             "synthetic_case":"drain-wait","capture_stream":"on"}});
     match case {
         "normal" => (),
+        "resume" => row["message"]["body"] = json!("Finish the report"),
         "seed" => row["message"]["body"] = json!("Seed prior session"),
         "fresh" => row["fresh_session"] = json!(true),
         "stateless" => row["config"]["stateless"] = json!(true),
@@ -204,7 +207,7 @@ async fn run(root: &TempDir, case: &str) -> Result<Trace> {
         .arg("--config")
         .arg(config)
         .arg("run");
-    if case == "seed" {
+    if matches!(case, "seed" | "resume") {
         command.arg("--once");
     }
     let output = timeout(Duration::from_secs(16), command.output()).await;
@@ -353,7 +356,19 @@ async fn only_a_saved_primary_can_yield_while_inputs_are_unanswered() -> Result<
         .context("missing primary")?
         .to_owned();
     metrics.push(normal.check("normal")?);
-    assert_eq!(bindings(&root)?, [(saved, false, true)]);
+    assert_eq!(bindings(&root)?, [(saved.clone(), false, true)]);
+    let resumed = run(&root, "resume").await?;
+    let (_, body) = resumed.complete.context("no continuation result")?;
+    assert_eq!(resumed.thread, saved);
+    assert_eq!(body["outcome"], "completed");
+    assert_eq!(body["session"]["kind"], "resumed");
+    assert_eq!(body["text"], "Resumed report");
+    assert!(resumed.held.is_none() && resumed.updates.is_empty());
+    assert_eq!(bindings(&root)?, [(saved, false, false)]);
+    let mut workspaces = fs::read_dir(root.path().join("runner-state/work"))?;
+    let workspace = workspaces.next().context("no workspace")??.path();
+    assert!(workspaces.next().is_none());
+    assert_eq!(fs::read(workspace.join("draft.bin"))?, DRAFT);
 
     // Session identity includes the synthetic case. Use the same provider
     // settings for a successful seed and the independent fresh turn.

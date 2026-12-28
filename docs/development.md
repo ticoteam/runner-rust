@@ -375,3 +375,13 @@ I applied the update limit independently of the stop clock and let a drain cut o
 The [same-worker profile comparison](test_profile.md) finished at 16:14 UTC. Removing test debug information saved 1.82 GB of compressed cache in this sample. Both test commands took longer. The normal profile remains the default.
 
 Assignments 115–117 cover [Pi context and compaction](pi_compaction.md), [browser verbs](browser_verbs.md) and a [managed model fixture](model_fixture.md). I implemented the receive-side WebSocket handler and single-call framing. The only destinations are the loopback hub and its synthetic routes. The provider receives structured JSON, with no account token. The extra three opt-in names made one intermediate acceptance insufficient in the full rollback test. The test now accepts two intermediate heartbeats and checks the retained refusals on each fresh post.
+
+## 2026-12-28, 16:27 UTC. Recovery after the update
+
+Both ARM hosts passed the [1dd1274 platform checks](https://github.com/ticoteam/runner-rust/actions/runs/52334017263). [af8c915 on x64](https://github.com/ticoteam/runner-rust/actions/runs/52335580467) passed 669 top-level tests, EveryState, lint and formatting. The inventory links 556 of 1,561 reference declarations in part. Three have documented omissions and 1,002 remain unverified. Both ARM hosts passed the [platform run](https://github.com/ticoteam/runner-rust/actions/runs/52335580450).
+
+I extended the held-poll experiment to restart the managed process. The fake Claude now reads the adapter's actual session argument and requires the prior interrupt marker for a resumed answer. I also extracted the common control and data connection code for [browser selection](browser_exit.md) and the model fixture. The two opt-ins remain independent and share no selectable network destination. All 41 positions are represented in the proposed Linux opt-in configuration. That count leaves substantial protocol gaps.
+
+Assignments 118–120 covered [native goal retention](goal_drain.md), [ACP usage and restart](agy_usage.md) and [retired worktrees](retired_history.md). I split the Codex and ACP work by provider and coordinated disjoint changes to the synthetic child, turn admission and continuity state. They share a transaction boundary. The hosted tests must demonstrate that a refused replacement preserves the earlier conversation and a rejected drain cannot install a new goal.
+
+At 16:26:37 UTC the active goal meter reported 12,291,496 tokens and 18,765 elapsed seconds. This is the cumulative goal reading. Cache split, cumulative model hours and price for this checkpoint are unknown.

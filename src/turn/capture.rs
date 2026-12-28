@@ -147,6 +147,9 @@ fn tag(value: &Value) -> Value {
     match value.as_str().unwrap_or_default() {
         "initialize" | "initialized" | "thread/start" | "thread/resume" => value.clone(),
         "thread/fork" | "thread/started" | "turn/start" | "turn/started" => value.clone(),
+        "thread/goal/set" | "thread/goal/clear" | "thread/goal/updated" | "thread/goal/cleared" => {
+            value.clone()
+        }
         "turn/steer" | "turn/interrupt" | "turn/completed" => value.clone(),
         "item/started" | "item/completed" | "item/agentMessage/delta" => value.clone(),
         "agentMessage" | "userMessage" | "user" | "assistant" => value.clone(),

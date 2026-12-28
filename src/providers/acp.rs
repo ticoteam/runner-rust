@@ -3,6 +3,13 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use std::sync::LazyLock;
 
+mod diagnostics;
+
+enum Answer {
+    Stop(String),
+    Failed(Value),
+}
+
 // Only a resume without a model selector needs explicit confirmation.
 // A model reply may change the available levels. A level reply is final.
 #[derive(Default, PartialEq)]
@@ -23,17 +30,18 @@ pub(super) struct Stream {
     selection: Selection,
     recover_options: bool,
     bare_change: bool,
-    replaced: bool,
+    saved: Option<String>,
     message: Option<String>,
     paragraph: bool,
     streamed: bool,
     questions: Vec<String>,
     notice: Option<String>,
     spent: [u64; 3],
+    last: Option<Answer>,
 }
 
 impl Stream {
-    pub(super) fn note(&mut self, text: &str) {
+    fn note(&mut self, text: &str) {
         if self.junk.len() < 2048 {
             if !self.junk.is_empty() {
                 self.junk.push('\n');
@@ -146,8 +154,57 @@ fn refused(reason: &str) -> Value {
 }
 
 impl Adapter {
+    pub(super) fn acp_diagnostic(&self, text: &str) -> String {
+        diagnostics::safe(text, &self.settings["env"])
+    }
+
+    pub(super) fn acp_banner(&mut self, line: &str) {
+        if self.turn.acp.junk.len() < 2048 {
+            let safe = self.acp_diagnostic(line);
+            self.turn.acp.note(&safe);
+        }
+    }
+
+    // The new id is provisional through setup and prompt submission. Only
+    // an update showing work, or a successful result, commits the switch.
+    pub(super) fn acp_settle(&mut self) {
+        if !self.confirmed && self.turn.acp.saved.is_some() {
+            self.connected = false;
+            self.thread = self.turn.acp.saved.take();
+            self.confirmed = self.thread.is_some();
+        }
+    }
+
+    /// A managed replacement needs the complete history. Rebuild only
+    /// the prompt held by admission, before a single prompt is written.
+    pub(crate) fn acp_replacement_prompt(
+        &mut self,
+        effects: &mut [Effect],
+        full: impl FnOnce() -> String,
+    ) {
+        if self.turn.acp.saved.is_none() || !self.active() {
+            return;
+        }
+        for effect in effects {
+            if let Effect::Write(frame) = effect
+                && frame["method"] == "session/prompt"
+                && frame["id"] == self.next
+            {
+                self.turn.prompt = full();
+                frame["params"]["prompt"][0]["text"] = json!(self.turn.prompt);
+                break;
+            }
+        }
+    }
+
     pub(super) fn acp_begin(&mut self) {
         self.emit("status", json!({"state":"active"}));
+        if self.thread.is_none() && self.settings["require_existing_session"] == true {
+            self.reject_selection(failure(
+                "No conversation found for this Antigravity thread on this computer",
+            ));
+            return;
+        }
         if self.effort().len() > 20
             || !self
                 .effort()
@@ -167,10 +224,23 @@ impl Adapter {
     }
 
     pub(super) fn acp_prompt(&mut self, text: &str) {
+        self.turn.acp.last = None;
         self.request(
             "session/prompt",
             json!({"sessionId":self.thread,"prompt":[{"type":"text","text":text}]}),
         );
+    }
+
+    fn acp_replace(&mut self) {
+        if self.settings["require_existing_session"] == true {
+            self.reject_selection(failure(
+                "No conversation found: Antigravity could not resume the saved conversation, so this turn was not sent",
+            ));
+            return;
+        }
+        self.turn.acp.saved = self.thread.take();
+        self.confirmed = false;
+        self.acp_open();
     }
 
     fn acp_open(&mut self) {
@@ -191,14 +261,9 @@ impl Adapter {
             "session/resume"
         } else if caps["loadSession"] == true {
             "session/load"
-        } else if self.settings["require_existing_session"] == true {
-            self.fail(failure("Antigravity cannot resume this session"));
-            return;
         } else {
-            self.turn.acp.replaced = true;
-            self.thread = None;
-            self.confirmed = false;
-            "session/new"
+            self.acp_replace();
+            return;
         };
         if self.thread.is_some() {
             params["sessionId"] = json!(self.thread);
@@ -304,7 +369,7 @@ impl Adapter {
             }
         }
         self.connected = true;
-        let prompt = if self.turn.acp.replaced {
+        let prompt = if self.turn.acp.saved.is_some() {
             self.setting("full_prompt", &self.turn.prompt).to_owned()
         } else {
             self.turn.prompt.clone()
@@ -339,22 +404,23 @@ impl Adapter {
             self.finish(json!({"status":"interrupted"}));
             return;
         }
-        if let Some(error) = frame.get("error").filter(|e| !e.is_null()) {
-            let reason = error["message"]
-                .as_str()
-                .unwrap_or("Antigravity request failed");
-            let mut details = refused(reason);
+        let error = frame.get("error").filter(|e| !e.is_null());
+        if method == "session/prompt" {
+            self.acp_result(key, r, error);
+            return;
+        }
+        if let Some(error) = error {
+            let mut details = self.acp_failure(error);
             if method == "session/set_config_option" {
+                let reason = string(&details["error"]);
                 details["error"] = json!(format!("Antigravity {method} failed: {reason}"));
                 self.reject_selection(details);
-            } else if matches!(method, "session/load" | "session/resume")
-                && self.settings["require_existing_session"] != true
-                && details["class"] == "provider_error"
-            {
-                self.turn.acp.replaced = true;
-                self.thread = None;
-                self.confirmed = false;
-                self.acp_open();
+            } else if matches!(method, "session/load" | "session/resume") {
+                if details["class"] == "provider_error" {
+                    self.acp_replace();
+                } else {
+                    self.reject_selection(details);
+                }
             } else {
                 self.fail(details);
             }
@@ -371,6 +437,14 @@ impl Adapter {
             }
             "authenticate" => self.acp_open(),
             "session/new" | "session/load" | "session/resume" => {
+                if method != "session/new"
+                    && (!r.is_object()
+                        || r.get("sessionId")
+                            .is_some_and(|id| id.as_str() != self.thread_id()))
+                {
+                    self.acp_replace();
+                    return;
+                }
                 if method == "session/new"
                     && let Some(sid) = r["sessionId"].as_str().filter(|s| {
                         !s.is_empty()
@@ -388,7 +462,6 @@ impl Adapter {
                 self.acp_configure(r, method != "session/new");
             }
             "session/set_config_option" => self.acp_configure(r, false),
-            "session/prompt" => self.acp_result(r),
             _ => {}
         }
     }
@@ -466,14 +539,12 @@ impl Adapter {
     }
 
     fn acp_question(&mut self, asked: &str) {
-        let question: String = if asked.is_empty() {
+        let asked = if asked.is_empty() {
             "Choose an option."
         } else {
             asked
-        }
-        .chars()
-        .take(500)
-        .collect();
+        };
+        let question: String = self.acp_diagnostic(asked).chars().take(500).collect();
         let note = format!(
             "Antigravity asked a question during the run that no one could answer, so it was cancelled: {}. Ask it on the task to get an answer.",
             question.trim_end().trim_end_matches('.')
@@ -550,24 +621,34 @@ impl Adapter {
         self.confirmed = true;
     }
 
-    fn acp_result(&mut self, result: &Value) {
-        if !result.is_object() {
-            self.fail(failure("Antigravity answered without a result"));
-            return;
+    fn acp_result(&mut self, id: u64, result: &Value, error: Option<&Value>) {
+        // During a prompt only another session/prompt can allocate an id.
+        // A reply consumes its pending id once, even if the wire repeats it.
+        if error.is_none() && result.is_object() {
+            let usage = &result["usage"];
+            let keys = ["inputTokens", "cachedReadTokens", "outputTokens"];
+            for (total, key) in self.turn.acp.spent.iter_mut().zip(keys) {
+                let count = compact_window(&usage[key]).unwrap_or_default() as u64;
+                *total = total.saturating_add(count);
+            }
         }
-        let usage = &result["usage"];
-        for (total, key) in
-            self.turn
-                .acp
-                .spent
-                .iter_mut()
-                .zip(["inputTokens", "cachedReadTokens", "outputTokens"])
-        {
-            *total = total.saturating_add(count(&usage[key]));
+        if id == self.next {
+            self.turn.acp.last = Some(match error {
+                Some(e) => Answer::Failed(self.acp_failure(e)),
+                None if result.is_object() => {
+                    Answer::Stop(string(&result["stopReason"]).to_owned())
+                }
+                None => Answer::Failed(failure("Antigravity answered without a result")),
+            });
         }
         if self.pending.values().any(|v| *v == "session/prompt") {
             return;
         }
+        let stop = match self.turn.acp.last.take() {
+            Some(Answer::Stop(stop)) => stop,
+            Some(Answer::Failed(details)) => return self.fail(details),
+            None => return self.fail(failure("Antigravity answered without a result")),
+        };
         let [plain, cached, output] = self.turn.acp.spent;
         let input = plain.saturating_add(cached);
         let total = input.saturating_add(output);
@@ -578,7 +659,7 @@ impl Adapter {
                 "usage":{"input":input,"cached":cached,"output":output}}),
             );
         }
-        let stop = string(&result["stopReason"]);
+        let stop = stop.as_str();
         if matches!(stop, "error" | "max_tokens" | "max_turn_requests") {
             let reason = match stop {
                 "max_tokens" => "the answer reached the model's output token limit",

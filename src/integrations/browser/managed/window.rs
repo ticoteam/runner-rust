@@ -134,6 +134,70 @@ fn page(url: &'static str) -> Page {
     }
 }
 
+/// Render the same fixed page inventory for an explicitly selected fixture.
+/// The request never supplies a filesystem path, connection or upstream URL.
+pub(in crate::integrations) async fn notebook(
+    mut socket: crate::integrations::channels::Socket,
+    allowed: bool,
+    room: bool,
+) -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let ack = if !room {
+        json!({"ok":false,"error":"this computer is busy"})
+    } else if allowed {
+        json!({"ok":true})
+    } else {
+        json!({"ok":false,"error":"unknown fixture"})
+    };
+    socket.send(Message::text(ack.to_string())).await?;
+    if !allowed || !room {
+        socket.close(None).await?;
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    while let Some(frame) = socket.next().await {
+        let Message::Binary(bytes) = frame? else {
+            break;
+        };
+        if bytes.is_empty() || head.len() + bytes.len() > 512 {
+            break;
+        }
+        head.extend_from_slice(&bytes);
+        if !head.windows(4).any(|p| p == b"\r\n\r\n") {
+            continue;
+        }
+        let url = match head.as_slice() {
+            b"GET / HTTP/1.1\r\nHost: browser.invalid\r\n\r\n" => Some(INDEX),
+            b"GET /details HTTP/1.1\r\nHost: browser.invalid\r\n\r\n" => Some(DETAILS),
+            _ => None,
+        };
+        let (status, body) = match url {
+            Some(label) => {
+                let fixture = page(label).fixture;
+                let labels: Vec<_> = fixture
+                    .elements
+                    .iter()
+                    .map(|node| node.label.as_str())
+                    .collect();
+                (
+                    "200 OK",
+                    format!("{}\n{}\n", fixture.title, labels.join("\n")),
+                )
+            }
+            None => ("400 Bad Request", String::new()),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.send(Message::binary(reply.into_bytes())).await?;
+        break;
+    }
+    socket.close(None).await?;
+    Ok(())
+}
+
 struct Window {
     profile: String,
     session: Session,

@@ -21,6 +21,7 @@ mod late;
 mod lifecycle;
 mod memory;
 mod report;
+mod retired;
 mod session;
 mod turn;
 pub(crate) use turn::{Checkout, Checkouts};
@@ -56,6 +57,10 @@ struct Marker {
     backup_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     starting_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_skipped: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept_folders: Vec<String>,
     #[serde(default)]
@@ -70,6 +75,7 @@ struct Tree {
     file: PathBuf,
     marker: Marker,
     known: bool,
+    recovery: Option<retired::Request>,
 }
 
 fn generated(path: &str) -> bool {
@@ -143,6 +149,15 @@ fn plain_folder(root: &Path) -> Result<()> {
 
 impl Tree {
     async fn load(root: &Path, repo: Repository, row: &Value) -> Result<Self> {
+        Self::load_for(root, repo, row, None).await
+    }
+
+    async fn load_for(
+        root: &Path,
+        repo: Repository,
+        row: &Value,
+        recovery: Option<retired::Request>,
+    ) -> Result<Self> {
         let task = key(row["task_id"].as_str().unwrap_or("task"))?;
         let link = key(row["link_id"]
             .as_str()
@@ -171,6 +186,8 @@ impl Tree {
             checkout_state: "queued".into(),
             backup_head: None,
             starting_head: None,
+            recovery_from: None,
+            snapshot_skipped: None,
             kept_folders: Vec::new(),
             report: report::Observation::default(),
             parking: None,
@@ -191,10 +208,29 @@ impl Tree {
             ("checkout_target", &marker.checkout_target),
         ] {
             if let Some(actual) = row[name].as_str().filter(|s| !s.is_empty()) {
-                ensure!(!known || actual == expected, "registration field mismatch");
+                let replay = name == "branch"
+                    && recovery
+                        .as_ref()
+                        .is_some_and(|request| request.replays(&marker, actual));
+                ensure!(
+                    !known || actual == expected || replay,
+                    "registration field mismatch"
+                );
             }
         }
-        let branch = &marker.branch;
+        Self::validate_branch(&repo, &marker.branch).await?;
+        let dir = safe_path(&repo.workspace, &marker.path)?;
+        Ok(Self {
+            repo,
+            dir,
+            marker,
+            file,
+            known,
+            recovery,
+        })
+    }
+
+    async fn validate_branch(repo: &Repository, branch: &str) -> Result<()> {
         ensure!(
             !branch.starts_with('-')
                 && !branch.starts_with('@')
@@ -208,14 +244,7 @@ impl Tree {
             &["check-ref-format", &format!("refs/heads/{branch}")],
         )
         .await?;
-        let dir = safe_path(&repo.workspace, &marker.path)?;
-        Ok(Self {
-            repo,
-            dir,
-            marker,
-            file,
-            known,
-        })
+        Ok(())
     }
 
     fn transition(&mut self, phase: &str) -> Result<()> {
@@ -396,8 +425,12 @@ impl Tree {
 
     async fn inspect(&self) -> Result<Value> {
         let mut out = serde_json::to_value(&self.marker)?;
-        out.as_object_mut().unwrap().remove("report");
-        out.as_object_mut().unwrap().remove("parking");
+        let fields = out.as_object_mut().unwrap();
+        fields.remove("report");
+        fields.remove("parking");
+        if fields.remove("recovery_from").is_some() {
+            out["recovery_branch_missing"] = json!(true);
+        }
         let phase = self.marker.checkout_state.as_str();
         out["setup_pending"] = json!(matches!(phase, "checkout_ready" | "setup_running"));
         if !self.dir.exists() {
@@ -523,7 +556,12 @@ impl Tree {
             ensure!(op == "restore", "restore removed worktree explicitly");
         }
         if matches!(self.marker.checkout_state.as_str(), "queued" | "removed") {
-            let target = self.target().await?;
+            let target = match self.recovery.take() {
+                Some(request) if self.marker.checkout_state == "queued" => {
+                    self.retired_target(request).await?
+                }
+                _ => self.target().await?,
+            };
             if let Some(revision) = input["expected_head"].as_str() {
                 ensure!(revision == target, "checkout revision mismatch");
             }
@@ -922,7 +960,12 @@ impl Jobs {
             .or_else(|| input["task_id"].as_str())
             .unwrap_or("task");
         let _link = lock(&self.root, &format!("link:{link}"))?;
-        let mut tree = Tree::load(&self.root, repo, input).await?;
+        let recovery = if matches!(operation, "prepare" | "add") {
+            retired::request(input)?
+        } else {
+            None
+        };
+        let mut tree = Tree::load_for(&self.root, repo, input, recovery).await?;
         let _tree = lock(&self.root, &format!("worktree:{}", tree.marker.path))?;
         if session::reserved(&tree.marker) {
             ensure!(

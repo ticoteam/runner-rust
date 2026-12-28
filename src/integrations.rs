@@ -3,6 +3,7 @@
 
 mod access;
 mod browser;
+mod channels;
 mod files;
 mod hints;
 pub mod mcp;
@@ -35,7 +36,8 @@ struct State {
     hints: hints::Hints,
     screen: screen::Screen,
     managed_browser: browser::Managed,
-    model: Option<model_exit::Listener>,
+    model: Option<channels::Listener>,
+    browser_exit: Option<channels::Listener>,
     voice: BTreeMap<(String, String), Weak<Notify>>,
     permissions: access::Permissions,
 }

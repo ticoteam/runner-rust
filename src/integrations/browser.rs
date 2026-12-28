@@ -6,7 +6,7 @@ mod outline;
 #[cfg(test)]
 mod tests;
 
-pub(super) use managed::Managed;
+pub(super) use managed::{Managed, notebook};
 
 use super::Integrations;
 use anyhow::{Context, Result, bail, ensure};

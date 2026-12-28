@@ -205,8 +205,89 @@ async fn exchange(
     Ok(())
 }
 
+async fn open_page(
+    control: &mut WebSocket,
+    sockets: &mut mpsc::UnboundedReceiver<Upgrade>,
+    id: &str,
+    ticket: &str,
+    valid: bool,
+) -> Result<WebSocket> {
+    let mut notice =
+        json!({"op":"open","id":id,"ticket":ticket,"host":"browser.invalid","port":80});
+    if !valid {
+        notice["kind"] = json!("browser");
+        notice["host"] = json!("absent.invalid");
+    }
+    control
+        .send(Message::Text(notice.to_string().into()))
+        .await?;
+    let (uri, headers, mut data) = sockets.recv().await.unwrap();
+    assert_eq!(uri.path(), format!("{TUNNELS}/{id}/exit"));
+    assert_eq!(uri.query().unwrap(), format!("ticket={ticket}"));
+    assert!(!headers.contains_key("authorization"));
+    let Message::Text(ack) = data.recv().await.unwrap()? else {
+        panic!("missing page receipt")
+    };
+    let receipt: Value = serde_json::from_str(&ack)?;
+    assert_eq!(receipt["ok"], valid);
+    Ok(data)
+}
+
+async fn pages(
+    control: &mut WebSocket,
+    sockets: &mut mpsc::UnboundedReceiver<Upgrade>,
+) -> Result<WebSocket> {
+    let other = json!({"op":"open","kind":"model","id":"crossed","ticket":"0".repeat(64)});
+    control
+        .send(Message::Text(other.to_string().into()))
+        .await?;
+    let mut wrong = open_page(control, sockets, "wrong", &"1".repeat(64), false).await?;
+    assert!(matches!(wrong.recv().await, Some(Ok(Message::Close(_)))));
+    for (id, path, status, body) in [
+        ("2", "/details", "200 OK", "Details\nSample note\n"),
+        (
+            "3",
+            "/",
+            "200 OK",
+            "Notebook\nTopic\nPinned\nDetails\nImport\n",
+        ),
+        ("4", "/missing", "400 Bad Request", ""),
+    ] {
+        let mut data = open_page(control, sockets, id, &id.repeat(64), true).await?;
+        for piece in [
+            format!("GET {path} HTTP/1.1\r\n"),
+            "Host: browser.invalid\r\n\r\n".to_string(),
+        ] {
+            data.send(Message::Binary(piece.into_bytes().into()))
+                .await?;
+        }
+        let Message::Binary(reply) = data.recv().await.unwrap()? else {
+            panic!("missing fixture reply")
+        };
+        assert_eq!(
+            std::str::from_utf8(&reply)?,
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        );
+        assert!(matches!(data.recv().await, Some(Ok(Message::Close(_)))));
+    }
+    open_page(control, sockets, "pending", &"5".repeat(64), true).await
+}
+
+#[tokio::test]
+async fn managed_browser_selection_reads_only_fixed_pages_and_cancels_pending_reads() -> Result<()>
+{
+    run(true).await
+}
+
 #[tokio::test]
 async fn managed_model_fixture_requires_selection_and_stops_on_removal() -> Result<()> {
+    run(false).await
+}
+
+async fn run(browser: bool) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let (hints, events) = mpsc::unbounded_channel();
@@ -231,7 +312,7 @@ async fn managed_model_fixture_requires_selection_and_stops_on_removal() -> Resu
     let path = root.path().join("runner.json");
     let configure = |enabled: bool| {
         let data = json!({"synthetic":true,"url":url,
-            "integrations":{"model_exit_fixture":enabled}});
+            "integrations":{"model_exit_fixture":enabled && !browser,"browser_exit_fixture":enabled && browser}});
         std::fs::write(&path, data.to_string()).unwrap();
     };
     configure(false);
@@ -252,10 +333,20 @@ async fn managed_model_fixture_requires_selection_and_stops_on_removal() -> Resu
             let (beat, reply) = offers.recv().await.unwrap();
             let names = beat["capabilities"].as_array().unwrap();
             for name in OFFERS {
-                assert_eq!(names.iter().any(|n| n == name), enabled, "{name}");
+                assert_eq!(
+                    names.iter().any(|n| n == name),
+                    enabled && !browser,
+                    "{name}"
+                );
             }
+            assert_eq!(
+                names.iter().any(|n| n == "browser_exit_v1"),
+                enabled && browser
+            );
             assert!(sockets.is_empty());
-            reply.send(json!({"model_exit":selected})).unwrap();
+            reply
+                .send(json!({"model_exit":selected,"browser_exit":selected}))
+                .unwrap();
             if !enabled {
                 configure(true);
             }
@@ -266,6 +357,21 @@ async fn managed_model_fixture_requires_selection_and_stops_on_removal() -> Resu
         let (uri, headers, mut control) = sockets.recv().await.unwrap();
         assert_eq!(uri.path(), LINK);
         assert_eq!(headers["authorization"], "Bearer synthetic-runner");
+        if browser {
+            assert!(!headers.contains_key("x-tico-exit-kind"));
+            let mut pending = pages(&mut control, &mut sockets).await?;
+            hint();
+            let (_, reply) = offers.recv().await.unwrap();
+            reply.send(json!({"browser_exit":false})).unwrap();
+            for socket in [&mut control, &mut pending] {
+                assert!(matches!(
+                    socket.recv().await,
+                    None | Some(Err(_) | Ok(Message::Close(_)))
+                ));
+            }
+            assert!(lab.calls.lock().unwrap().is_empty());
+            return Ok(());
+        }
         assert_eq!(headers["x-tico-exit-kind"], "model");
         for name in ["claude", "codex"] {
             exchange(&lab, &mut control, &mut sockets, name).await?;

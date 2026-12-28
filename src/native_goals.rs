@@ -69,13 +69,14 @@ enum Phase {
     Interrupting(Instant),
     Clearing(Instant),
     Controlled(Instant),
+    Yielding,
     Done,
 }
 
 impl Phase {
     fn deadline(self) -> Option<Instant> {
         match self {
-            Self::Open | Self::Done => None,
+            Self::Open | Self::Yielding | Self::Done => None,
             Self::Between(at)
             | Self::Interrupting(at)
             | Self::Clearing(at)
@@ -392,6 +393,30 @@ impl Adapter {
         matches!(self.turn.goal.phase, Phase::Controlled(_))
     }
 
+    /// Freeze the active Codex goal before interrupting a resumable turn.
+    /// The provider can echo a pause while it handles the interrupt. That
+    /// echo must not supersede the goal owned by the next attempt.
+    pub(crate) fn prepare_goal_drain(&mut self) -> Option<String> {
+        if self.runtime != Runtime::Codex || !self.goal_running() || self.pause_note().is_some() {
+            return None;
+        }
+        let goal = &mut self.turn.goal;
+        let between = matches!(goal.phase, Phase::Between(_));
+        goal.phase = Phase::Yielding;
+        goal.running = false;
+        if !self.confirmed
+            || (!between && self.turn.id.is_none())
+            || self
+                .pending
+                .values()
+                .any(|method| *method == "thread/goal/set")
+        {
+            return None;
+        }
+        let receipt = goal.owner.as_ref()?.receipt(self.thread.as_deref()?);
+        (goal.task_start || goal.held.as_ref() == Some(&receipt)).then_some(receipt)
+    }
+
     pub fn pause_note(&self) -> Option<&str> {
         self.turn.goal.paused.as_deref()
     }
@@ -547,7 +572,10 @@ impl Adapter {
             _ => return false,
         };
         if self.turn.goal.managed {
-            if self.goal_controlled() || self.pause_note().is_some() {
+            if self.goal_controlled()
+                || self.pause_note().is_some()
+                || matches!(self.turn.goal.phase, Phase::Yielding)
+            {
                 return true;
             }
             let Some(owner) = &self.turn.goal.owner else {
@@ -578,5 +606,66 @@ impl Adapter {
         }
         self.out.push(event("goal", self.thread_id(), None, fields));
         true
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_established_running_goal_survives_a_drain() -> Result<()> {
+        let hub = Hub::new("http://127.0.0.1:1")?;
+        let attempt = json!({"task":{"goal":{"goal_id":"g"}},
+            "chat_goal":{"id":"g","updated_at":"one","status":"active","objective":"Report"}});
+        for cut in ["pending", "refused", "waiting", "between", "met"] {
+            let mut adapter = Adapter::new("codex", json!({"thread_id":"thread"}))?;
+            adapter.connected = true;
+            let batch = adapter.begin("Draft the report");
+            let batch = adapter.sync_goal(&hub, &attempt, None, batch).await;
+            let Some(Effect::Write(set)) = batch.last() else {
+                panic!("missing native set")
+            };
+            assert_eq!(set["method"], "thread/goal/set");
+            if cut == "pending" {
+                // Even a stray start on a known thread cannot acknowledge a set.
+                adapter.receive(json!({"method":"turn/started",
+                    "params":{"threadId":"thread","turn":{"id":"stray"}}}));
+                assert!(adapter.prepare_goal_drain().is_none());
+                continue;
+            }
+            let response = if cut == "refused" {
+                json!({"id":set["id"],"error":{"message":"Method not found"}})
+            } else {
+                json!({"id":set["id"],"result":{}})
+            };
+            let start = adapter.receive(response);
+            let Some(Effect::Write(request)) = start.last() else {
+                panic!("missing task start")
+            };
+            assert_eq!(request["method"], "turn/start");
+            if cut == "waiting" {
+                assert!(adapter.prepare_goal_drain().is_none());
+                continue;
+            }
+            adapter.receive(json!({"id":request["id"],"result":{"turn":{"id":"a"}}}));
+            if cut == "met" {
+                adapter.receive(json!({"method":"thread/goal/updated",
+                    "params":{"threadId":"thread","goal":{"status":"complete"}}}));
+            }
+            if cut == "between" {
+                adapter.receive(json!({"method":"turn/completed",
+                    "params":{"threadId":"thread","turn":{"id":"a","status":"completed"}}}));
+                let receipt = adapter.goal_revision().unwrap();
+                assert!(adapter.advance_goal(true).is_some());
+                assert!(adapter.turn_id().is_none());
+                assert_eq!(adapter.prepare_goal_drain(), Some(receipt));
+                assert!(!adapter.goal_running());
+                assert!(adapter.prepare_goal_drain().is_none());
+            } else {
+                assert!(adapter.prepare_goal_drain().is_none(), "{cut}");
+            }
+        }
+        Ok(())
     }
 }

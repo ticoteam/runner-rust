@@ -71,7 +71,7 @@ const ROLLBACK: [usize; 41] = [
 
 fn initial(without: &[usize]) -> Vec<&'static str> {
     (1..=PIN.len())
-        .filter(|p| ![17, 41].contains(p))
+        .filter(|p| *p != 41)
         .filter(|p| cfg!(target_os = "linux") || ![35, 36, 40].contains(p))
         .filter(|p| !without.contains(p))
         .map(|p| PIN[p - 1])
@@ -83,7 +83,7 @@ fn fixture() -> Value {
         "local":{"synthetic":true,"capacity":1,"screen":true,"integrations":{
             "profile_logins":true,"claude_login":true,"antigravity_plan":true,
             "inbox_rewrites":true,"attempt_grants":true,"accounts":{"disabled":[]},
-            "screen_fixture":true,"browser_fixture":true,"model_exit_fixture":true,
+            "browser_exit_fixture":true,"screen_fixture":true,"browser_fixture":true,"model_exit_fixture":true,
             "compute_jobs_v2":{"work_bytes":2147483648_u64,"docker_access":false}
         }},
         "features":{"screen_v1":true,"readiness_browser":true,
@@ -190,7 +190,7 @@ async fn all_opt_ins_keep_pin_order_through_every_supported_rollback() -> Result
     expected.push("burst_lease_v1");
     assert_eq!(
         expected.len(),
-        if cfg!(target_os = "linux") { 40 } else { 37 }
+        if cfg!(target_os = "linux") { 41 } else { 38 }
     );
     assert_eq!(beats.len(), expected.len() + 2 + INTERMEDIATE.len());
     assert_eq!(beats[1]["capabilities"], json!(expected));
@@ -244,6 +244,11 @@ async fn disabling_one_gate_preserves_every_unrelated_offer() -> Result<()> {
         ("/local/integrations/screen_fixture", json!(false), &[36]),
         ("/features/screen_v1", json!(false), &[36]),
         ("/local/integrations/browser_fixture", json!("true"), &[37]),
+        (
+            "/local/integrations/browser_exit_fixture",
+            json!("true"),
+            &[17],
+        ),
         (
             "/local/integrations/model_exit_fixture",
             json!("true"),
