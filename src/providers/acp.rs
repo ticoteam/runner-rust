@@ -122,7 +122,8 @@ impl Adapter {
             effort = "high".into();
         }
         let model = self.setting("model", "gemini-4-neon").to_owned();
-        let options = list(&self.turn.acp.options);
+        let menu = self.turn.acp.options.clone();
+        let options = list(&menu);
         for option in [
             options.iter().find(|o| o["id"] == "model"),
             options.iter().find(|o| o["category"] == "thought_level"),
