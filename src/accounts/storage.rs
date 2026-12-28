@@ -122,6 +122,16 @@ impl Store {
         let snapshot: Snapshot = state::read(&self.dir.join("snapshot.json"))
             .map_err(|_| anyhow::anyhow!("unreadable account state"))?;
         ensure!(snapshot.version == 1, "unsupported account state");
+        for row in &snapshot.rows {
+            let subscription = row.login.binding.strip_prefix("subscription:");
+            for (field, saved) in &row.state.windows {
+                ensure!(
+                    matches!(field.as_str(), "weekly" | "five_hour" | "model_weekly")
+                        && super::window(saved, subscription, i64::MIN).as_ref() == Some(saved),
+                    "invalid account window"
+                );
+            }
+        }
         Ok(snapshot)
     }
 

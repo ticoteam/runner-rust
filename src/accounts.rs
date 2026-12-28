@@ -186,26 +186,9 @@ impl Entry {
                     None if event["scope"] == "model" => "model_weekly",
                     _ => return,
                 };
-                let percent = &event["used_percent"];
-                if !percent.is_null()
-                    && !percent.as_f64().is_some_and(|p| (0.0..=100.0).contains(&p))
-                {
+                let Some(row) = window(event, subscription, now) else {
                     return;
-                }
-                let reset = &event["resets_at"];
-                if !reset.is_null() && epoch(reset).is_none_or(|t| t <= now) {
-                    return;
-                }
-                let mut row = json!({"used_percent":percent,"resets_at":reset,"origin":"computer"});
-                if let Some(id) = subscription {
-                    row["origin"] = json!("subscription");
-                    row["subscription_id"] = json!(id);
-                }
-                if let Some(status @ ("rejected" | "allowed" | "allowed_warning")) =
-                    event["status"].as_str()
-                {
-                    row["status"] = json!(status);
-                }
+                };
                 state.windows.insert(field.into(), row);
                 if let Some(plan) = plan_name(&event["plan_type"]) {
                     self.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
@@ -242,6 +225,26 @@ impl Entry {
             _ => {}
         }
     }
+}
+
+fn window(event: &Value, subscription: Option<&str>, now: i64) -> Option<Value> {
+    let percent = &event["used_percent"];
+    if !percent.is_null() && !percent.as_f64().is_some_and(|p| (0.0..=100.0).contains(&p)) {
+        return None;
+    }
+    let reset = &event["resets_at"];
+    if !reset.is_null() && epoch(reset).is_none_or(|t| t <= now) {
+        return None;
+    }
+    let mut row = json!({"used_percent":percent,"resets_at":reset,"origin":"computer"});
+    if let Some(id) = subscription {
+        row["origin"] = json!("subscription");
+        row["subscription_id"] = json!(id);
+    }
+    if let Some(status @ ("rejected" | "allowed" | "allowed_warning")) = event["status"].as_str() {
+        row["status"] = json!(status);
+    }
+    Some(row)
 }
 
 fn epoch(value: &Value) -> Option<i64> {
@@ -560,17 +563,27 @@ impl Accounts {
     }
 
     pub fn subscription_report(&self, now: i64) -> Vec<Value> {
-        self.access(false, |reg| Ok(reg.entries.iter().filter_map(|(key,entry)| {
-            let id = key.binding.strip_prefix("subscription:")?;
-            let mut row = entry.row(now);
-            row["runtime"] = json!(key.runtime);
-            row["id"] = json!(id);
-            row["revision"] = json!(entry.state.revision);
-            row["busy"] = json!(entry.busy);
-            let [input,cached,writes,hour,output] = entry.state.usage;
-            row["usage"] = json!({"input":input,"cached":cached,"cache_write":writes,"cache_write_1h":hour,"output":output});
-            Some(row)
-        }).collect())).unwrap_or_default()
+        self.access(false, |reg| {
+            let mut rows = Vec::new();
+            for (key, entry) in &reg.entries {
+                let Some(id) = key.binding.strip_prefix("subscription:") else {
+                    continue;
+                };
+                let mut row = entry.row(now);
+                row["runtime"] = json!(key.runtime);
+                row["id"] = json!(id);
+                row["revision"] = json!(entry.state.revision);
+                row["busy"] = json!(entry.busy);
+                let [input, cached, writes, hour, output] = entry.state.usage;
+                row["usage"] = json!({
+                    "input":input, "cached":cached, "cache_write":writes,
+                    "cache_write_1h":hour, "output":output
+                });
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -669,7 +682,7 @@ impl Lease {
         if let Some(plan) = plan_name(plan) {
             account["plan"] = json!(plan);
         }
-        let identity = Sha256::digest(json!([kind, account["email"]]).to_string()).into();
+        let identity: [u8; 32] = Sha256::digest(json!([kind, account["email"]]).to_string()).into();
         self.accounts.access(true, |reg| {
             let entry = reg
                 .entries

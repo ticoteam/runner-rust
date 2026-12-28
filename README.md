@@ -21,6 +21,8 @@ Use [AGENTS.md](AGENTS.md) and the [comparison protocol](COMPARISON.md). All com
 - [Platform checks](.github/workflows/platform.yml) repeat the suite on macOS and Linux ARM when the platform marker changes.
 - [CI timing](docs/measurement.md) explains the five cold and warm build pairs. [Streaming](.github/workflows/workload.yml) measures elapsed, accelerated and simulated loads separately. Only the benchmark exposes the fixed pacer.
 
+See the [build measurements](docs/ci.md), [runtime results](docs/runtime.md) and [maintenance experiment](docs/retry.md). The measurement freeze precedes changes to [account persistence](docs/account_state.md), [record retention](docs/retention.md) and [Git recovery](docs/git_recovery.md).
+
 Check the [engineering log](docs/development.md) for revisions, outcomes, timing and known limitations. The [assertion crosswalk](docs/crosswalk.md) explains how to read the generated inventory. Counts of linked declarations are evidence of overlap. They cannot establish equivalence.
 
 [License](LICENSE) · [Notices](NOTICE)
