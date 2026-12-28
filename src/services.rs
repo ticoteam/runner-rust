@@ -83,6 +83,34 @@ fn eligible(entry: &Value) -> bool {
 }
 
 pub fn readiness(assignments: &Value) -> Value {
+    compose_readiness(assignments, |_, _, _| LoginCheck::default())
+}
+
+#[derive(Default)]
+pub(crate) struct LoginCheck {
+    pub profile: Option<String>,
+    pub unavailable: bool,
+    pub status: Option<&'static str>,
+    pub problem: Option<&'static str>,
+    pub data_problem: Option<&'static str>,
+}
+
+pub(crate) fn subscribed(entry: &Value, runtime: &str) -> bool {
+    let canonical = match runtime {
+        "agy" => "antigravity",
+        "claude-code" => "claude",
+        other => other,
+    };
+    entry["subscribed"] == true
+        || entry["subscriptions"][canonical]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
+
+pub(crate) fn compose_readiness(
+    assignments: &Value,
+    mut check: impl FnMut(&str, &Value, &Value) -> LoginCheck,
+) -> Value {
     let mut bots = BTreeMap::new();
     let mut runtimes = BTreeMap::new();
     for entry in rows(assignments) {
@@ -95,22 +123,35 @@ pub fn readiness(assignments: &Value) -> Value {
             runtime,
             "claude" | "claude-code" | "codex" | "antigravity" | "agy" | "pi"
         );
-        let installed = supported && entry["installed"] != false;
-        let account = match string(&entry["sign_in"]) {
-            "missing" if entry["subscribed"] == true => "ready",
+        let login = check(name, entry, expected);
+        let installed = supported && entry["installed"] != false && !login.unavailable;
+        let subscribed = subscribed(entry, runtime);
+        let status = match login.status {
+            Some(state) if state != "ready" => state,
+            _ => string(&entry["sign_in"]),
+        };
+        let account = match status {
+            "missing" if subscribed && installed => "ready",
             "missing" => "missing",
             "failed" | "rejected" => "failed",
+            "unknown" => "unknown",
             _ => "ready",
         };
         let mut problems = Vec::new();
         if !installed {
             problems.push("Runtime unavailable");
-        }
-        if account != "ready" && entry["subscribed"] != true {
+        } else if let Some(problem) = login.problem {
+            problems.push(problem);
+        } else if !subscribed && let Some(problem) = login.data_problem {
+            problems.push(problem);
+        } else if !subscribed && status == "rejected" {
+            problems.push("Sign-in rejected");
+        } else if !subscribed && matches!(account, "failed" | "missing") {
             problems.push("Synthetic sign-in unavailable");
         }
-        let present = entry["repository_present"] != false;
-        if !present && entry["relationship_worker"] != true {
+        let worker = name == "relationship-worker" || entry["relationship_worker"] == true;
+        let present = !worker && entry["repository_present"] != false;
+        if !present && !worker {
             problems.push("Missing checkout");
         }
         let valid = declared(entry).is_ok_and(|doc| {
@@ -125,8 +166,12 @@ pub fn readiness(assignments: &Value) -> Value {
             "ready":problems.is_empty(), "runtime":runtime,"model":string(&expected["model"]),
             "repository":format!("fixtures/{name}"),"repository_present":present,
             "configuration_valid":valid, "repository_revision":string(&entry["repository_revision"]),
-            "profile":string(&entry["profile"]), "sign_in":account, "problems":problems,"warnings":[]
+            "profile":login.profile.as_deref().unwrap_or_else(|| string(&entry["profile"])),
+            "sign_in":account, "problems":problems,"warnings":[]
         });
+        if let Some(problem) = login.data_problem {
+            row["data_problem"] = json!(problem);
+        }
         if !entry["published"].is_null() {
             row["published"] = entry["published"].clone();
         }

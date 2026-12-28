@@ -105,7 +105,10 @@ async fn same_attempt_applies_its_fetch_after_dirty_files_are_cleared() -> Resul
     seed(&jobs, "two").await?;
     let mut task = claim("task");
     task["task"] = json!({"id":"issue"});
-    turns.prepare(root, &task).await?;
+    let session = turns.prepare(root, &task).await?.unwrap();
+    assert_ne!(session.directory, base);
+    assert_eq!(session.warning, turns.warning("demo"));
+    drop(session);
     assert!(turns.warning("demo").unwrap().contains("uncommitted"));
     assert_eq!(fs::read_to_string(&note)?, "local");
     fs::write(&note, "one")?;

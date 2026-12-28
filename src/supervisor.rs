@@ -327,7 +327,7 @@ impl Supervisor {
                 });
             }
         }
-        let mut readiness = self.burst.readiness(&self.assignments, &self.jobs).await;
+        let candidates = self.burst.candidates(&self.assignments, &self.jobs).await;
         let computer = self
             .computer
             .allowed(
@@ -337,6 +337,12 @@ impl Supervisor {
             )
             .await
             && self.burst.computer_logins();
+        let mut readiness = self.engine.accounts.assignment_readiness_at(
+            &candidates.rows,
+            computer,
+            chrono::Utc::now().timestamp(),
+        )?;
+        candidates.add_tickets(&mut readiness);
         if computer {
             readiness["computer_profile"] =
                 json!(local.default_profile.as_deref().unwrap_or_default());
@@ -363,7 +369,6 @@ impl Supervisor {
                 }
             }
         }
-        readiness["runtimes"] = self.engine.accounts.readiness();
         let profiles = heartbeat::profiles(
             &mut readiness["runtimes"],
             self.config.profiles.keys().cloned(),

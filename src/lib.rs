@@ -20,6 +20,7 @@ pub mod perf;
 pub mod placement;
 pub mod profiles;
 pub mod providers;
+pub mod redaction;
 mod retention;
 pub mod services;
 mod shared;

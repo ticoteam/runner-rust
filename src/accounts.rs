@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 pub mod antigravity;
 pub mod claude;
+mod readiness;
 mod storage;
 mod subscriptions;
 use subscriptions::{Grant, Pending, Projection, RefreshPoll};
@@ -34,6 +35,7 @@ struct Settings {
     disabled: BTreeSet<String>,
     signed_out: BTreeSet<String>,
     bot_keys: BTreeMap<String, BTreeSet<String>>,
+    probes: readiness::Probes,
 }
 
 #[derive(Default, Deserialize)]
@@ -271,6 +273,7 @@ struct Registry {
     default: String,
     profiles: BTreeMap<String, String>,
     assignments: BTreeMap<String, String>,
+    probes: readiness::Probes,
     entries: BTreeMap<Login, Entry>,
 }
 
@@ -425,6 +428,7 @@ impl Accounts {
                 default,
                 profiles,
                 assignments: options.bot_profiles,
+                probes: options.probes,
                 entries,
             })),
             storage: None,

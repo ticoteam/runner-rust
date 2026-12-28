@@ -252,17 +252,11 @@ impl Services {
             serde_json::to_vec(next)?.len() <= STATE_LIMIT,
             "oversize snapshot"
         );
-        let raw = string(&sample["output"]).as_bytes();
-        let mut output = String::from_utf8_lossy(&raw[..raw.len().min(OUTPUT_LIMIT)]).into_owned();
-        let mut values = items(&sample["redact"])
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        values.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for secret in values {
-            output = output.replace(secret, "[redacted]");
-        }
+        let output = crate::redaction::mask_fixture(
+            string(&sample["output"]).as_bytes(),
+            items(&sample["redact"]).iter().filter_map(Value::as_str),
+            OUTPUT_LIMIT,
+        );
         let timeout = sample["elapsed"].as_u64().unwrap_or(0) >= spec.timeout;
         let exit = if timeout {
             -9

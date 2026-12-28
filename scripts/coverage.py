@@ -1603,6 +1603,54 @@ for case, checks in {
     for check in checks:
         supplement("follow", "tests/follow_races", check, case)
 
+readiness_cases = "tests/readiness_rows"
+relate("readiness", readiness_cases, "worst_used_login_does_not_own_the_computers_windows_or_key",
+       "the_own_logins_windows_stay_on_a_computer_whose_worst_row_is_a_named_profile",
+       "the_own_logins_key_source_stays_whichever_row_is_shown")
+relate("readiness", readiness_cases, "named_default_and_folder_failure_follow_the_negotiated_login",
+       "computer_login_named_default_publishes_its_windows_and_folder_problem")
+relate("readiness", readiness_cases, "subscription_usage_survives_missing_login_and_coverage_is_per_bot",
+       "a_plans_windows_go_up_from_a_computer_not_signed_in_itself")
+supplement("readiness", readiness_cases, "subscription_usage_survives_missing_login_and_coverage_is_per_bot",
+           "a_bot_a_subscription_signs_in_reads_signed_in_and_one_without_it_still_reads_missing")
+relate("readiness", readiness_cases, "pi_grants_and_refusals_are_scoped_to_their_bot",
+       "a_bot_key_runtime_is_ready_per_bot_by_its_own_grant",
+       "a_refused_bot_key_is_a_problem_for_that_bot_and_not_for_the_others_on_its_runtime")
+relate("readiness", readiness_cases, "frozen_probe_uses_latest_account_only_while_ready",
+       "a_composed_row_shows_the_account_read_last_not_the_one_the_probe_stored",
+       "a_row_that_is_not_ready_shows_no_account")
+relate("readiness", readiness_cases, "managed_post_separates_profiles_and_includes_distinct_guest_logins",
+       "relationship_worker_is_ready_without_a_checkout")
+
+for source, cases in {
+    "src/providers/acp/diagnostics": [
+        "listing_a_turns_secrets_builds_no_masker",
+        "a_token_inside_tico_github_tokens_is_listed",
+        "both_github_token_formats_are_masked_in_gits_words"],
+    "src/redaction": ["many_secrets_noted_at_once_are_all_hidden_after_one_build"],
+    "src/redaction/patterns": ["a_masker_over_long_secrets_is_a_contiguous_nfa_not_a_dfa"],
+    "tests/redaction_cases": [
+        "each_shared_encoded_case_is_masked_or_left_out_and_logs_show_the_mark",
+        "a_secret_is_masked_in_every_form_and_short_or_common_values_are_not",
+        "a_secret_inside_a_nested_string_is_masked_and_a_value_without_one_comes_back_as_it_was",
+        "a_typed_code_is_masked_as_a_whole_number_only",
+        "browser_values_include_codes_without_changing_their_text_matching",
+        "a_short_login_value_is_masked_and_other_short_secrets_are_not",
+        "secrets_that_begin_alike_are_each_masked_whole_and_a_near_miss_is_left",
+        "whole_secrets_are_found_exactly_as_one_automaton_over_every_byte_finds_them",
+        "a_non_ascii_secret_in_utf16_bytes_is_masked_before_decoding",
+        "a_utf16_file_whose_first_nul_is_late_is_left_out_in_both_byte_orders",
+        "a_50_mb_file_is_scanned_and_rewritten_across_chunk_boundaries"],
+}.items():
+    for case in cases:
+        relate("redact", source, case, case)
+supplement("hosts/antigravity", "tests/redaction_cases",
+           "acp_masks_an_encoded_marker_before_trimming_the_question",
+           "a_question_is_redacted_whole_before_it_is_shortened")
+supplement("watchers", "tests/redaction_cases",
+           "watcher_masks_before_the_byte_limit_and_event_extraction",
+           "a_run_reports_events_without_secrets_and_a_refused_report_rolls_the_state_back")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

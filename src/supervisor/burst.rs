@@ -3,10 +3,9 @@
 use crate::{
     hub::{Hub, segment},
     jobs::Jobs,
-    services,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, future::pending, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, future::pending, time::Duration};
 use tokio::{task::JoinSet, time::timeout};
 
 #[derive(Default)]
@@ -15,6 +14,22 @@ pub(super) struct Preparation {
     offers: Vec<Value>,
     fetching: JoinSet<()>,
     legacy_guest: bool,
+}
+
+pub(super) struct Candidates<'a> {
+    pub(super) rows: Cow<'a, Value>,
+    tickets: Vec<(String, String)>,
+}
+
+impl Candidates<'_> {
+    pub(super) fn add_tickets(&self, report: &mut Value) {
+        for (bot, ticket) in &self.tickets {
+            let row = &mut report["bots"][bot];
+            if row["configuration_valid"] == true {
+                row["burst_preparation"] = json!(ticket);
+            }
+        }
+    }
 }
 
 pub(super) fn wakes_claim(bots: &Value) -> bool {
@@ -66,10 +81,17 @@ impl Preparation {
         }
     }
 
-    pub(super) async fn readiness(&mut self, assignments: &Value, jobs: &Jobs) -> Value {
+    pub(super) async fn candidates<'a>(
+        &mut self,
+        assignments: &'a Value,
+        jobs: &Jobs,
+    ) -> Candidates<'a> {
         self.legacy_guest = false;
         if self.offers.is_empty() {
-            return services::readiness(assignments);
+            return Candidates {
+                rows: Cow::Borrowed(assignments),
+                tickets: Vec::new(),
+            };
         }
         let primary = assignments.get("assignments").unwrap_or(assignments);
         let mut rows: BTreeMap<_, _> = primary
@@ -122,18 +144,13 @@ impl Preparation {
             if let Some((_, true)) = state
                 && let Some(ticket) = row["burst_preparation"].as_str()
             {
-                tickets.push((bot, ticket.to_owned()));
+                tickets.push((bot.to_owned(), ticket.to_owned()));
             }
         }
-        let candidates = Value::Array(rows.into_values().collect());
-        let mut report = services::readiness(&candidates);
-        for (bot, ticket) in tickets {
-            let row = &mut report["bots"][bot];
-            if row["configuration_valid"] == true {
-                row["burst_preparation"] = Value::String(ticket);
-            }
+        Candidates {
+            rows: Cow::Owned(Value::Array(rows.into_values().collect())),
+            tickets,
         }
-        report
     }
 }
 
@@ -182,10 +199,10 @@ mod tests {
             json!({"bot":"b","computer_logins_v1":true}),
             json!({"bot":"b"}),
         ];
-        burst.readiness(&assignments, &jobs).await;
+        burst.candidates(&assignments, &jobs).await;
         assert!(burst.computer_logins());
         burst.offers.push(json!({"bot":"c"}));
-        burst.readiness(&assignments, &jobs).await;
+        burst.candidates(&assignments, &jobs).await;
         assert!(!burst.computer_logins());
         Ok(())
     }

@@ -165,7 +165,7 @@ async fn execute(
     capture.rewind()?;
     let mut bytes = Vec::new();
     capture
-        .take((OUTPUT_LIMIT + 21) as u64)
+        .take((OUTPUT_LIMIT + 21 + 6 * GRANT.len()) as u64)
         .read_to_end(&mut bytes)?;
     let (next, raw) = match bytes.iter().position(|&byte| byte == b'\n') {
         Some(n) => {
@@ -176,8 +176,7 @@ async fn execute(
         None if timed_out => (Value::Null, &[][..]),
         None => anyhow::bail!("missing cursor proposal"),
     };
-    let output =
-        String::from_utf8_lossy(&raw[..raw.len().min(OUTPUT_LIMIT)]).replace(GRANT, "[redacted]");
+    let output = crate::redaction::mask_fixture(raw, [GRANT], OUTPUT_LIMIT);
     let report = Run {
         started,
         output,

@@ -303,13 +303,14 @@ impl Checkouts {
                     _guards: vec![],
                 }));
             }
-            if !repo.base.try_exists()? {
-                repo.sync().await?;
-            }
+            // The task has its own worktree, but still refresh the base
+            // while we have the checkout lock. Preserve dirty-base warnings.
+            let repository = Arc::new(repository);
+            let warning = self.refresh(bot, attempt, &repo, &repository).await?;
             let session = session::open(&jobs.root, repo, task, attempt).await?;
             (
                 Managed::Session(Box::new(session.tree)),
-                None,
+                warning,
                 session.guards.into_iter().map(Arc::new).collect::<Vec<_>>(),
             )
         } else if row.is_null() {

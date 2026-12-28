@@ -8,42 +8,62 @@ static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)\b(?:basic|bearer)\s+\S+|"#,
         r#"(?:token|password|secret|api[ _-]?key)["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)|"#,
+        r#"\b(?:gh[pousr]_|github_pat_)[a-z0-9._-]{16,}|"#,
+        r#"\b(?:ya29\.|1//0)[a-z0-9._-]{20,}|"#,
         r#"\b(?:sk|pk|xai|gsk|ghp|github_pat)[_-][\w-]{6,}|"#,
         r#"https?://[^\s/]+@[^\s/]+|[a-z0-9_+=-]{32,}"#,
     ))
     .unwrap()
 });
 
-pub(super) fn safe(text: &str, env: &Value) -> String {
+fn markers(env: &Value) -> Option<Vec<String>> {
     let mut values = Vec::new();
+    let mut add = |value: &str| {
+        let value = value.trim();
+        if value.len() > 64 * 1024 {
+            return None;
+        }
+        if value.chars().take(8).count() == 8 {
+            values.push(value.to_owned());
+            if let Some((_, suffix)) = value.split_once(':')
+                && suffix.chars().take(8).count() == 8
+            {
+                values.push(suffix.to_owned());
+            }
+        }
+        (values.len() <= 64).then_some(())
+    };
     if let Some(map) = env.as_object() {
         for (name, field) in map {
-            let name = name.to_ascii_lowercase();
-            if ["token", "password", "secret", "api_key"]
+            let upper = name.to_ascii_uppercase();
+            if ["TOKEN", "PASSWORD", "SECRET", "API_KEY"]
                 .iter()
-                .any(|key| name.contains(key))
+                .any(|key| upper.contains(key))
             {
-                let raw = string(field).trim();
-                if raw.chars().take(8).count() == 8 {
-                    values.push(raw);
-                    if let Some((_, tail)) = raw.split_once(':')
-                        && tail.chars().take(8).count() == 8
-                    {
-                        values.push(tail);
+                let raw = string(field);
+                add(raw)?;
+                if name == "TICO_GITHUB_TOKENS"
+                    && let Ok(groups) = serde_json::from_str::<Vec<Value>>(raw)
+                {
+                    for group in groups {
+                        add(string(&group["token"]))?;
                     }
-                }
-                // Bound repeated scans even for a malformed fixture.
-                if values.len() > 64 {
-                    return MASK.to_owned();
                 }
             }
         }
     }
-    values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-    let mut clean = text.to_owned();
-    for value in values {
-        clean = clean.replace(value, MASK);
-    }
+    Some(values)
+}
+
+pub(super) fn safe(text: &str, env: &Value) -> String {
+    let Some(values) = markers(env) else {
+        return MASK.to_owned();
+    };
+    let clean = crate::redaction::mask_fixture(
+        text.as_bytes(),
+        values.iter().map(String::as_str),
+        text.len(),
+    );
     CREDENTIAL.replace_all(&clean, MASK).into_owned()
 }
 
@@ -111,5 +131,43 @@ impl Adapter {
             safe.chars().take(1000).collect::<String>()
         ));
         fields
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_a_turns_secrets_builds_no_masker() {
+        let env = json!({"DEMO_TOKEN":"paper-kite", "DEMO_API_KEY":"marker/ink",
+            "DEMO_secret":"pencil-green", "OTHER":"show-this"});
+        let selected = markers(&env).unwrap();
+        assert_eq!(selected.len(), 3);
+        assert_eq!(
+            safe("paper-kite marker%2Fink pencil-green show-this", &env),
+            "[redacted] [redacted] [redacted] show-this"
+        );
+        let over_limit = json!({"DEMO_TOKEN":"a".repeat(64 * 1024 + 1)});
+        assert_eq!(safe("entire diagnostic", &over_limit), MASK);
+    }
+
+    #[test]
+    fn a_token_inside_tico_github_tokens_is_listed() {
+        let grouped = json!([{"token":"paper-kite/blue"}, {}, {"token":null}]);
+        let env = json!({"TICO_GITHUB_TOKENS":grouped.to_string()});
+        assert_eq!(
+            safe("first paper-kite/blue then paper-kite%2Fblue", &env),
+            "first [redacted] then [redacted]"
+        );
+    }
+
+    #[test]
+    fn both_github_token_formats_are_masked_in_gits_words() {
+        // Deliberately invalid, punctuated paper labels for pattern coverage.
+        for prefix in ["ghs_", "ghs_00_", "ya29.", "1//0"] {
+            let note = format!("error: {prefix}..paper..kite..blue.. was rejected");
+            assert_eq!(safe(&note, &Value::Null), "error: [redacted] was rejected");
+        }
     }
 }

@@ -1097,6 +1097,7 @@ dependencies = [
 name = "runner-rust"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "axum",
  "base64 0.22.1",
