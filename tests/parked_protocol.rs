@@ -165,6 +165,9 @@ async fn claude_unsolicited_turn_frames_retire_the_session() -> Result<()> {
 
 #[derive(Default)]
 struct Hub {
+    case: &'static str,
+    wake: Arc<tokio::sync::Notify>,
+    late: Vec<Value>,
     issued: usize,
     completed: Vec<Value>,
 }
@@ -174,6 +177,20 @@ async fn reply(
     Path(route): Path<String>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    let wait = {
+        let state = shared.lock().unwrap();
+        (route == "jobs/claim"
+            && state.case == "parked-reply"
+            && state.issued == 1
+            && state.completed.len() == 1
+            && state.late.is_empty())
+        .then(|| state.wake.clone())
+    };
+    if let Some(wake) = wait {
+        timeout(Duration::from_secs(7), wake.notified())
+            .await
+            .expect("late reply while waiting for next claim");
+    }
     let mut hub = shared.lock().unwrap();
     let parts: Vec<_> = route.split('/').collect();
     Json(match parts.as_slice() {
@@ -186,7 +203,7 @@ async fn reply(
                 hub.issued += 1;
                 json!({"id":id,"lane":"main","bot":"demo","lease_seconds":60,
                     "config":{"runtime":"antigravity","model":"synthetic",
-                        "synthetic_case":"parked-permission"},
+                        "synthetic_case":hub.case},
                     "conversation":{"id":"room"},
                     "message":{"id":id,"from_actor":"human:test","body":"hello"}})
             } else {
@@ -202,6 +219,11 @@ async fn reply(
             let last = body["events"].as_array().unwrap().last().unwrap();
             json!({"ack_seq":last["seq"]})
         }
+        ["attempts", "first", "late-reply"] => {
+            hub.late.push(body);
+            hub.wake.notify_one();
+            json!({"woke":true})
+        }
         ["attempts", _, "complete"] => {
             hub.completed.push(body);
             json!({"accepted":true})
@@ -212,6 +234,20 @@ async fn reply(
 
 #[tokio::test]
 async fn managed_acp_gets_cancellation_before_the_next_prompt() -> Result<()> {
+    managed("parked-permission", "permission cancelled").await
+}
+
+#[tokio::test]
+async fn a_parked_ask_wakes_the_original_attempt_once_before_the_next_prompt() -> Result<()> {
+    managed("parked-reply", "fixture acknowledged").await
+}
+
+#[tokio::test]
+async fn a_reclaimed_reply_starts_the_next_answer_before_its_first_delta() -> Result<()> {
+    managed("parked-prefix", "Deferred note\n\npermission cancelled").await
+}
+
+async fn managed(case: &'static str, expected: &str) -> Result<()> {
     let root = tempfile::tempdir()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -220,7 +256,10 @@ async fn managed_acp_gets_cancellation_before_the_next_prompt() -> Result<()> {
         &config,
         json!({"synthetic":true,"url":url,"capacity":1}).to_string(),
     )?;
-    let shared = Arc::new(Mutex::new(Hub::default()));
+    let shared = Arc::new(Mutex::new(Hub {
+        case,
+        ..Default::default()
+    }));
     let app = Router::new()
         .route("/api/v2/{*path}", post(reply))
         .route(
@@ -253,7 +292,15 @@ async fn managed_acp_gets_cancellation_before_the_next_prompt() -> Result<()> {
     assert_eq!(hub.completed.len(), 2);
     assert_eq!(hub.completed[0]["text"], "Synthetic reply");
     assert_eq!(hub.completed[1]["outcome"], "completed");
-    assert_eq!(hub.completed[1]["text"], "permission cancelled");
+    assert_eq!(hub.completed[1]["text"], expected);
+    if case == "parked-reply" {
+        assert_eq!(
+            hub.late,
+            [json!({"text":"Deferred note","asked":["Check the fixture"]})]
+        );
+    } else {
+        assert!(hub.late.is_empty());
+    }
     assert_eq!(hub.completed[1]["timings"]["warm"], true);
     Ok(())
 }

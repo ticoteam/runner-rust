@@ -181,7 +181,14 @@ async fn refused_task_set_keeps_the_prompt_but_never_retries_policy_failure() ->
             assert_eq!(first(&retry)["method"], "thread/goal/set");
         } else {
             assert!(writes(&out).is_empty());
-            assert_eq!(row(&out, "turn_failed")["error"], message);
+            let failed = row(&out, "turn_failed");
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sandbox mode `Example`")
+            );
+            assert_eq!(failed["code"], "codex_requirements");
         }
         assert!(adapter.receive(refusal).is_empty());
         assert!(adapter.goal_revision().is_none());

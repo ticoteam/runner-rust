@@ -5,6 +5,7 @@ mod failures;
 #[cfg(test)]
 mod frames;
 mod park;
+mod requirements;
 mod retry;
 mod windows;
 pub(crate) use park::CodexPark;
@@ -19,6 +20,7 @@ pub(super) struct Session {
     retries: retry::Retries,
     standing: context::Standing,
     refusal: Option<String>,
+    requirement: Option<String>,
     park: CodexPark,
     tokens: Option<[u64; 3]>,
     limits: CodexPlan,
@@ -214,6 +216,7 @@ impl Adapter {
     }
 
     pub(super) fn codex_begin(&mut self) {
+        self.codex.requirement = None;
         if self.connected && self.codex.retries.stalled() {
             self.fail(failure(
                 "Codex has not finished interrupting a stalled turn",
@@ -363,6 +366,9 @@ impl Adapter {
             return;
         }
         if !msg["error"].is_null() && method != "skills/extraRoots/set" {
+            if self.codex_requirement_refused(method, &msg["error"]) {
+                return;
+            }
             let fields = error_fields(&msg["error"], true);
             let text = string(&fields["error"]).to_ascii_lowercase();
             match method {

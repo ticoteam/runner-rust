@@ -16,7 +16,8 @@ async fn staged_memory_retry_preserves_the_base_index_and_working_copy() -> Resu
         .await?
         .unwrap();
     let dir = &checkout.directory;
-    git(dir, &["rm", "AGENT.md"]).await?;
+    assert!(!dir.join("AGENT.md").exists());
+    git(dir, &["rm", "AGENTS.md"]).await?;
     fs::write(dir.join("code.txt"), "staged")?;
     git(dir, &["add", "code.txt"]).await?;
     fs::write(dir.join("code.txt"), "edited again")?;
@@ -46,13 +47,16 @@ async fn staged_memory_retry_preserves_the_base_index_and_working_copy() -> Resu
         git(dir, &["show", "--format=", "--name-only", "HEAD"]).await?,
         "knowledge/fact\nmemory/lesson"
     );
-    assert_eq!(git(dir, &["show", "HEAD:AGENT.md"]).await?, "keep");
+    assert_eq!(
+        git(dir, &["show", "HEAD:AGENTS.md"]).await?,
+        crate::services::instructions("keep", false)?.trim_end()
+    );
     assert_eq!(git(dir, &["show", "HEAD:code.txt"]).await?, "original");
     assert_eq!(git(dir, &["show", ":code.txt"]).await?, "staged");
     assert_eq!(fs::read_to_string(dir.join("code.txt"))?, "edited again");
     assert_eq!(
         git(dir, &["status", "--porcelain"]).await?,
-        "D  AGENT.md\nMM code.txt"
+        "D  AGENTS.md\nMM code.txt"
     );
     Ok(())
 }
@@ -153,7 +157,8 @@ async fn staged_session_publishes_only_memory_without_losing_the_index() -> Resu
         .await?
         .unwrap();
     let dir = &checkout.directory;
-    git(dir, &["rm", "AGENT.md"]).await?;
+    assert!(!dir.join("AGENT.md").exists());
+    git(dir, &["rm", "AGENTS.md"]).await?;
     fs::write(dir.join("code"), "staged")?;
     git(dir, &["add", "code"]).await?;
     fs::write(dir.join("code"), "edited")?;
@@ -164,9 +169,12 @@ async fn staged_session_publishes_only_memory_without_losing_the_index() -> Resu
     assert_eq!(fs::read_to_string(dir.join("code"))?, "edited");
     assert_eq!(
         git(dir, &["status", "--porcelain"]).await?,
-        "D  AGENT.md\nMM code"
+        "D  AGENTS.md\nMM code"
     );
-    assert_eq!(fs::read_to_string(repo.source.join("AGENT.md"))?, "guide");
+    assert_eq!(
+        fs::read_to_string(repo.source.join("AGENTS.md"))?,
+        crate::services::instructions("guide", false)?
+    );
     assert_eq!(fs::read_to_string(repo.source.join("code"))?, "original");
     assert_eq!(
         fs::read_to_string(repo.source.join("knowledge/fact"))?,

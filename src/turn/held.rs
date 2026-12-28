@@ -104,9 +104,21 @@ impl Hold {
         Ok(())
     }
 
-    pub(super) async fn unavailable(&self, stream: &Stream, report: &mut Report) -> Result<()> {
-        self.announce(stream).await?;
-        let reason = if let Some(name) = &self.next {
+    pub(super) async fn unavailable(
+        &self,
+        stream: &Stream,
+        report: &mut Report,
+        refusal: Option<&str>,
+    ) -> Result<()> {
+        if refusal.is_none() {
+            self.announce(stream).await?;
+        }
+        let reason = if let (Some(name), Some(why)) = (&self.next, refusal) {
+            format!(
+                "{} login held (usage limit); its fallback {name} did not start: {why}",
+                self.primary
+            )
+        } else if let Some(name) = &self.next {
             stream.append("diagnostic",json!({"text":"RuntimeError: fallback harness interrupted; inspect local runner"})).await?;
             format!(
                 "{} login held (usage limit); its fallback {name} did not start on this computer",

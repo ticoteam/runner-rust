@@ -27,7 +27,9 @@ impl Fixture {
         let path = tree.to_str().context("fixture path")?;
         git(
             &repo.base,
-            &["worktree", "add", "-b", "topic", path, "origin/main"],
+            // Branch auto-tracking rewrites the sealed base config. A local
+            // start point gives the same commit without changing any settings.
+            &["worktree", "add", "-b", "topic", path, "HEAD"],
         )
         .await?;
         fs::write(tree.join("note"), "task\n")?;

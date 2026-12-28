@@ -125,6 +125,13 @@ pub struct AttemptSpace {
 }
 
 impl AttemptSpace {
+    pub(crate) fn personal_copy(&self) -> Option<&Path> {
+        match &self.work {
+            Work::Personal(path) => Some(path),
+            _ => None,
+        }
+    }
+
     pub fn open(store: &Store, attempt: &Value, bot_workspaces: bool) -> Result<Self> {
         let root = root(store)?;
         let page = attempt["make_page"]["task"].is_object();

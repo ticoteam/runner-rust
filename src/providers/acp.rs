@@ -4,6 +4,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 mod diagnostics;
+mod open;
 mod outcome;
 mod steps;
 mod watch;
@@ -50,6 +51,8 @@ pub(super) struct Stream {
     log: Option<steps::Log>,
     broken: bool,
     watch: watch::Watch,
+    // The setup request in flight and its limit.
+    wait: Option<open::Wait>,
 }
 
 impl Stream {
@@ -282,7 +285,7 @@ impl Adapter {
         if self.connected {
             self.acp_prompt(&self.turn.prompt.clone());
         } else {
-            self.request("initialize",json!({"protocolVersion":1,
+            self.acp_ask("initialize",json!({"protocolVersion":1,
                 "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}},
                 "clientInfo":{"name":"tico","title":"Tico","version":env!("CARGO_PKG_VERSION")}}));
         }
@@ -304,18 +307,6 @@ impl Adapter {
             json!({"sessionId":self.thread,"prompt":[{"type":"text","text":text}]}),
         );
         self.turn.acp.watch.start(self.next);
-    }
-
-    fn acp_replace(&mut self) {
-        if self.settings["require_existing_session"] == true {
-            self.reject_selection(failure(
-                "No conversation found: Antigravity could not resume the saved conversation, so this turn was not sent",
-            ));
-            return;
-        }
-        self.turn.acp.saved = self.thread.take();
-        self.confirmed = false;
-        self.acp_open();
     }
 
     fn acp_open(&mut self) {
@@ -343,7 +334,7 @@ impl Adapter {
         if self.thread.is_some() {
             params["sessionId"] = json!(self.thread);
         }
-        self.request(method, params);
+        self.acp_ask(method, params);
     }
 
     pub(crate) fn acp_selection_failed(&self) -> bool {
@@ -357,7 +348,7 @@ impl Adapter {
 
     fn acp_set(&mut self, next: Selection, key: &str, value: &str) {
         self.turn.acp.selection = next;
-        self.request(
+        self.acp_ask(
             "session/set_config_option",
             json!({"sessionId":self.thread,"configId":key,"value":value}),
         );
@@ -477,17 +468,15 @@ impl Adapter {
             return;
         }
         if let Some(error) = error {
+            if matches!(method, "session/load" | "session/resume") {
+                self.acp_open_refused(method, error);
+                return;
+            }
             let mut details = self.acp_failure(error);
             if method == "session/set_config_option" {
                 let reason = string(&details["error"]);
                 details["error"] = json!(format!("Antigravity {method} failed: {reason}"));
                 self.reject_selection(details);
-            } else if matches!(method, "session/load" | "session/resume") {
-                if details["class"] == "provider_error" {
-                    self.acp_replace();
-                } else {
-                    self.reject_selection(details);
-                }
             } else {
                 self.fail(details);
             }
@@ -497,7 +486,7 @@ impl Adapter {
             "initialize" => {
                 self.acp_steers = can_steer(string(&r["agentInfo"]["version"]));
                 self.turn.acp.capabilities = r["agentCapabilities"].clone();
-                self.request(
+                self.acp_ask(
                     "authenticate",
                     json!({"methodId":self.setting("auth_method","oauth-personal")}),
                 );

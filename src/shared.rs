@@ -123,7 +123,10 @@ pub(crate) fn claim(store: &Store, id: &str, attempt: &Value) -> Result<()> {
     let mut db = open(&store.0)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Only synthetic routing fields are needed by this projection.
-    let payload = json!({"id":id,"bot":attempt["bot"],"lane":attempt["lane"]});
+    let mut payload = json!({"id":id,"bot":attempt["bot"],"lane":attempt["lane"]});
+    if let Some(repository) = attempt["burst_repository"].as_str() {
+        payload["burst_repository"] = json!(repository);
+    }
     let added = tx.execute(
         "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?1,?2,'claimed')",
         params![id, payload.to_string()],

@@ -51,6 +51,8 @@ pub(super) fn guidance(a: &Value, lines: &mut Vec<String>) {
 impl PromptState {
     /// Call after placement, while the checkout is held, before the first
     /// provider starts. Never take the bot directory from an attempt field.
+    /// A personal turn passes its disposable copy, the only place its
+    /// provider reads. Any other directory leaves the full guidance in place.
     pub fn checkout_instructions(root: &Path, selected: Option<&Path>, a: &mut Value) {
         let Some(fields) = a.as_object_mut() else {
             return;
@@ -61,11 +63,20 @@ impl PromptState {
         if let Some(found) = host::observe(root) {
             fields.insert("_host".into(), found);
         }
-        if a["make_page"]["task"].is_object()
-            || visible(&a["personal"])
-            || string(&a["lane"]).starts_with("entity:")
-        {
+        let scratch =
+            a["make_page"]["task"].is_object() || string(&a["lane"]).starts_with("entity:");
+        if scratch || visible(&a["personal"]) {
             a["_repo_rules"] = Value::Null;
+            // A failed read, or a scratch folder with no file at all, cannot
+            // show that a resumed session still holds the current text.
+            a["_checkout_instruction"] = Value::Null;
+            #[cfg(unix)]
+            if !scratch
+                && let Some(copy) = selected
+                && let Some(spaces) = files::Workspace::open(root, &["turn-spaces"])
+            {
+                a["_checkout_instruction"] = spaces.instruction(copy).unwrap_or_default();
+            }
             return;
         }
         let links = a.get("worktrees").is_some();
@@ -80,7 +91,7 @@ impl PromptState {
             a["_repo_rules"] = Value::Null;
         }
         #[cfg(unix)]
-        if let Some(workspace) = files::Workspace::open(root) {
+        if let Some(workspace) = files::Workspace::open(root, &["jobs", "workspace"]) {
             if let Some(bot) = selected {
                 a["_checkout_instruction"] = workspace.instruction(bot).unwrap_or_default();
             }
@@ -161,18 +172,18 @@ mod files {
     }
 
     impl Workspace {
-        pub(super) fn open(root: &Path) -> Option<Self> {
-            let root = state::temporary(root).ok()?;
-            let dir = File::options()
+        pub(super) fn open(root: &Path, parts: &[&str]) -> Option<Self> {
+            let mut path = state::temporary(root).ok()?;
+            let mut directory = File::options()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&root)
+                .open(&path)
                 .ok()?;
-            let jobs = child(&dir, "jobs", true).ok()?;
-            Some(Self {
-                path: root.join("jobs/workspace"),
-                directory: child(&jobs, "workspace", true).ok()?,
-            })
+            for part in parts {
+                directory = child(&directory, part, true).ok()?;
+                path.push(part);
+            }
+            Some(Self { path, directory })
         }
 
         fn directory(&self, path: &Path) -> Option<File> {

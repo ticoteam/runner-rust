@@ -308,11 +308,19 @@ impl Worker {
                     other => held.push(other),
                 }
             }
-            let line = self
-                .output
-                .next_line()
-                .await?
-                .context("provider closed during session setup")?;
+            let line = if let Some(until) = self.adapter.acp_open_deadline() {
+                tokio::select! {
+                    biased;
+                    line=self.output.next_line()=>line?,
+                    _=sleep_until(until)=>{
+                        batch=self.adapter.acp_open_expired();
+                        continue;
+                    }
+                }
+            } else {
+                self.output.next_line().await?
+            }
+            .context("provider closed during session setup")?;
             batch = self.line(store, id, &line);
         }
         ensure!(
@@ -786,6 +794,9 @@ impl Engine {
         let mut deferred = Vec::new();
         crate::isolation::recover(&self.store)?;
         shared::restore(&self.store)?;
+        crate::jobs::Jobs::new(&self.store.0)?
+            .recover_burst(&self.store)
+            .await?;
         continuity::prune(&self.store)?;
         let legacy = crate::delivery::compat::import_fixture(&self.store.0)?;
         self.delivery
@@ -1142,6 +1153,7 @@ impl Engine {
         let mut fallback = attempt["source_continuation"].get("harness").cloned();
         let mut primary_limited = false;
         let mut first = true;
+        let mut requirement = None;
         let mut acknowledged = false;
         let capture = capture::Capture::new(&attempt["config"]);
         let routes = self.accounts.routes(attempt)?;
@@ -1233,9 +1245,11 @@ impl Engine {
         }
         crate::services::PromptState::checkout_instructions(
             &self.store.0,
-            checkout
-                .as_ref()
-                .map(|selected| selected.directory.as_path()),
+            space.personal_copy().or_else(|| {
+                checkout
+                    .as_ref()
+                    .map(|selected| selected.directory.as_path())
+            }),
             placed.to_mut(),
         );
         if let Some(hold) = &mut held {
@@ -1283,6 +1297,10 @@ impl Engine {
                 report.error = json!("Voice requires a company subscription for its model");
                 break;
             }
+            settings["profile"] = json!(account.profile);
+            settings["source"] = json!(account.source);
+            settings["subscription"] = json!(account.subscription);
+            let relay = self.integrations.start_turn(id, &settings).await?;
             if matches!(settings["runtime"].as_str(), Some("claude" | "claude-code")) {
                 settings["bot"] = attempt["bot"].clone();
                 if let Some(version) = &account.claude_version {
@@ -1294,10 +1312,6 @@ impl Engine {
                     settings["synthetic_integrations"]["claude_version"] = json!(version);
                 }
             }
-            settings["profile"] = json!(account.profile);
-            settings["source"] = json!(account.source);
-            settings["subscription"] = json!(account.subscription);
-            let relay = self.integrations.start_turn(id, &settings).await?;
             authority.constrain(|deadline| relay.limit(deadline));
             flight::mark(&self.store, id, "prepared");
             let mut plan =
@@ -1597,10 +1611,17 @@ impl Engine {
                     worker.adapter.begin_codex(&prompt, &plan.standing())
                 }
             };
+            // ACP has separate initialization and session request deadlines.
+            // Admission can still be withdrawn while an open is pending.
+            let setup_deadline = if worker.adapter.acp_open_deadline().is_some() {
+                authority.deadline()
+            } else {
+                Instant::now() + Duration::from_secs(30)
+            };
             let prepared = tokio::select! {
                 biased;
                 _=control.wait_for(|v| *v!=Control::Run)=>None,
-                result=tokio::time::timeout(Duration::from_secs(30),worker.open_session(opening,&self.store,id))=>Some(result),
+                result=tokio::time::timeout_at(setup_deadline,worker.open_session(opening,&self.store,id))=>Some(result),
             };
             let mut effects = match prepared {
                 None => {
@@ -1608,6 +1629,11 @@ impl Engine {
                     return self.unstarted(id, &control, held.is_some()).await;
                 }
                 Some(Ok(Ok(effects))) => effects,
+                Some(_) if worker.adapter.codex_requirement().is_some() => {
+                    requirement = worker.adapter.codex_requirement().map(str::to_owned);
+                    account.finish(&self.hub, id).await?;
+                    break;
+                }
                 Some(_) if !acknowledged && settings["require_existing_session"] == true => {
                     acknowledged = self
                         .start(
@@ -1670,6 +1696,7 @@ impl Engine {
             if let Some(delivery) = staged {
                 delivery.landed().await;
             }
+            let mut prior = std::mem::take(&mut report);
             report = Report {
                 logical_thread: plan.thread(None).map(str::to_owned),
                 pairing: plan.pairing(),
@@ -1678,10 +1705,10 @@ impl Engine {
                 } else {
                     None
                 },
-                meter: std::mem::take(&mut report.meter),
+                meter: std::mem::take(&mut prior.meter),
                 account: Some(account),
-                inputs_seen: std::mem::take(&mut report.inputs_seen),
-                undelivered: std::mem::take(&mut report.undelivered),
+                inputs_seen: std::mem::take(&mut prior.inputs_seen),
+                undelivered: std::mem::take(&mut prior.undelivered),
                 ..Default::default()
             };
             let handoff_flags = *self.threads.lock().unwrap();
@@ -1805,6 +1832,16 @@ impl Engine {
                     account.try_record(busy)?;
                 }
                 account.finish(&self.hub, id).await?;
+            }
+            if !lost && let Some(reason) = worker.adapter.codex_requirement() {
+                requirement = Some(reason.to_owned());
+                if prior.limit {
+                    prior.meter = report.meter;
+                    prior.inputs_seen = report.inputs_seen;
+                    prior.undelivered = report.undelivered;
+                    report = prior;
+                }
+                break;
             }
             if report.outcome == "completed" {
                 let (context, compacted) = worker.adapter.prompt_context();
@@ -1948,11 +1985,26 @@ impl Engine {
         }
         flight::mark(&self.store, id, "model_done");
         // Ordinary preparation failures return the unstarted grant.
-        if !acknowledged {
+        if let Some(reason) = requirement.as_deref()
+            && *control.borrow() == Control::Run
+        {
+            if let Some(hold) = &held {
+                hold.unavailable(&stream, &mut report, Some(reason)).await?;
+            } else {
+                stream.append("error", json!({"error":reason})).await?;
+                if !report.limit {
+                    report.outcome = "failed";
+                    report.error = json!(reason);
+                    report.failure = Some(
+                        json!({"kind":"validation_error","code":"codex_requirements","retryable":false,"capacity":false}),
+                    );
+                }
+            }
+        } else if !acknowledged {
             if let Some(hold) = &held
                 && *control.borrow() == Control::Run
             {
-                hold.unavailable(&stream, &mut report).await?;
+                hold.unavailable(&stream, &mut report, None).await?;
             } else {
                 report.outcome = "interrupted";
             }

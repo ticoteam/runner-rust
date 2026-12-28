@@ -3,23 +3,15 @@
 use super::{Jobs, inside, lock, process::git, repositories::Repository};
 use anyhow::{Result, ensure};
 
-impl Jobs {
-    pub(crate) async fn fetch_burst(&self, name: &str) -> Result<()> {
-        let repo = Repository::new(&self.root, name)?;
-        let _guard = lock(&self.root, &format!("repository:{}", repo.name))?;
-        if !repo.base.try_exists()? {
-            repo.sync().await?;
-        }
-        Ok(())
-    }
+mod recovery;
 
+impl Repository {
     /// Return the observed revision and whether it can carry a ticket. Seals
     /// bind origin to this fixture's mirror, even for an adopted checkout.
-    pub(crate) async fn burst_state(&self, name: &str) -> Result<(String, bool)> {
-        let repo = Repository::new(&self.root, name)?;
-        let _guard = lock(&self.root, &format!("repository:{}", repo.name))?;
-        repo.verify()?;
-        let base = &repo.base;
+    /// The caller holds the repository lock.
+    pub(super) async fn burst_state(&self) -> Result<(String, bool)> {
+        self.verify()?;
+        let base = &self.base;
         ensure!(
             inside(base, "AGENTS.md")?.is_file() || inside(base, "AGENT.md")?.is_file(),
             "missing bot instructions"
@@ -44,6 +36,23 @@ impl Jobs {
         )
         .await?;
         Ok((revision, private == "0"))
+    }
+}
+
+impl Jobs {
+    pub(crate) async fn fetch_burst(&self, name: &str) -> Result<()> {
+        let repo = Repository::new(&self.root, name)?;
+        let _guard = lock(&self.root, &format!("repository:{}", repo.name))?;
+        if !repo.base.try_exists()? {
+            repo.sync().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn burst_state(&self, name: &str) -> Result<(String, bool)> {
+        let repo = Repository::new(&self.root, name)?;
+        let _guard = lock(&self.root, &format!("repository:{}", repo.name))?;
+        repo.burst_state().await
     }
 }
 

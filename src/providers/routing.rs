@@ -67,8 +67,10 @@ fn hop(config: &Value, row: &Value, name: &str, model: &str, effort: Option<&str
     let case = string(&row["synthetic_case"]);
     if matches!(
         (runtime(name), case),
-        (Some(Runtime::Codex), "busy-after" | "limit")
-            | (Some(Runtime::Claude), "drain-wait" | "limit")
+        (
+            Some(Runtime::Codex),
+            "busy-after" | "limit" | "requirements-turn" | "requirements-thread"
+        ) | (Some(Runtime::Claude), "drain-wait" | "limit")
             | (Some(Runtime::Pi), "side-notes")
             | (Some(Runtime::Antigravity), "acp-held-limit")
     ) {

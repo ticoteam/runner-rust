@@ -106,6 +106,18 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
             ))?,
             (_, "initialized") => (),
+            ("codex", "thread/start" | "thread/resume" | "thread/fork")
+                if case == "requirements-thread" =>
+            {
+                send(
+                    json!({"id":id,"error":{"code":-32600,"message":"invalid value for `sandbox_mode`: `DangerFullAccess` is not in the allowed set [ReadOnly]"}}),
+                )?;
+            }
+            ("codex", "turn/start") if case == "requirements-turn" => {
+                send(
+                    json!({"id":id,"error":{"code":-32600,"message":"invalid thread settings override: invalid value for `approval_policy`: `Granular(Synthetic { rules: false })` is not in the allowed set [Never]"}}),
+                )?;
+            }
             ("codex", "thread/start" | "thread/resume" | "thread/fork") => {
                 if method == "thread/resume" {
                     resume_calls += 1;
@@ -920,6 +932,29 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"type":"result","subtype":"success","result":""}))?;
             }
             ("antigravity" | "agy", "session/new" | "session/resume" | "session/load") => {
+                if matches!(case, "acp-late-silent" | "acp-late-slow") {
+                    match (method, p["sessionId"].as_str()) {
+                        ("session/load", Some("first-provider")) => {
+                            resumed = true;
+                            if case == "acp-late-silent" {
+                                continue;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            thread = "first-provider".into();
+                        }
+                        ("session/new", None) => {
+                            thread = if resumed {
+                                "replacement-provider"
+                            } else {
+                                "first-provider"
+                            }
+                            .into()
+                        }
+                        _ => anyhow::bail!("unexpected fixture request"),
+                    }
+                    send(answer(json!({"sessionId":thread,"configOptions":[]})))?;
+                    continue;
+                }
                 if case.starts_with("acp-pair-") {
                     match (method, p["sessionId"].as_str()) {
                         ("session/load", Some("old-provider")) => {
@@ -986,10 +1021,14 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 ]})))?;
             }
             ("antigravity" | "agy", "") if waiting_for_cancel && id == "late-approval" => {
+                let expected = if case == "parked-reply" {
+                    json!({"outcome":"selected","optionId":"permit"})
+                } else {
+                    json!({"outcome":"cancelled"})
+                };
                 anyhow::ensure!(
                     frame
-                        == json!({"jsonrpc":"2.0","id":"late-approval",
-                    "result":{"outcome":{"outcome":"cancelled"}}})
+                        == json!({"jsonrpc":"2.0","id":"late-approval","result":{"outcome":expected}})
                 );
                 waiting_for_cancel = false;
                 approval_cancelled = true;
@@ -1092,7 +1131,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "message":"Replacement refused token=fixture-canary"}}))?;
                     continue;
                 }
-                let text = if approval_cancelled {
+                let text = if approval_cancelled && case == "parked-reply" {
+                    "fixture acknowledged"
+                } else if approval_cancelled {
                     "permission cancelled"
                 } else {
                     text
@@ -1108,7 +1149,22 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     continue;
                 }
                 send(answer(json!({"stopReason":"end_turn"})))?;
-                if case == "parked-permission" && !approval_cancelled {
+                if matches!(case, "parked-prefix" | "parked-reply") && !approval_cancelled {
+                    send(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,
+                        "update":{"sessionUpdate":"agent_message_chunk","messageId":"late",
+                        "content":{"type":"text","text":"Deferred note"}}}}),
+                    )?;
+                }
+                if case == "parked-reply" && !approval_cancelled {
+                    waiting_for_cancel = true;
+                    send(
+                        json!({"jsonrpc":"2.0","id":"late-approval","method":"session/request_permission",
+                        "params":{"sessionId":thread,"toolCall":{"toolCallId":"fixture","title":"Check the fixture"},
+                        "options":[{"kind":"allow_once","optionId":"permit"}]}}),
+                    )?;
+                }
+                if matches!(case, "parked-permission" | "parked-prefix") && !approval_cancelled {
                     waiting_for_cancel = true;
                     send(
                         json!({"jsonrpc":"2.0","id":"late-approval","method":"session/request_permission",

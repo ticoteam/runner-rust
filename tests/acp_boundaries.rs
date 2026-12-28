@@ -719,3 +719,21 @@ async fn replacement_work_is_durable_before_the_completion_cursor() -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_slow_open_survives_the_shorter_config_window_but_silence_replaces_once() -> Result<()> {
+    for (case, provider) in [
+        ("acp-late-slow", "first-provider"),
+        ("acp-late-silent", "replacement-provider"),
+    ] {
+        let (record, sessions) = managed(case, &[SEED, LOAD]).await?;
+        assert_eq!(record.started.len(), 2);
+        assert_eq!(record.started[0], record.started[1]);
+        assert_eq!(record.deltas, ["Synthetic reply", "Synthetic reply"]);
+        assert_eq!(record.completed.len(), 2);
+        assert!(record.completed.iter().all(|c| c["outcome"] == "completed"));
+        assert_eq!(sessions[0][0].1.as_deref(), Some("first-provider"));
+        assert_eq!(sessions[1][0].1.as_deref(), Some(provider));
+    }
+    Ok(())
+}
