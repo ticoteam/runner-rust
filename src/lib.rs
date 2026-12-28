@@ -10,6 +10,7 @@ pub mod harnesses;
 pub mod host_readiness;
 pub mod hub;
 pub mod integrations;
+pub mod isolation;
 pub mod jobs;
 pub mod lifecycle;
 pub mod manifest;

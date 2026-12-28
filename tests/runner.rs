@@ -29,6 +29,10 @@ struct Data {
     completed: Vec<String>,
     acks: Vec<String>,
     renewals: usize,
+    held_body: Option<Vec<u8>>,
+    pending_renewals: usize,
+    late_renewals: usize,
+    release_pending: Arc<tokio::sync::Notify>,
     retry_posts: Vec<Instant>,
     updates: usize,
     active: usize,
@@ -78,12 +82,52 @@ fn key(headers: &HeaderMap) -> String {
     headers["idempotency-key"].to_str().unwrap().into()
 }
 
+// Never accept this result until the runner has renewed twice *after*
+// uploading all of its output. The later claim keeps the same supervisor
+// alive for several more renewal intervals after the result is accepted.
+async fn held_result(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    assert_eq!(key(&headers), "complete:lease-pending");
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let release = {
+        let mut h = shared.lock().unwrap();
+        assert_eq!(body["text"], "Synthetic reply");
+        assert_eq!(body["outcome"], "completed");
+        let rows = &h.events["lease-pending"];
+        assert!(!rows.is_empty());
+        assert_eq!(body["last_seq"], rows.len());
+        if let Some(previous) = &h.held_body {
+            assert_eq!(previous.as_slice(), bytes.as_ref());
+        } else {
+            h.held_body = Some(bytes.to_vec());
+        }
+        h.release_pending.clone()
+    };
+    timeout(Duration::from_secs(5), release.notified())
+        .await
+        .expect("missing post-output renewal");
+    route(
+        State(shared),
+        Path("attempts/lease-pending/complete".into()),
+        headers,
+        Json(body),
+    )
+    .await
+}
+
 async fn route(
     State(shared): State<Shared>,
     Path(path): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if path == "attempts/lease-observer/complete" {
+        assert_eq!(shared.lock().unwrap().completed, ["lease-pending"]);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
     let mut hub = shared.lock().unwrap();
     let k = key(&headers);
     let parts: Vec<_> = path.split('/').collect();
@@ -207,6 +251,17 @@ async fn route(
             hub.acks.push(id.to_string());
             json!({})
         }
+        ["attempts", "lease-pending", "renew"] => {
+            if hub.saved.contains_key("complete:lease-pending") {
+                hub.late_renewals += 1;
+            } else if hub.held_body.is_some() {
+                hub.pending_renewals += 1;
+                if hub.pending_renewals >= 2 {
+                    hub.release_pending.notify_one();
+                }
+            }
+            json!({"lease_seconds":1.0})
+        }
         ["attempts", id, "renew"] => {
             hub.renewals += 1;
             if *id == "lost" {
@@ -268,6 +323,7 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr()?);
         let app = Router::new()
             .route("/api/v2/{*path}", post(route))
+            .route("/api/v2/attempts/lease-pending/complete",post(held_result))
             .route("/api/v2/runner-logins",get(||async {
                 Json(json!({"logins":[{"id":"fixture-login","runtime":"codex","kind":"sign_out"}]}))
             }))
@@ -1171,5 +1227,24 @@ async fn independent_pi_recovers_its_own_state_across_restarts_and_honors_clear(
     assert_eq!(threads[0], threads[1]);
     assert_ne!(threads[1], threads[2]);
     assert_eq!(threads[2], threads[3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewal_spans_unaccepted_completion_and_stops_before_the_next_turn() -> Result<()> {
+    let mut pending = attempt("lease-pending", "pi", "ok");
+    pending["lease_seconds"] = json!(1.0);
+    let mut observer = attempt("lease-observer", "pi", "ok");
+    observer["lane"] = pending["lane"].clone();
+    let fixture = Fixture::new(vec![pending, observer]).await?;
+    fixture.hub.lock().unwrap().serial = true;
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    assert_eq!(hub.completed, ["lease-pending", "lease-observer"]);
+    assert_eq!(hub.starts, hub.completed);
+    assert_eq!(hub.saved.len(), 2);
+    assert!(hub.held_body.is_some());
+    assert!(hub.pending_renewals >= 2);
+    assert_eq!(hub.late_renewals, 0);
     Ok(())
 }

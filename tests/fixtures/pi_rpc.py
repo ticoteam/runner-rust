@@ -32,7 +32,11 @@ def advance_history(thread):
 def main():
     # A successful reply witnesses launcher isolation and the adapter's actual argv.
     assert sys.flags.isolated and sys.flags.dont_write_bytecode
-    assert set(os.environ) <= {"HOME", "TMPDIR", "LC_CTYPE"}
+    allowed = {"HOME", "TMPDIR", "LC_CTYPE"}
+    if "HUB_WORKSPACE" in os.environ:
+        allowed.update({"HUB_WORKSPACE", "TICO_PROJECTS_DIR"})
+        assert os.environ["HUB_WORKSPACE"] == os.environ["TICO_PROJECTS_DIR"] == os.getcwd()
+    assert set(os.environ) <= allowed
     assert os.environ["HOME"] == os.environ["TMPDIR"] == os.getcwd()
     args = sys.argv[1:]
     assert args[:4] == ["--mode", "rpc", "--provider", "openrouter"]

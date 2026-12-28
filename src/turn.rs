@@ -17,7 +17,6 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -75,12 +74,13 @@ impl KeptSession for Worker {
 
 impl Worker {
     fn launch(
-        root: &Path,
-        folder: &Path,
+        paths: &crate::isolation::Launch,
         settings: &Value,
         relay: &crate::integrations::Lease,
         python_pi: bool,
     ) -> Result<Self> {
+        let root = paths.home.as_path();
+        let folder = paths.folder.as_path();
         let runtime = settings["runtime"].as_str().context("runtime missing")?;
         let adapter = Adapter::new(runtime, settings.clone())?;
         let mut fixture = None;
@@ -111,11 +111,9 @@ impl Worker {
         };
         cmd.args(adapter.args())
             .env_clear()
-            .envs(relay.environment())
-            .env("HOME", root)
-            .env("TMPDIR", root)
-            .current_dir(folder)
-            .stdin(Stdio::piped())
+            .envs(relay.environment());
+        paths.configure(&mut cmd);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -383,6 +381,7 @@ pub struct Engine {
     pub pressure: Arc<Pressure>,
     goals: crate::providers::native_goals::GoalCounts,
     python_pi: bool,
+    bot_workspaces: bool,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
@@ -405,6 +404,7 @@ impl Engine {
             pressure: Arc::default(),
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
+            bot_workspaces: config.integrations["bot_workspaces"] == true,
             catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
             hub,
@@ -527,6 +527,7 @@ impl Engine {
         shared::finish(&self.store, id)
     }
     pub async fn recover(&self) -> Result<()> {
+        crate::isolation::recover(&self.store)?;
         shared::restore(&self.store)?;
         continuity::prune(&self.store)?;
         let legacy = crate::delivery::compat::import_fixture(&self.store.0)?;
@@ -811,12 +812,27 @@ impl Engine {
         let mut acknowledged = false;
         let mut providers = choices(&attempt["config"]);
         let mut skills = crate::services::SkillDelivery::begin(&self.store.0, &self.hub, attempt);
-        let placement = {
+        let mut space = crate::isolation::AttemptSpace::open(
+            &self.store,
+            attempt,
+            self.bot_workspaces && !self.python_pi,
+        )?;
+        let placement = if space.scratch() {
+            Ok(None)
+        } else {
             let checkout = async {
-                let prepared = self.catalog.prepare(attempt, control.clone()).await?;
-                self.checkouts
+                let mut prepared = self.catalog.prepare(attempt, control.clone()).await?;
+                if space.personal() {
+                    prepared.to_mut()["worktree"] = Value::Null;
+                }
+                let selected = self
+                    .checkouts
                     .wait(&self.store.0, &prepared, control.clone())
-                    .await
+                    .await?;
+                if let Some(checkout) = &selected {
+                    space.prepare_copy(checkout).await?;
+                }
+                Ok::<_, anyhow::Error>(selected)
             };
             tokio::pin!(checkout);
             match tokio::time::timeout(Duration::from_millis(1500), &mut checkout).await {
@@ -847,6 +863,12 @@ impl Engine {
         let mut placed = std::borrow::Cow::Borrowed(attempt);
         if let Some(selected) = &checkout {
             placed.to_mut()["worktree"] = selected.binding.clone();
+        } else if let Some(binding) = space.binding() {
+            placed.to_mut()["worktree"] = binding;
+        }
+        if space.personal() {
+            let binding = json!(["personal", placed["worktree"]]);
+            placed.to_mut()["worktree"] = binding;
         }
         let mut options = providers.into_iter().enumerate().peekable();
         while let Some((index, mut settings)) = options.next() {
@@ -897,7 +919,7 @@ impl Engine {
                 report.outcome = "interrupted";
                 break;
             }
-            let keep = plan.keep && relay.environment().is_empty();
+            let keep = plan.keep && !space.disposable() && relay.environment().is_empty();
             let key = plan.key.clone();
             flight::mark(&self.store, id, "harness_started");
             let staged = skills.stage().await;
@@ -910,12 +932,12 @@ impl Engine {
                 stream.abort().await;
                 return self.unstarted(id, &control).await;
             }
-            let home = self.store.0.join("work").join(&key);
-            ensure!(!home.is_symlink());
-            std::fs::create_dir_all(&home)?;
-            let folder = checkout
-                .as_ref()
-                .map_or(&home, |selected| &selected.directory);
+            let paths = space.paths(
+                &key,
+                checkout.as_ref().map(|c| c.directory.as_path()),
+                relay.environment().contains_key("TICOAI_GATEWAY_URL"),
+            )?;
+            let folder = paths.folder.as_path();
             let mut warm = if keep {
                 self.keeper.lock().unwrap().resume(&key)
             } else {
@@ -929,7 +951,7 @@ impl Engine {
                 reused = true;
                 warm.take().unwrap()
             } else {
-                Worker::launch(&home, folder, &settings, &relay, self.python_pi)?
+                Worker::launch(&paths, &settings, &relay, self.python_pi)?
             };
             admission.start.allocated();
             if worker.claude && !reused {
@@ -970,7 +992,7 @@ impl Engine {
                         drop(worker);
                         plan.replace_after_compaction();
                         settings.as_object_mut().unwrap().remove("thread_id");
-                        worker = Worker::launch(&home, folder, &settings, &relay, self.python_pi)?;
+                        worker = Worker::launch(&paths, &settings, &relay, self.python_pi)?;
                         reused = false;
                     }
                 }
@@ -1060,6 +1082,7 @@ impl Engine {
                 .await?;
             }
             if report.outcome == "completed"
+                && !space.disposable()
                 && (settings["files"]["publish"].is_array()
                     || settings["synthetic_integrations"]["files"] == true)
             {
@@ -1125,7 +1148,7 @@ impl Engine {
             first = false;
         }
         drop(checkout);
-        if acknowledged && *control.borrow() == Control::Run {
+        if acknowledged && !space.disposable() && *control.borrow() == Control::Run {
             self.catalog.finish(attempt).await;
         }
         flight::mark(&self.store, id, "model_done");

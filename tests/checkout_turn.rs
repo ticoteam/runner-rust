@@ -97,7 +97,10 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
     let file = store.0.join("jobs/workspace/repos/acme__demo/file");
     fs::write(&file, "local")?;
     let mut queue = VecDeque::new();
-    for id in ["ordinary", "base", "again", "linked", "invalid", "unseeded"] {
+    for id in [
+        "ordinary", "base", "again", "linked", "invalid", "unseeded", "personal", "page",
+        "relation",
+    ] {
         let mut row = json!({"id":id,"bot":"demo","generation":1,"lane":"main",
             "config":{"runtime":"codex","synthetic_case":"checkout","model":"synthetic"},
             "conversation":{"id":"room"},"message":{"id":id,"body":"hello","from_actor":"human:test"}});
@@ -114,7 +117,17 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
         if id == "base" {
             row["start_reservation_seconds"] = json!(30);
         }
-        if id == "unseeded" {
+        if id == "personal" {
+            row["personal"] = json!(true);
+            row["worktree"] = json!({"repo":"acme/demo","path":"../invalid"});
+        }
+        if id == "page" {
+            row["make_page"] = json!({"task":{"id":"page-task"}});
+        }
+        if id == "relation" {
+            row["lane"] = json!("entity:sample");
+        }
+        if matches!(id, "unseeded" | "page" | "relation") {
             row["config"]["repo"] = json!("acme/unseeded");
         }
         queue.push_back(row);
@@ -162,7 +175,7 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
         output.status.code()
     );
     let hub = shared.lock().unwrap();
-    assert_eq!(hub.complete.len(), 6);
+    assert_eq!(hub.complete.len(), 9);
     assert_eq!(
         hub.places,
         [
@@ -177,6 +190,9 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
         ("base", "base"),
         ("again", "base"),
         ("linked", "task"),
+        ("personal", "copy"),
+        ("page", "page"),
+        ("relation", "scratch"),
     ] {
         assert_eq!(hub.complete[id]["outcome"], "completed");
         assert_eq!(hub.complete[id]["text"], label);
@@ -203,6 +219,10 @@ async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_
         assert!(!hub.starts.contains_key(id));
         assert_eq!(hub.complete[id]["last_seq"], 0);
     }
+    for id in ["personal", "page", "relation"] {
+        assert_eq!(hub.complete[id]["timings"]["warm"], false);
+    }
+    assert!(fs::read_dir(store.0.join("turn-spaces"))?.next().is_none());
     assert_eq!(fs::read_to_string(file)?, "local");
     Ok(())
 }

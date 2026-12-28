@@ -1,5 +1,5 @@
 //! A line-oriented child of the development executable. It has no network or
-//! file access, never evaluates a prompt and receives no operator environment.
+//! file content access. It only checks checkout markers and never evaluates a prompt.
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -155,6 +155,23 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "base"
                     } else if dir.ends_with("workspace/tasks/issue") {
                         "task"
+                    } else if dir.ends_with("workspace")
+                        && dir
+                            .parent()
+                            .is_some_and(|p| p.join(".fixture-lease").is_file())
+                    {
+                        for var in ["HUB_WORKSPACE", "TICO_PROJECTS_DIR"] {
+                            anyhow::ensure!(
+                                std::env::var_os(var).as_deref() == Some(dir.as_os_str())
+                            );
+                        }
+                        if dir.join(".git").is_dir() {
+                            "copy"
+                        } else if dir.join(".tico-make-page-attempt").is_file() {
+                            "page"
+                        } else {
+                            "scratch"
+                        }
                     } else {
                         "absent"
                     }

@@ -626,7 +626,12 @@ fn failed_tools_keep_success_and_failure_order() {
             .filter(|e| e["kind"] == "tool")
             .collect();
         assert_eq!(tools.len(), 6);
-        for (pair, status) in tools.chunks_exact(2).zip(["completed", "failed", "failed"]) {
+        for (pair, status) in tools
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(["completed", "failed", "failed"])
+        {
             assert!(pair[0]["item_id"].is_string());
             assert!(pair[0]["item_id"] == pair[1]["item_id"]);
             assert!(pair[0]["status"] == "started" && pair[1]["status"] == status);

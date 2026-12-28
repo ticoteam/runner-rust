@@ -83,8 +83,7 @@ proposed.
 One delegated agent was working on this pass by 2026-12-28 13:36:24 UTC.
 The exact start time is unknown. Code was handed to the coordinator at
 13:41 UTC. No nested agents, local tests, builds, formatting or lint.
-Compile, test and formatting outcomes are pending the coordinator's trusted
-GitHub-hosted Verify run. That workflow mounts the pinned fixture directory
+Build, tests and formatting passed in the trusted [x64 run](https://github.com/ticoteam/runner-rust/actions/runs/52307295505) at ace4af9. Clippy required an iterator change in the failed tools check. That workflow mounts the pinned fixture directory
 in `TICO_FIXTURES` and runs `cargo test --locked --all-targets --no-fail-fast`.
 A missing fixture directory outside CI skips the fixture-dependent checks
 and provides no evidence. Agent usage, model time, waits and cost are unknown.

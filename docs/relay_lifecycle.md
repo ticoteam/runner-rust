@@ -8,10 +8,10 @@ The pinned [gateway](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2
 
 | Case in `tests/relay_lifecycle.rs` | Observable result required | Status |
 | --- | --- | --- |
-| `lease_drop_cuts_open_streams_without_disturbing_a_neighbor` | Gateway, tool, Claude and Codex compact streams fail mid-body on lease drop. An independent Codex turn receives its final event. | Pending hosted CI |
-| `lease_drop_cancels_a_pending_grant_before_dispatch` | Dropping a Claude lease while a grant is pending closes the hub request and suppresses model dispatch. | Pending hosted CI |
-| `stream_slots_are_per_turn_and_return_on_completion_or_disconnect` | Eight open streams occupy one turn. The ninth gets 429 without reaching the hub. A second turn dispatches. Completion and client disconnect both allow reuse. | Pending hosted CI |
-| `stalled_headers_and_request_and_response_bodies_time_out` | A partial header loses its connection. A client that withholds a body after 100 Continue receives 408. A stalled hub stream fails after virtual time advances. | Pending hosted CI |
+| `lease_drop_cuts_open_streams_without_disturbing_a_neighbor` | Gateway, tool, Claude and Codex compact streams fail mid-body on lease drop. An independent Codex turn receives its final event. | Passed at [ace4af9](https://github.com/ticoteam/runner-rust/actions/runs/52307295505) |
+| `lease_drop_cancels_a_pending_grant_before_dispatch` | Dropping a Claude lease while a grant is pending closes the hub request and suppresses model dispatch. | Passed at [ace4af9](https://github.com/ticoteam/runner-rust/actions/runs/52307295505) |
+| `stream_slots_are_per_turn_and_return_on_completion_or_disconnect` | Eight open streams occupy one turn. The ninth gets 429 without reaching the hub. A second turn dispatches. Completion and client disconnect both allow reuse. | Passed at [ace4af9](https://github.com/ticoteam/runner-rust/actions/runs/52307295505) |
+| `stalled_headers_and_request_and_response_bodies_time_out` | A partial header loses its connection. A client that withholds a body after 100 Continue receives 408. A stalled hub stream fails after virtual time advances. | Passed at [ace4af9](https://github.com/ticoteam/runner-rust/actions/runs/52307295505) |
 
 Axum still routes the requests. Hyper drives one HTTP/1 call per socket with keep-alive disabled. This lets a Tokio task hold a permit from acceptance through the final write. The lease aborts the task that owns the connection task set. Tokio schedules cancellation asynchronously. Data already handed to a socket can still arrive. A redirect or upstream error before streaming still follows the existing relay policy.
 
