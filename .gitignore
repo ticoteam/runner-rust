@@ -1,0 +1,5 @@
+/target/
+/evidence-private/
+/reference/
+/.traces/
+.DS_Store

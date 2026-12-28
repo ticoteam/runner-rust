@@ -1,0 +1,51 @@
+name: Verify development runner
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    env:
+      REFERENCE: ${{ github.workspace }}/reference
+      TICO_FIXTURES: ${{ github.workspace }}/reference/runner-rs/tests/fixtures
+      FV_TRACE_DIR: ${{ github.workspace }}/.traces
+      CARGO_TERM_COLOR: never
+      BUILD_REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            contracts/runner
+            runner-rs/tests/fixtures
+            runner-rs/harnesses
+          persist-credentials: false
+      - name: Worker and compiler
+        run: |
+          uname -sm
+          nproc
+          grep MemTotal /proc/meminfo
+          df -h --output=avail /
+          rustc -Vv
+          mkdir .traces
+      - name: Locked build
+        run: cargo build --locked
+      - name: Synthetic tests
+        run: cargo test --locked --all-targets --no-fail-fast
+      - name: Check traces and negative controls
+        if: always() && hashFiles('.traces/*.jsonl') != ''
+        run: |
+          npm install --prefix "$RUNNER_TEMP/proofs" --ignore-scripts --no-audit --no-fund everystate@0.4.14
+          PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/proof.py
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings

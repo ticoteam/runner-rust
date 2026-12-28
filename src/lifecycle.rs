@@ -1,0 +1,140 @@
+//! Ownership of idle children is transferred, never shared with a turn.
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Running,
+    Interrupted,
+    Ended,
+}
+
+#[derive(Debug)]
+pub struct Ticket {
+    lane: String,
+    generation: u64,
+}
+struct Entry<T> {
+    generation: u64,
+    parked: Instant,
+    child: T,
+}
+pub struct Keeper<T> {
+    serial: u64,
+    entries: HashMap<String, Entry<T>>,
+}
+
+impl<T> Default for Keeper<T> {
+    fn default() -> Self {
+        Self {
+            serial: 0,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<T> Keeper<T> {
+    pub fn take(&mut self, lane: &str) -> Option<T> {
+        self.entries.remove(lane).map(|entry| entry.child)
+    }
+
+    /// A refused child remains the caller's responsibility. The caller must
+    /// observe completion after sending an interrupt before offering it.
+    pub fn park(&mut self, lane: &str, child: T, phase: Phase, lost: bool) -> Result<Ticket, T> {
+        if lost || phase != Phase::Ended || self.entries.contains_key(lane) {
+            return Err(child);
+        }
+        self.serial += 1;
+        let generation = self.serial;
+        self.entries.insert(
+            lane.into(),
+            Entry {
+                generation,
+                parked: Instant::now(),
+                child,
+            },
+        );
+        Ok(Ticket {
+            lane: lane.into(),
+            generation,
+        })
+    }
+
+    pub fn resolve(&mut self, ticket: Ticket, lost: bool) -> Option<T> {
+        if lost
+            && self
+                .entries
+                .get(&ticket.lane)
+                .is_some_and(|e| e.generation == ticket.generation)
+        {
+            return self.take(&ticket.lane);
+        }
+        None
+    }
+
+    pub fn peek(&self, lane: &str) -> Option<&T> {
+        self.entries.get(lane).map(|e| &e.child)
+    }
+    pub fn reap(&mut self, ttl: Duration, keep: impl Fn(&T) -> bool) {
+        self.entries
+            .retain(|_, entry| entry.parked.elapsed() < ttl && keep(&entry.child));
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Update {
+    #[default]
+    Idle,
+    Waiting,
+    Updating,
+    Deferred,
+}
+
+#[derive(Default)]
+pub struct Follower {
+    pub state: Update,
+    pub launches: u64,
+    generation: u64,
+}
+#[derive(Clone, Copy)]
+pub struct Observation(u64);
+
+impl Follower {
+    pub fn observe(&self) -> Observation {
+        Observation(self.generation)
+    }
+    pub fn decide(&mut self, observation: Observation, behind: bool) {
+        if observation.0 == self.generation && self.state != Update::Updating {
+            self.state = if behind {
+                Update::Waiting
+            } else {
+                Update::Idle
+            };
+        }
+    }
+    pub fn defer(&mut self, observation: Observation) {
+        if observation.0 == self.generation && self.state == Update::Waiting {
+            self.state = Update::Deferred;
+            self.generation += 1;
+        }
+    }
+    /// The only launch in this experiment is a message to a loopback simulator.
+    pub fn allow_claim(&mut self, busy: bool) -> bool {
+        if self.state == Update::Waiting && !busy {
+            self.state = Update::Updating;
+            self.generation += 1;
+            self.launches += 1;
+        }
+        matches!(self.state, Update::Idle | Update::Deferred)
+    }
+    pub fn finished(&mut self, success: bool) {
+        if self.state == Update::Updating {
+            self.generation += 1;
+            self.state = if success {
+                Update::Idle
+            } else {
+                Update::Deferred
+            };
+        }
+    }
+}
