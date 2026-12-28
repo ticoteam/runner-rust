@@ -155,10 +155,7 @@ struct Fixture {
 impl Fixture {
     /// A checkout with one commit that exists only on its task branch.
     async fn new(row: Value) -> Result<Self> {
-        let root = tempfile::tempdir()?;
-        let store = root.path().join("runner-state");
-        fs::create_dir(&store)?;
-        let jobs = Jobs::new(&store)?;
+        let fixture = Self::empty(row)?;
         let mut input = local();
         for (operation, body) in [
             ("seed", "initial"),
@@ -167,8 +164,16 @@ impl Fixture {
             ("commit", "task work"),
         ] {
             input["files"] = json!({"tracked":body});
-            jobs.worktree(operation, &input).await?;
+            fixture.jobs.worktree(operation, &input).await?;
         }
+        Ok(fixture)
+    }
+
+    fn empty(row: Value) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let store = root.path().join("runner-state");
+        fs::create_dir(&store)?;
+        let jobs = Jobs::new(&store)?;
         let state = store.canonicalize()?.join("jobs");
         let hub = Shared::default();
         hub.lock().unwrap().links = vec![row];
@@ -520,5 +525,248 @@ async fn a_release_needs_a_request_that_still_stands() -> Result<()> {
     f.run(release()).await?;
     assert!(!f.tree.exists());
     assert_eq!(f.accepted().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_bot_publishes_its_commits_and_keeps_drafts_only_in_wip() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+    let main = git(&f.source, &["rev-parse", "refs/heads/main"])?;
+    git(&f.source, &["update-ref", "refs/heads/topic", &main])?;
+    fs::write(f.tree.join("untracked.txt"), "untracked work\n")?;
+
+    f.run(action("remove")).await?;
+    assert!(!f.tree.exists());
+    assert!(f.kept()?.is_empty());
+    assert_eq!(git(&f.source, &["rev-parse", "refs/heads/topic"])?, head);
+    assert_eq!(git(&f.source, &["rev-parse", "refs/heads/main"])?, main);
+    let wip = git(&f.source, &["rev-parse", "refs/heads/wip/link"])?;
+    assert_eq!(
+        git(&f.source, &["rev-list", "--parents", "-n", "1", &wip])?,
+        format!("{wip} {head}")
+    );
+    assert_eq!(
+        git(&f.source, &["diff", "--name-only", &head, &wip])?,
+        "untracked.txt"
+    );
+    assert_eq!(
+        git(&f.source, &["show", &format!("{wip}:untracked.txt")])?,
+        "untracked work"
+    );
+    assert_eq!(
+        f.accepted(),
+        [json!({"state":"removed","cleanup":true,"setup_pending":false})]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_destination_keeps_the_checkout_and_never_promotes_a_snapshot() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+    fs::write(f.tree.join("tracked"), "index draft")?;
+    git(&f.tree, &["add", "tracked"])?;
+    fs::write(f.tree.join("tracked"), "working draft")?;
+    // First list, check under lock, then the check after the WIP save.
+    f.hub.lock().unwrap().change = Some((3, |rows| {
+        set_detail(&mut rows[0], "left_behind", json!("r3"));
+    }));
+    f.run(action("remove")).await?;
+    assert!(f.accepted().is_empty());
+    assert!(f.tree.exists());
+    assert!(
+        !command(&f.source, &["rev-parse", "--verify", "refs/heads/topic"])?
+            .status
+            .success()
+    );
+    let copy = "refs/heads/wip/link";
+    let wip = git(&f.source, &["rev-parse", copy])?;
+    assert_eq!(git(&f.tree, &["rev-parse", "HEAD"])?, wip);
+    assert_eq!(
+        git(&f.source, &["show", &format!("{copy}^:tracked")])?,
+        "index draft"
+    );
+    assert_eq!(
+        git(&f.source, &["show", &format!("{copy}:tracked")])?,
+        "working draft"
+    );
+    f.run(action("remove")).await?;
+    assert!(!f.tree.exists());
+    assert_eq!(git(&f.source, &["rev-parse", "refs/heads/topic"])?, head);
+    assert_eq!(git(&f.source, &["rev-parse", copy])?, wip);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_bot_preserves_a_refused_amendment_without_overwriting_topic() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    f.publish()?;
+    let topic = "refs/heads/topic";
+    let old = git(&f.source, &["rev-parse", topic])?;
+    fs::write(f.tree.join("tracked"), "replacement")?;
+    git(&f.tree, &["commit", "--amend", "-qam", "replacement"])?;
+    let new = git(&f.tree, &["rev-parse", "HEAD"])?;
+    assert_ne!(old, new);
+    assert_eq!(
+        command(&f.tree, &["merge-base", "--is-ancestor", &old, &new])?
+            .status
+            .code(),
+        Some(1)
+    );
+    f.run(action("remove")).await?;
+    assert!(!f.tree.exists());
+    assert_eq!(git(&f.source, &["rev-parse", topic])?, old);
+    assert_eq!(git(&f.source, &["rev-parse", "refs/heads/wip/link"])?, new);
+    assert_eq!(f.accepted()[0]["state"], "removed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_bot_keeps_every_draft_when_the_wip_destination_is_occupied() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    let wip = "refs/heads/wip/link";
+    let other = git(
+        &f.source,
+        &[
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            "main",
+            "-m",
+            "elsewhere",
+        ],
+    )?;
+    git(&f.source, &["update-ref", wip, &other])?;
+    let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+    let drafts: [(&str, &[u8]); 4] = [
+        (".gitignore", b"scratch.txt\n"),
+        ("tracked", b"unfinished"),
+        ("new", b"untracked\0bytes"),
+        ("scratch.txt", b"ignored work"),
+    ];
+    for (name, bytes) in drafts {
+        fs::write(f.tree.join(name), bytes)?;
+    }
+    git(&f.tree, &["check-ignore", "-q", "scratch.txt"])?;
+    f.run(action("remove")).await?;
+    assert!(f.accepted().is_empty());
+    for (name, bytes) in drafts {
+        assert_eq!(fs::read(f.tree.join(name))?, bytes, "{name}");
+    }
+    assert!(f.kept()?.is_empty());
+    git(&f.tree, &["merge-base", "--is-ancestor", &head, "HEAD"])?;
+    assert_eq!(git(&f.source, &["rev-parse", wip])?, other);
+    assert!(
+        !command(&f.source, &["rev-parse", "--verify", "refs/heads/topic"])?
+            .status
+            .success()
+    );
+    // The removal reached the conflicting WIP write, after both drafts
+    // were included in a local commit.
+    assert_eq!(git(&f.tree, &["rev-parse", "HEAD^"])?, head);
+    assert!(git(&f.tree, &["status", "--porcelain"])?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_queued_link_recovers_the_draft_in_an_independent_workspace() -> Result<()> {
+    let old = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    let published = git(&old.source, &["rev-parse", "main"])?;
+    fs::write(old.tree.join(".gitignore"), "local.log\n")?;
+    git(&old.tree, &["add", ".gitignore"])?;
+    git(&old.tree, &["commit", "-qm", "ignore local log"])?;
+    let committed = git(&old.tree, &["rev-parse", "HEAD"])?;
+    fs::write(old.tree.join("local.log"), b"stay here")?;
+    fs::write(old.tree.join("loose"), b"carry this\0draft")?;
+    old.run(action("remove")).await?;
+    assert!(!old.tree.exists());
+    let kept = old.kept()?;
+    assert_eq!(kept.len(), 1);
+    let parked = old.tree.with_file_name(".left-behind").join(&kept[0]);
+    assert_eq!(fs::read(parked.join("local.log"))?, b"stay here");
+    let saved = git(&old.source, &["rev-parse", "refs/heads/wip/link"])?;
+    assert_eq!(
+        git(&old.source, &["rev-parse", "refs/heads/topic"])?,
+        committed
+    );
+
+    // The second fixture receives only the three public refs and the
+    // queued link. It shares no worktree, local marker or runner state.
+    let new = Fixture::empty(link(
+        "pending",
+        json!({
+            "checkout_state":"queued", "setup_pending":true,
+            "recovery":{"branch":"topic","published_head":published,
+                        "published_heads":[published],"fallback_branch":"recovered"}
+        }),
+    ))?;
+    let mut seed = local();
+    seed["files"] = json!({"tracked":"initial"});
+    new.jobs.worktree("seed", &seed).await?;
+    let peer = old
+        .source
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid fixture path"))?;
+    git(
+        &new.source,
+        &[
+            "fetch",
+            "--no-tags",
+            peer,
+            "main",
+            "topic:topic",
+            "wip/link:wip/link",
+        ],
+    )?;
+    git(&new.source, &["reset", "--keep", &published])?;
+    new.jobs.worktree("sync", &local()).await?;
+    assert!(!new.tree.exists());
+    drop(old);
+
+    new.run(action("prepare")).await?;
+    let reports = new.accepted();
+    assert_eq!(
+        phases(&reports),
+        ["initializing", "checkout_ready", "setup_running", "ready"]
+    );
+    assert_eq!(reports[3]["expected_head"], saved);
+    assert_eq!(git(&new.tree, &["rev-parse", "HEAD"])?, saved);
+    assert_eq!(git(&new.tree, &["rev-parse", "HEAD^"])?, committed);
+    assert_eq!(
+        git(&new.tree, &["symbolic-ref", "--short", "HEAD"])?,
+        "topic"
+    );
+    assert_eq!(fs::read(new.tree.join("tracked"))?, b"task work");
+    assert_eq!(fs::read(new.tree.join("loose"))?, b"carry this\0draft");
+    assert!(!new.tree.join("local.log").try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_checkout_refuses_stale_actions_before_saving() -> Result<()> {
+    let f = Fixture::new(link("present", json!({"left_behind":"r2"}))).await?;
+    let head = git(&f.tree, &["rev-parse", "HEAD"])?;
+    fs::write(f.tree.join("loose"), b"still here")?;
+    for (key, value) in [
+        ("left_behind", json!("r1")),
+        ("task_id", json!("bot:first")),
+        ("path", json!("bot:tasks/first/app")),
+        ("release", json!(true)),
+    ] {
+        let mut stale = action("remove");
+        stale[key] = value;
+        f.run(stale).await?;
+        assert!(f.accepted().is_empty(), "{key}");
+        assert_eq!(fs::read(f.tree.join("loose"))?, b"still here");
+        assert_eq!(git(&f.tree, &["rev-parse", "HEAD"])?, head);
+    }
+    assert_eq!(
+        git(
+            &f.source,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        )?,
+        "refs/heads/main"
+    );
     Ok(())
 }

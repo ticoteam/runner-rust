@@ -67,6 +67,9 @@ struct Marker {
     recovery_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_skipped: Option<String>,
+    /// Last tip before a removal wrote any local preservation commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_snapshot: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept_folders: Vec<String>,
     #[serde(default)]
@@ -203,6 +206,7 @@ impl Tree {
             starting_head: None,
             recovery_from: None,
             snapshot_skipped: None,
+            before_snapshot: None,
             kept_folders: Vec::new(),
             report: report::Observation::default(),
             parking: None,
@@ -471,6 +475,7 @@ impl Tree {
         let fields = out.as_object_mut().unwrap();
         fields.remove("report");
         fields.remove("parking");
+        fields.remove("before_snapshot");
         fields.remove("session_bot");
         if fields.remove("recovery_from").is_some() {
             out["recovery_branch_missing"] = json!(true);
@@ -870,13 +875,14 @@ impl Tree {
     }
 
     async fn remove(&mut self, row: &Value) -> Result<()> {
-        self.remove_with(row, async |_| Ok(())).await
+        self.remove_with(row, false, async |_| Ok(())).await
     }
 
     async fn remove_with(
         &mut self,
         row: &Value,
-        before_byte_check: impl AsyncFnOnce(&Path) -> Result<()>,
+        moved: bool,
+        before_byte_check: impl AsyncFn(&Path) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.known, "unknown checkout");
         let release = row["release"] == true;
@@ -890,6 +896,17 @@ impl Tree {
             && !self.dir.try_exists()?
         {
             ensure!(row["still_closed"] != false, "task reopened");
+            if moved {
+                ensure!(
+                    self.marker.checkout_state == "removing",
+                    "moved checkout missing before save"
+                );
+                let copy = self.source_head(&self.wip_ref()).await?;
+                ensure!(
+                    copy.is_some() && copy == self.marker.backup_head,
+                    "missing saved checkout"
+                );
+            }
             return self.finish_missing().await;
         }
         if self.marker.checkout_state == "removing" {
@@ -913,6 +930,7 @@ impl Tree {
         let ignored = self.ignored().await?;
         ensure!(
             ignored.is_empty()
+                || moved
                 || row["left_behind"] == true
                 || row["detail"]["left_behind"] == true,
             "kept ignored files"
@@ -928,23 +946,34 @@ impl Tree {
                 .is_empty()
             {
                 ensure!(row["task_closed"] == true, "kept dirty checkout");
+                if self.marker.before_snapshot.is_none() {
+                    self.marker.before_snapshot = Some(head.clone());
+                    self.transition("ready")?;
+                }
                 self.snapshot().await?;
             }
             let saved = self.verify().await?;
-            if !self
-                .repo
-                .ancestor(&saved, "refs/remotes/origin/main")
-                .await?
+            if moved
+                || !self
+                    .repo
+                    .ancestor(&saved, "refs/remotes/origin/main")
+                    .await?
             {
                 self.preserve().await?;
             }
             saved
         };
         ensure!(row["still_closed"] != false, "task reopened");
+        if moved {
+            before_byte_check(&self.dir).await?;
+            // WIP is required. A refused fast-forward still leaves the
+            // previous branch intact and the exact recovery commit in WIP.
+            self.publish_moved_tip(&saved).await?;
+        }
+        before_byte_check(&self.dir).await?;
         if !ignored.is_empty() {
             self.keep_ignored(&ignored)?;
         }
-        before_byte_check(&self.dir).await?;
         self.verify_tracked_bytes(&saved, &BTreeSet::new()).await?;
         let current = self.verify().await?;
         ensure!(

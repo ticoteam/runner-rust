@@ -214,6 +214,53 @@ impl Tree {
         self.transition("ready")
     }
 
+    /// The WIP ref already contains the entire checkout. Offer only the
+    /// committed prefix to the task branch, without rewriting its history.
+    pub(super) async fn publish_moved_tip(&self, saved: &str) -> Result<()> {
+        check_destination(&self.repo).await?;
+        ensure!(
+            self.marker.backup_head.as_deref() == Some(saved),
+            "checkout changed during save"
+        );
+        let tip = revision(self.marker.before_snapshot.as_deref().unwrap_or(saved))?;
+        ensure!(
+            self.repo.ancestor(tip, saved).await?,
+            "saved checkout diverged from its original tip"
+        );
+
+        // A registration from before the tip was recorded may already
+        // contain a draft. In doubt leave the whole save on WIP alone.
+        let draft = git(
+            &self.repo.base,
+            &[
+                "rev-list",
+                "-1",
+                "--grep=^Preserve staged fixture changes$",
+                "--grep=^Preserve unstaged fixture changes$",
+                tip,
+                "--",
+            ],
+        )
+        .await?;
+        if draft.is_empty() {
+            let target = format!("refs/heads/{}", self.marker.branch);
+            let _status = git_status(
+                &self.repo.base,
+                &[
+                    "push",
+                    super::text(&self.repo.source)?,
+                    &format!("{tip}:{target}"),
+                ],
+            )
+            .await?;
+        }
+        ensure!(
+            self.source_head(&self.wip_ref()).await?.as_deref() == Some(saved),
+            "saved checkout changed during publication"
+        );
+        Ok(())
+    }
+
     /// Decide from local state alone, so a pass never waits on a repository.
     async fn copy_due(&self) -> Result<Option<String>> {
         let root = self.state_root()?;

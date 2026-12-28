@@ -35,6 +35,16 @@ fn detail(row: &Value) -> Result<Value> {
     Ok(fields)
 }
 
+// A moved bot leaves an open task behind. Only the recorded destination
+// authorizes saving it. A Boolean or malformed value cannot name a move.
+fn destination(fields: &Value) -> Result<Option<&str>> {
+    match &fields["left_behind"] {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::String(name) => segment(name).map(Some),
+        _ => anyhow::bail!("invalid checkout destination"),
+    }
+}
+
 fn closed(row: &Value) -> bool {
     matches!(
         row["task_status"].as_str(),
@@ -47,6 +57,9 @@ fn closed(row: &Value) -> bool {
 async fn reread(hub: &Hub, row: &Value, link: &str) -> Option<Value> {
     let answer = hub.get(LIST).await.ok()?;
     let current = find(&answer, link)?;
+    if !current["link_id"].is_null() && current["link_id"] != link {
+        return None;
+    }
     IDENTITY
         .iter()
         .all(|k| current[*k] == row[*k])
@@ -56,30 +69,36 @@ async fn reread(hub: &Hub, row: &Value, link: &str) -> Option<Value> {
 /// Whether the same removal request is still open on the link.
 fn same_request(current: &Value, row: &Value) -> bool {
     detail(current).is_ok_and(|now| {
-        now["left_behind"] != true
-            && detail(row).is_ok_and(|prior| {
-                now["cleanup_retry_generation"] == prior["cleanup_retry_generation"]
-            })
+        detail(row).is_ok_and(|prior| {
+            destination(&now).is_ok()
+                && now["left_behind"] == prior["left_behind"]
+                && now["cleanup_retry_generation"] == prior["cleanup_retry_generation"]
+        })
     })
 }
 
 async fn unchanged(hub: &Hub, row: &Value, link: &str) -> bool {
-    reread(hub, row, link)
-        .await
-        .is_some_and(|current| closed(&current) && same_request(&current, row))
+    reread(hub, row, link).await.is_some_and(|current| {
+        same_request(&current, row)
+            && (closed(&current) || detail(&current).is_ok_and(|d| d["left_behind"].is_string()))
+    })
 }
 
 /// An action repeats the link's identity as it was when the hub queued it.
 /// Any field it carries must still match the current link.
 fn describes(action: &Value, row: &Value) -> bool {
-    let plain = |value: &Value| {
-        value
-            .as_str()
-            .map(|text| text.trim_start_matches("bot:").to_owned())
-    };
-    IDENTITY
-        .iter()
-        .all(|k| action[*k].is_null() || plain(&action[*k]) == plain(&row[*k]))
+    fn owner(name: &str) -> &str {
+        name.strip_prefix("bot:").unwrap_or(name)
+    }
+    IDENTITY.into_iter().all(|key| {
+        action[key].is_null()
+            || action[key] == row[key]
+            || (key == "owner"
+                && action[key]
+                    .as_str()
+                    .zip(row[key].as_str())
+                    .is_some_and(|(a, b)| owner(a) == owner(b)))
+    })
 }
 
 fn proof(mut report: Value) -> Value {
@@ -144,7 +163,18 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
             "cleanup request replaced"
         );
     }
-    ensure!(fields["left_behind"] != true, "checkout needs recovery");
+    let moved = destination(&fields)?;
+    ensure!(
+        action["left_behind"].is_null() || action["left_behind"] == fields["left_behind"],
+        "checkout destination changed"
+    );
+    if moved.is_some() {
+        located(row)?;
+        ensure!(
+            remove && action["release"] != true && row["release"] != true,
+            "checkout needs recovery"
+        );
+    }
     match action["action"].as_str() {
         Some("prepare") if !closed(row) => {
             jobs.prepare_worktree(row, |report| async move {
@@ -153,9 +183,9 @@ pub(super) async fn apply(hub: &Hub, jobs: &Jobs, lanes: &[Lane], action: &Value
             })
             .await?;
         }
-        Some("remove") if closed(row) => {
+        Some("remove") if moved.is_some() || closed(row) => {
             let result = jobs
-                .close_checked(row, async || unchanged(hub, row, link).await)
+                .close_checked(row, moved, async || unchanged(hub, row, link).await)
                 .await?;
             ensure!(result["state"] == "removed", "checkout still present");
             hub.patch(path, &removed()).await?;

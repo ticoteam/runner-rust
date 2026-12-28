@@ -24,7 +24,7 @@ pub(super) async fn apply(
     input["release"] = json!(true);
     input["task_closed"] = json!(false);
     let result = jobs
-        .close_checked(&input, async || {
+        .close_checked(&input, None, async || {
             reread(hub, row, link).await.is_some_and(|current| {
                 !closed(&current) && requested(&current) && same_request(&current, row)
             })

@@ -2962,6 +2962,20 @@ supplement("gittests", "tests/backup_parity", "task_pushes_require_matching_owne
 supplement("gittests", "tests/live_features", "pushes_enabled_during_output_are_frozen_before_the_lost_receipt",
            "a_turn_counts_only_its_own_tasks_pushes")
 
+supplement("gittests", "tests/live_features", "claimed_pushes_survive_listing_failure_and_restart_without_a_receipt",
+           "a_turn_counts_only_its_own_tasks_pushes")
+relate("gittests", "tests/managed_restore", "a_moved_bot_publishes_its_commits_and_keeps_drafts_only_in_wip",
+       "a_left_behind_checkouts_commit_goes_to_its_branch_and_its_loose_file_to_the_wip_copy")
+supplement("gittests", "tests/managed_restore", "a_moved_bot_preserves_a_refused_amendment_without_overwriting_topic",
+           "a_left_behind_checkouts_commits_the_branch_refuses_go_to_the_wip_copy")
+supplement("gittests", "tests/managed_restore", "a_moved_bot_keeps_every_draft_when_the_wip_destination_is_occupied",
+           "a_left_behind_checkout_that_cannot_be_saved_keeps_its_ignored_files")
+supplement("gittests", "tests/managed_restore", "a_changed_destination_keeps_the_checkout_and_never_promotes_a_snapshot",
+           "an_archived_bots_checkout_saves_a_files_staged_and_unstaged_edits_both")
+
+relate("gittests", "tests/managed_restore", "a_queued_link_recovers_the_draft_in_an_independent_workspace",
+       "a_left_behind_checkout_saved_on_its_old_computer_comes_back_with_its_loose_file_on_the_new_one")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
