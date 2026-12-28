@@ -103,7 +103,6 @@ async fn profiles_are_virtual_and_only_the_default_can_login() -> Result<()> {
     for args in [
         "profile login second pi",
         "profile login local-1 unknown",
-        "profile add local-1",
         "profile add a--b",
         "profile add ../outside",
     ] {

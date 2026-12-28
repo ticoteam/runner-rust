@@ -1,6 +1,7 @@
 mod handoff;
 mod leases;
 mod process;
+mod settlement;
 mod voice;
 use crate::{
     accounts::{Accounts, Lease},
@@ -16,7 +17,7 @@ use crate::{
     state::{self, Store, flight},
 };
 use anyhow::{Context, Result, ensure};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -519,40 +520,6 @@ impl Engine {
             })
         }
     }
-    async fn complete(&self, id: &str, body: &Value) -> Result<()> {
-        // The provisional journal record uses a local crash marker.
-        let mut body = std::borrow::Cow::Borrowed(body);
-        if body.get("error").is_some() {
-            let saved = body
-                .to_mut()
-                .as_object_mut()
-                .context("invalid completion")?;
-            if let Some(reason) = saved.remove("error")
-                && reason.is_string()
-                && saved.get("text").is_none_or(|s| s == "")
-            {
-                saved.insert("text".into(), reason);
-            }
-        }
-        match self
-            .hub
-            .post(
-                &format!("attempts/{id}/complete"),
-                &body,
-                &format!("complete:{id}"),
-            )
-            .await
-        {
-            Ok(_) => (),
-            Err(e) if e.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
-                return Err(LeaseLost.into());
-            }
-            Err(e) => return Err(e),
-        }
-        flight::mark(&self.store, id, "complete_posted");
-        continuity::settle(&self.store, id, true)?;
-        shared::finish(&self.store, id)
-    }
     pub async fn recover(&self) -> Result<()> {
         crate::isolation::recover(&self.store)?;
         shared::restore(&self.store)?;
@@ -634,7 +601,7 @@ impl Engine {
         };
         body["last_seq"] = json!(stream.finish().await?);
         state::write(&path, &body)?;
-        self.complete(id, &body).await
+        self.complete(id, &body).await.map(drop)
     }
 
     pub async fn run(
@@ -801,7 +768,7 @@ impl Engine {
             body["text"] = json!(reason);
         }
         state::write(&self.store.pending(id)?, &body)?;
-        self.complete(id, &body).await
+        self.complete(id, &body).await.map(drop)
     }
 
     pub(crate) async fn hand_back(&self, id: &str) -> Result<()> {
@@ -821,7 +788,7 @@ impl Engine {
         let mut body = body;
         body["last_seq"] = json!(stream.finish().await?);
         state::write(&pending, &body)?;
-        self.complete(id, &body).await
+        self.complete(id, &body).await.map(drop)
     }
 
     async fn execute(
@@ -929,6 +896,13 @@ impl Engine {
             let binding = json!(["personal", placed["worktree"]]);
             placed.to_mut()["worktree"] = binding;
         }
+        crate::services::PromptState::checkout_instructions(
+            &self.store.0,
+            checkout
+                .as_ref()
+                .map(|selected| selected.directory.as_path()),
+            placed.to_mut(),
+        );
         let mut options = providers.into_iter().enumerate().peekable();
         while let Some((index, mut settings)) = options.next() {
             let account = match self.accounts.activate(&self.hub, attempt, &settings).await {
@@ -1067,7 +1041,7 @@ impl Engine {
             flight::fact(&self.store, id, "warm", json!(reused));
             let prompt = call
                 .as_ref()
-                .map_or_else(|| plan.prompt(attempt), |c| c.primer(worker.claude));
+                .map_or_else(|| plan.prompt(&placed), |c| c.primer(worker.claude));
             let prepared = tokio::select! {
                 biased;
                 _=control.wait_for(|v| *v!=Control::Run)=>None,
@@ -1314,7 +1288,9 @@ impl Engine {
         body["last_seq"] = json!(stream.finish().await?);
         flight::mark(&self.store, id, "flushed");
         state::write(&pending, &body)?;
-        self.complete(id, &body).await?;
+        if !self.complete(id, &body).await? {
+            return Ok(());
+        }
         if let Some((key, worker)) = parked {
             let phase = worker.adapter.phase();
             let result = self.keeper.lock().unwrap().keep(
@@ -1347,6 +1323,9 @@ impl Engine {
         let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
         let mut carrying = false;
         let mut poll = Instant::now() + Duration::from_secs(1);
+        // One in-flight request, owned by this turn. Provider output and
+        // interrupts remain readable while a quiet hub holds the response.
+        let mut inputs = FuturesUnordered::new();
         let mut grace = None;
         loop {
             worker
@@ -1414,6 +1393,11 @@ impl Engine {
             }
             let timer = worker.adapter.goal_timer();
             let watching = grace.is_none() && worker.adapter.goal_running();
+            let can_poll = grace.is_none()
+                && !carrying
+                && !report.refused
+                && worker.adapter.pause_note().is_none()
+                && !worker.adapter.goal_controlled();
             effects = tokio::select! {
                 result=worker.receive(&self.store,id)=>match result? {
                     Some(effects)=>effects,
@@ -1426,9 +1410,15 @@ impl Engine {
                     let _=worker.child.kill().await;
                     worker.adapter.exit(-1,"")
                 }
-                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if grace.is_none() && !carrying && !report.refused && worker.adapter.pause_note().is_none() && !worker.adapter.goal_controlled()=>{
+                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if can_poll && inputs.is_empty()=>{
                     poll=Instant::now()+Duration::from_secs(1);
-                    if let Ok(body)=self.hub.post(&format!("attempts/{id}/inputs"),&json!({}),"").await{
+                    inputs.push(async {
+                        self.hub.post(&format!("attempts/{id}/inputs"), &json!({}), "").await
+                    });
+                    Vec::new()
+                },
+                Some(answer)=inputs.next(),if can_poll && !inputs.is_empty()=>{
+                    if let Ok(body)=answer{
                         for message in body["messages"].as_array().into_iter().flatten(){
                             let mid=segment(message["id"].as_str().context("missing input id")?)?;
                             if report.undelivered.len() >= 100 {break;}

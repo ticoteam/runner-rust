@@ -259,6 +259,10 @@ def retry():
         assert body["outcome"] == "completed"
         check(1, retry="running")
         done.put(({"error": {"code": "answer_lost"}}, 502))
+        again, done = wait(hub, "retry/complete")
+        assert again == body
+        check(1, retry="running")
+        done.put(({"error": {"code": "answer_lost"}}, 502))
     check(1, retry="running")
     with runner() as (hub, _):
         replay, done = wait(hub, "retry/complete")

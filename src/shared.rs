@@ -162,7 +162,16 @@ fn settle(store: &Store, id: &str) -> Result<()> {
         .join("delivery")
         .join(format!("{id}.lost"))
         .try_exists()?;
-    let phase = if lost { "historical" } else { "synced" };
+    let refused = store
+        .0
+        .join("delivery")
+        .join(format!("{id}.refused"))
+        .try_exists()?;
+    let phase = if lost || refused {
+        "historical"
+    } else {
+        "synced"
+    };
     let body: Value = state::read(&store.done(id)?)?;
     let ack = body["last_seq"].as_i64().unwrap_or_default();
     let mut db = open(&store.0)?;
@@ -171,14 +180,14 @@ fn settle(store: &Store, id: &str) -> Result<()> {
     if owned {
         tx.execute(
             "UPDATE attempts SET phase=?2, completion=?3, ack=?4 WHERE id=?1",
-            params![id, phase, (!lost).then(|| body.to_string()), ack],
+            params![id, phase, (refused || !lost).then(|| body.to_string()), ack],
         )?;
-        if !lost {
+        if !lost && !refused {
             tx.execute("INSERT INTO synced_journals VALUES(?1)", [id])?;
         }
     }
     tx.commit()?;
-    if owned && !lost && crate::retention::prune(store, &mut db).is_err() {
+    if owned && !lost && !refused && crate::retention::prune(store, &mut db).is_err() {
         store.flight("runner.cleanup", json!({"ok":false,"phase":"prune"}))?;
     }
     Ok(())

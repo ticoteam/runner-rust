@@ -11,15 +11,18 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
-/// Accept the registration's virtual directory convention and old assignment
-/// location. Reading is side-effect free. The next explicit save normalizes it.
+mod registration;
+pub(crate) use registration::{add, login, save};
+
+/// Normalize both registration and fixture inputs for account admission.
+/// Reading never changes the file.
 pub fn decode(mut raw: Value) -> Result<Config> {
     ensure!(raw["synthetic"] == true, "expected synthetic configuration");
     if let Some(profiles) = raw.get_mut("profiles").and_then(Value::as_object_mut) {
         for (name, entry) in profiles {
+            segment(name)?;
             let fields = entry.as_object_mut().context("invalid profile")?;
             if let Some(dir) = fields.remove("dir") {
-                segment(name)?;
                 ensure!(
                     dir.as_str() == Some(format!("profiles/{name}").as_str()),
                     "expected virtual profile directory"
@@ -34,6 +37,15 @@ pub fn decode(mut raw: Value) -> Result<Config> {
             );
         }
     }
+    // An empty local assignment falls through to the computer default.
+    if let Some(current) = raw
+        .get_mut("integrations")
+        .and_then(|i| i.get_mut("accounts"))
+        .and_then(|a| a.get_mut("bot_profiles"))
+        .and_then(Value::as_object_mut)
+    {
+        current.retain(|_, name| name.as_str() != Some(""));
+    }
     if let Some(old) = raw.as_object_mut().and_then(|m| m.remove("bot_profiles")) {
         let assignments = old.as_object().context("invalid profile assignments")?;
         let accounts = accounts_mut(&mut raw["integrations"])?;
@@ -45,13 +57,14 @@ pub fn decode(mut raw: Value) -> Result<Config> {
             .context("invalid profile assignments")?;
         for (bot, value) in assignments {
             let name = value.as_str().context("invalid profile assignment")?;
+            if name.is_empty() {
+                continue;
+            }
             ensure!(
                 current.get(bot).is_none_or(|v| v == name),
                 "conflicting profile assignment"
             );
-            if !name.is_empty() {
-                current.insert(bot.clone(), value.clone());
-            }
+            current.insert(bot.clone(), value.clone());
         }
     }
     Ok(serde_json::from_value(raw)?)
@@ -263,9 +276,7 @@ impl Work {
             }
         }
         if enabling {
-            let revision = &mut accounts["login_revisions"][binding][runtime];
-            let previous = revision.as_u64().unwrap_or_default();
-            *revision = json!(previous.checked_add(1).context("login revision limit")?);
+            registration::replaced(accounts, binding, runtime)?;
         }
         Accounts::new(&next)?;
         next.save()?;

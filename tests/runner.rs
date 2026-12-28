@@ -31,6 +31,12 @@ struct Data {
     renewals: usize,
     held_body: Option<Vec<u8>>,
     pending_renewals: usize,
+    refuse_first_post: bool,
+    pending_posts: usize,
+    slow_input_posts: usize,
+    input_timed_out: bool,
+    delta_during_poll: bool,
+    first_delta: Arc<tokio::sync::Notify>,
     late_renewals: usize,
     release_pending: Arc<tokio::sync::Notify>,
     retry_posts: Vec<Instant>,
@@ -39,7 +45,8 @@ struct Data {
     peak: usize,
     legacy: bool,
     lose_claim: bool,
-    fail_completion: bool,
+    fail_completion: usize,
+    refused_results: Vec<(String, Value)>,
     release: bool,
     check_background: bool,
     ended_background: bool,
@@ -101,10 +108,14 @@ async fn held_result(
         let rows = &h.events["lease-pending"];
         assert!(!rows.is_empty());
         assert_eq!(body["last_seq"], rows.len());
+        h.pending_posts += 1;
         if let Some(previous) = &h.held_body {
             assert_eq!(previous.as_slice(), bytes.as_ref());
         } else {
             h.held_body = Some(bytes.to_vec());
+            if h.refuse_first_post {
+                return bad(StatusCode::SERVICE_UNAVAILABLE, "try_later");
+            }
         }
         h.release_pending.clone()
     };
@@ -126,6 +137,20 @@ async fn route(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if path == "attempts/slow-input/inputs" {
+        let delta = {
+            let mut h = shared.lock().unwrap();
+            h.slow_input_posts += 1;
+            h.first_delta.clone()
+        };
+        if timeout(Duration::from_secs(5), delta.notified())
+            .await
+            .is_err()
+        {
+            shared.lock().unwrap().input_timed_out = true;
+        }
+        return Json(json!({"messages":[]})).into_response();
+    }
     if path == "attempts/lease-observer/complete" {
         assert_eq!(shared.lock().unwrap().completed, ["lease-pending"]);
         tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -251,6 +276,10 @@ async fn route(
                 }
             }
             let count = rows.len();
+            if *id == "slow-input" && rows.iter().any(|r| r["kind"] == "delta") {
+                hub.delta_during_poll = hub.slow_input_posts == 1 && !hub.input_timed_out;
+                hub.first_delta.notify_one();
+            }
             if *id == "retry" {
                 hub.retry_posts.push(Instant::now());
                 if hub.retry_posts.len() == 1 {
@@ -287,6 +316,21 @@ async fn route(
             }
             json!({"stop":*id=="stop","stop_reason":"operator requested","lease_seconds":60})
         }
+        [
+            "attempts",
+            id @ ("privacy" | "escape" | "invalid-output"),
+            "complete",
+        ] => {
+            let notice = k == format!("complete:{id}:refused");
+            if !notice {
+                assert_eq!(k, format!("complete:{id}"));
+            }
+            hub.refused_results.push((k, body));
+            if !notice {
+                return bad(StatusCode::UNPROCESSABLE_ENTITY, id);
+            }
+            json!({"accepted":true})
+        }
         ["attempts", id, "complete"] => {
             assert_eq!(k, format!("complete:{id}"));
             assert_eq!(
@@ -299,8 +343,8 @@ async fn route(
                 hub.active = hub.active.saturating_sub(1);
             }
             hub.completed.push(id.to_string());
-            if hub.fail_completion {
-                hub.fail_completion = false;
+            if hub.fail_completion > 0 {
+                hub.fail_completion -= 1;
                 return bad(StatusCode::BAD_GATEWAY, "response_lost");
             }
             json!({"accepted":true})
@@ -556,12 +600,12 @@ async fn stop_lease_loss_steer_and_failed_process() -> Result<()> {
 #[tokio::test]
 async fn restart_replays_exact_completion_without_reexecuting() -> Result<()> {
     let f = Fixture::new(vec![attempt("recover", "pi", "ok")]).await?;
-    f.hub.lock().unwrap().fail_completion = true;
+    f.hub.lock().unwrap().fail_completion = 2;
     f.run(false).await?;
     f.run(true).await?;
     let h = f.hub.lock().unwrap();
     assert_eq!(h.starts, ["recover"]);
-    assert_eq!(h.completed, ["recover", "recover"]);
+    assert_eq!(h.completed, ["recover", "recover", "recover"]);
     assert_eq!(h.saved.len(), 1);
     Ok(())
 }
@@ -643,7 +687,6 @@ async fn operator_commands_only_use_synthetic_state() -> Result<()> {
     }
     for args in [
         "profile add ../bad",
-        "profile add one",
         "profile login other pi",
         "flight summary --since nope",
         "enroll --url invalid --code-file missing --label x --projects .",
@@ -1262,6 +1305,7 @@ async fn renewal_spans_unaccepted_completion_and_stops_before_the_next_turn() ->
     assert_eq!(hub.starts, hub.completed);
     assert_eq!(hub.saved.len(), 2);
     assert!(hub.held_body.is_some());
+    assert_eq!(hub.pending_posts, 1);
     assert!(hub.pending_renewals >= 2);
     assert_eq!(hub.late_renewals, 0);
     Ok(())
@@ -1409,5 +1453,74 @@ async fn worker_panic_recovers_ordered_output_and_frees_the_lane() -> Result<()>
     assert_eq!(notices[0]["file"], "src/turn.rs");
     assert_eq!(notices[0].as_object().unwrap().len(), 2);
     assert!(!h.faults[0].to_string().contains("synthetic worker fault"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_result_stays_local_and_is_not_replayed() -> Result<()> {
+    for id in ["privacy", "escape", "invalid-output"] {
+        let row = attempt(id, "pi", "ok");
+        let mut next = attempt("after", "pi", "ok");
+        next["lane"] = row["lane"].clone();
+        let f = Fixture::new(vec![row, next]).await?;
+        f.hub.lock().unwrap().serial = true;
+        f.run(true).await?;
+        f.run(true).await?;
+        let cfg = Config::open(&f.root.path().join("runner.json"))?;
+        let store = cfg.store()?;
+        let db = rusqlite::Connection::open(store.0.join("runner.sqlite"))?;
+        let (phase, local): (String, String) = db.query_row(
+            "SELECT phase,completion FROM attempts WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(phase, "historical");
+        let original: Value = serde_json::from_str(&local)?;
+        assert_eq!(original["text"], "Synthetic reply");
+        assert_eq!(original["outcome"], "completed");
+        let hub = f.hub.lock().unwrap();
+        assert_eq!(hub.starts, [id, "after"]);
+        assert_eq!(hub.completed, ["after"]);
+        assert_eq!(hub.saved["complete:after"]["timings"]["warm"], false);
+        assert_eq!(hub.refused_results[0], (format!("complete:{id}"), original));
+        if id == "invalid-output" {
+            assert_eq!(hub.refused_results.len(), 1);
+        } else {
+            assert_eq!(hub.refused_results.len(), 2);
+            let (key, notice) = &hub.refused_results[1];
+            assert_eq!(key, &format!("complete:{id}:refused"));
+            assert_eq!(notice["outcome"], "failed");
+            assert_eq!(notice["text"], "The hub refused this turn's reply");
+            assert_eq!(notice.as_object().unwrap().len(), 3);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unaccepted_retry_renews_and_repeats_exact_bytes_before_one_acceptance() -> Result<()> {
+    let mut pending = attempt("lease-pending", "pi", "ok");
+    pending["lease_seconds"] = json!(1.0);
+    let fixture = Fixture::new(vec![pending]).await?;
+    fixture.hub.lock().unwrap().refuse_first_post = true;
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    assert_eq!(hub.pending_posts, 2);
+    assert!(hub.pending_renewals >= 2);
+    assert_eq!(hub.completed, ["lease-pending"]);
+    assert_eq!(hub.saved.len(), 1);
+    assert_eq!(hub.starts, hub.completed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_inputs_request_cannot_block_the_first_provider_delta() -> Result<()> {
+    let fixture = Fixture::new(vec![attempt("slow-input", "codex", "slow-input")]).await?;
+    fixture.run(true).await?;
+    let hub = fixture.hub.lock().unwrap();
+    assert_eq!(hub.slow_input_posts, 1);
+    assert!(hub.delta_during_poll);
+    assert!(!hub.input_timed_out);
+    assert_eq!(hub.saved["complete:slow-input"]["text"], "Synthetic reply");
     Ok(())
 }

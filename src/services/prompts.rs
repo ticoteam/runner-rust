@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
+mod checkout;
+
 fn visible(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -166,11 +168,7 @@ fn standing(attempt: &Value) -> String {
         if attempt["config"]["stateless"] == true {
             lines.push("Keep no memory between turns.".into());
         }
-        if matches!(string(&attempt["config"]["runtime"]), "antigravity" | "agy") {
-            lines.push("Read AGENTS.md before starting work.".into());
-        } else {
-            lines.push("Follow the bot's AGENTS.md.".into());
-        }
+        checkout::guidance(attempt, &mut lines);
         if onboarding(attempt) {
             lines.push("Onboarding only. Learn about the company, goals and role in order. Defer tasks, routines and external messages. Review what is already known and ask one outstanding question at a time.".into());
         } else if private && bot == "assistant" && visible(&msg["refs"]["assistant"]) {
@@ -453,7 +451,10 @@ pub struct PromptState {
 
 impl PromptState {
     fn changed(&mut self, key: &str, value: &str) -> bool {
-        let digest = hash(value);
+        self.changed_digest(key, value, hash(value))
+    }
+
+    fn changed_digest(&mut self, key: &str, value: &str, digest: String) -> bool {
         if self.digests.get(key) == Some(&digest) {
             if self.restore.is_empty() {
                 self.restore.push_str(
@@ -626,7 +627,7 @@ impl PromptState {
             }
         }
         let intro = standing(a);
-        if self.changed("standing", &intro) {
+        if self.standing_changed(a, &intro) {
             lines.push(intro);
         } else {
             lines.push("Standing instructions and data are unchanged. Carry them forward.".into());
@@ -654,7 +655,7 @@ impl PromptState {
             self.digests.insert("goal".into(), revision);
             lines.push(goal);
         }
-        let rules = string(&a["_repo_rules"]);
+        let rules = if page { "" } else { string(&a["_repo_rules"]) };
         if a["_repo_rules_changed"] == true || rules.trim().is_empty() {
             self.digests.remove("rules");
         }

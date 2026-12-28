@@ -225,9 +225,7 @@ mod tests {
         assert_eq!(report["busy"].as_array().unwrap().len(), 50);
         assert_eq!(report["busy"][0]["name"], "process:worker59");
         assert_eq!(report["busy"][49]["name"], "process:worker10");
-        let ties = json!({"idle_load":{"ps":concat!(
-            "50 2048 10:03 worker5\n50 2048 10:03 worker2\n50 4096 10:03 worker4"
-        )}});
+        let ties = json!({"idle_load":{"ps":"50 2048 10:03 worker5\n50 2048 10:03 worker2\n50 4096 10:03 worker4"}});
         let report = history.sample(&ties);
         assert_eq!(report["busy"][0]["name"], "process:worker4");
         assert_eq!(report["busy"][1]["name"], "process:worker2");

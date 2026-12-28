@@ -87,44 +87,16 @@ impl Config {
         Ok(config)
     }
     pub fn save(&self) -> Result<()> {
-        write(&self.path, self)
+        crate::profiles::save(self)
     }
     pub fn root(&self) -> &Path {
         self.path.parent().expect("validated configuration")
     }
     pub fn add(&mut self, name: &str, share_operator: bool) -> Result<()> {
-        ensure!(
-            name.len() <= 80
-                && name.split('-').all(|word| !word.is_empty()
-                    && word
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
-            "invalid profile name"
-        );
-        ensure!(!self.profiles.contains_key(name), "duplicate profile");
-        self.profiles.insert(
-            name.into(),
-            Profile {
-                share_operator,
-                ..Default::default()
-            },
-        );
-        self.default_profile.get_or_insert(name.into());
-        self.save()
+        crate::profiles::add(self, name, share_operator)
     }
     pub fn login(&mut self, name: &str, runtime: &str) -> Result<()> {
-        ensure!(
-            self.default_profile.as_deref() == Some(name),
-            "only the default synthetic profile can sign in"
-        );
-        let profile = self.profiles.get_mut(name).context("unknown profile")?;
-        ensure!(!profile.share_operator, "operator logins are unavailable");
-        ensure!(
-            matches!(runtime, "codex" | "claude" | "antigravity" | "pi"),
-            "unknown runtime"
-        );
-        profile.runtimes.insert(runtime.into(), true);
-        self.save()
+        crate::profiles::login(self, name, runtime)
     }
     pub fn store(&self) -> Result<Store> {
         let root = self.root().join("runner-state");

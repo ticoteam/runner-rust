@@ -132,12 +132,10 @@ impl Delivery {
         Fut: Future<Output = Result<Receipt>> + Send,
     {
         let (journal, state) = Journal::open(root.as_ref(), attempt)?;
+        let dir = root.as_ref().join("delivery");
         if state.retired
-            || root
-                .as_ref()
-                .join("delivery")
-                .join(format!("{attempt}.lost"))
-                .try_exists()?
+            || dir.join(format!("{attempt}.lost")).try_exists()?
+            || dir.join(format!("{attempt}.refused")).try_exists()?
         {
             return Err(LeaseLost.into());
         }

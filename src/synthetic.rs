@@ -81,6 +81,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
+                if case == "slow-input" {
+                    std::thread::sleep(std::time::Duration::from_millis(1800));
+                }
                 if case == "voice"
                     && p["input"][0]["text"]
                         .as_str()
