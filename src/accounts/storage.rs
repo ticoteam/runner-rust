@@ -17,6 +17,7 @@ pub(super) struct Store {
     dir: PathBuf,
     layout: [u8; 32],
     epoch: Uuid,
+    config: Config,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +87,7 @@ impl Store {
             dir,
             layout: layout(config),
             epoch: Uuid::new_v4(),
+            config: config.clone(),
         };
         let disk = crate::profiles::reload(config).config;
         ensure!(
@@ -175,6 +177,17 @@ impl Store {
         let guard = lock(&self.dir)?;
         self.restore(reg, self.read()?)?;
         Ok(guard)
+    }
+
+    /// A saved sign-in reaches the registration before the supervisor reopens
+    /// the accounts. An answer read before it must not be used in between.
+    pub(super) fn registered(&self) -> Result<()> {
+        let disk = crate::profiles::reload(&self.config).config;
+        ensure!(
+            layout(&disk) == self.layout,
+            "account configuration changed"
+        );
+        Ok(())
     }
 
     pub(super) fn save(&self, reg: &Registry) -> Result<()> {

@@ -27,6 +27,28 @@ pub(super) fn launch() -> Result<Child> {
         .spawn()?)
 }
 
+/// Only report a leftover when our child was still running and the
+/// operating system has confirmed its termination.
+pub(super) async fn stop_unkept(mut child: Child) -> std::io::Result<Option<sweep::Report>> {
+    if child.try_wait()?.is_some() {
+        return Ok(None);
+    }
+    child.start_kill()?;
+    let status = child.wait().await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if status.signal() != Some(libc::SIGKILL) {
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    if status.success() {
+        return Ok(None);
+    }
+    Ok(Some(sweep::Report::stopped_companion()))
+}
+
 impl Shells {
     pub(crate) fn new(watch: Watch) -> Self {
         Self {

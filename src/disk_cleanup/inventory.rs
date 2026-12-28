@@ -1,5 +1,6 @@
 use super::{
-    DAY, Ledger, Request, Session, Snapshot, Sweep, boundaries::holds, folders, safety::*,
+    DAY, Ledger, Request, Session, Snapshot, Sweep, boundaries::holds, folders, repository,
+    safety::*,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -103,6 +104,7 @@ pub(super) fn managed(root: &Path, base: &Path, live: &Snapshot) -> bool {
         && ![&live.locked, &live.keep, &live.mounts]
             .iter()
             .any(|set| overlaps(base, set))
+        && !repository::git_locked(&root.join(base).join(".git"))
 }
 
 pub(super) fn detail(row: &Value) -> Value {
@@ -183,7 +185,7 @@ fn published(root: &Path, snap: &Snapshot, checkout: &Path) -> bool {
     let git = checkout.join(".git");
     let directory = directory(root, &git);
     if !directory {
-        return file(&root.join(git));
+        return file(&root.join(git)) && repository::linked_idle(root, checkout, snap);
     }
     UNFINISHED.iter().all(|marker| {
         root.join(&git)
@@ -257,7 +259,8 @@ impl Candidate {
                         .take_while(|p| p.starts_with(folder))
                         .any(|dir| {
                             root.join(dir).join(".git").symlink_metadata().is_ok()
-                                && !published(root, snap, dir)
+                                && !(published(root, snap, dir)
+                                    && repository::unedited(root, dir, &self.rel, snap))
                         })
                 {
                     return Err("unsaved_work");

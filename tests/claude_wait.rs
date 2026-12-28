@@ -321,7 +321,7 @@ async fn the_wait_defaults_to_five_minutes_and_can_be_turned_off() {
 
 #[derive(Default)]
 struct Trace {
-    shell: bool,
+    case: &'static str,
     reports: Vec<Value>,
     claimed: bool,
     sent: bool,
@@ -347,14 +347,16 @@ async fn request(
             "id":"wait","bot":"demo","lane":"main","conversation":{"id":"room"},
             "message":{"id":"wait","from_actor":"human:test","body":"Delegate this"},
             "config":{"runtime":"claude","model":"synthetic",
-                "synthetic_case":if hub.shell {"claude-shell"}else{"claude-background"},"background_wait_s":0.05},
+                "synthetic_case":hub.case,"background_wait_s":0.05},
             "lease_seconds":60
         }}),
         ("jobs/claim", _) => json!({"attempt":null}),
         (_, "start-place") => json!({"reserved":true}),
         (_, "started") => json!({"started":true}),
         (_, "renew") => json!({"lease_seconds":60}),
-        (_, "inputs") if !hub.shell && !std::mem::replace(&mut hub.sent, true) => {
+        (_, "inputs")
+            if hub.case == "claude-background" && !std::mem::replace(&mut hub.sent, true) =>
+        {
             json!({"messages":[
             {"id":"later","from_actor":"human:test","body":"continue"}]})
         }
@@ -389,15 +391,20 @@ async fn request(
 /// turn's wait. A subagent must keep the managed turn open for it anyway.
 #[tokio::test]
 async fn a_managed_subagent_outlasts_the_wait_and_reads_a_follow_up() -> Result<()> {
-    managed(false).await
+    managed("claude-background").await
 }
 
 #[tokio::test]
 async fn a_managed_shell_outlives_the_turn_and_reports_once_after_acceptance() -> Result<()> {
-    managed(true).await
+    managed("claude-shell").await
 }
 
-async fn managed(shell: bool) -> Result<()> {
+#[tokio::test]
+async fn unmatched_shell_is_reaped_by_handle_and_reported_exactly_once() -> Result<()> {
+    managed("claude-unmatched-shell").await
+}
+
+async fn managed(case: &'static str) -> Result<()> {
     let root = tempfile::tempdir()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -407,7 +414,7 @@ async fn managed(shell: bool) -> Result<()> {
         json!({"synthetic":true,"capacity":1,"url":url}).to_string(),
     )?;
     let hub = Hub::default();
-    hub.lock().unwrap().shell = shell;
+    hub.lock().unwrap().case = case;
     let app = Router::new()
         .route("/api/v2/{*path}", post(request).get(request))
         .route(
@@ -437,7 +444,30 @@ async fn managed(shell: bool) -> Result<()> {
     ensure!(status??.success(), "runner exited unsuccessfully");
 
     let hub = hub.lock().unwrap();
-    if shell {
+    let leftovers: Vec<_> = hub
+        .rows
+        .iter()
+        .filter_map(|r| r["payload"].get("leftover_processes"))
+        .collect();
+    if case == "claude-unmatched-shell" {
+        assert_eq!(hub.complete["outcome"], "completed");
+        assert_eq!(hub.complete["text"], ANSWER);
+        assert!(hub.reports.is_empty());
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0]["count"], 1);
+        assert_eq!(
+            leftovers[0]["top"][0]["command"],
+            "tico-runner __synthetic background wait-for-completion"
+        );
+        assert!(
+            hub.rows
+                .iter()
+                .any(|r| r["payload"]["background_wait"]["kept"] == 0)
+        );
+        return Ok(());
+    }
+    assert!(leftovers.is_empty());
+    if case == "claude-shell" {
         assert!(hub.acks.is_empty());
         assert_eq!(hub.complete["outcome"], "completed");
         assert_eq!(hub.complete["text"], ANSWER);

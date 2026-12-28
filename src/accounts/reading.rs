@@ -125,13 +125,22 @@ impl Reading {
     /// or unrecognized answer changes nothing. It is an error if the account
     /// configuration itself has changed since the read started.
     pub fn finish(self, status: &Value, limits: &[Value], now: i64) -> Result<bool> {
+        Ok(self.settle(status, limits, now)?.is_some())
+    }
+
+    /// Like `finish`. A kept answer says whether the login is signed in, as
+    /// decided under the same lock that checked its freshness.
+    pub(super) fn settle(self, status: &Value, limits: &[Value], now: i64) -> Result<Option<bool>> {
         self.accounts.access(true, |reg| {
+            if let Some(storage) = &self.accounts.storage {
+                storage.registered()?;
+            }
             let Some(entry) = reg.entries.get_mut(&self.login).filter(|entry| {
                 entry.state.id == self.id
                     && entry.state.generation == self.generation
                     && entry.state.revision == self.revision
             }) else {
-                return Ok(false);
+                return Ok(None);
             };
             if let Some(account) = account(status) {
                 entry.identify(account)?;
@@ -142,9 +151,9 @@ impl Reading {
             } else if signed_out(status) {
                 entry.sign_out()?;
             } else {
-                return Ok(false);
+                return Ok(None);
             }
-            Ok(true)
+            Ok(Some(entry.state.active))
         })
     }
 }

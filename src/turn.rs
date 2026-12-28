@@ -165,6 +165,21 @@ impl KeptSession for Worker {
 }
 
 impl Worker {
+    fn transcript_missed(
+        &self,
+        home: &std::path::Path,
+    ) -> impl Future<Output = bool> + Send + use<> {
+        let check = self.adapter.claude_transcript(home);
+        async move {
+            match check {
+                Some(check) => tokio::task::spawn_blocking(move || check.missed())
+                    .await
+                    .unwrap_or(true),
+                None => false,
+            }
+        }
+    }
+
     fn launch(
         paths: &crate::isolation::Launch,
         settings: &Value,
@@ -646,6 +661,7 @@ pub struct Engine {
     python_pi: bool,
     bot_workspaces: bool,
     synthetic_faults: bool,
+    codex_reaper: process::ReaperControl,
     pub(crate) attempt_grants: bool,
     pub(crate) burst_fence: watch::Sender<bool>,
     fast_capacity_fixture: bool,
@@ -687,6 +703,7 @@ impl Engine {
             bot_workspaces: config.integrations["bot_workspaces"] == true,
             fast_capacity_fixture: config.integrations["fast_capacity_fixture"] == true,
             synthetic_faults: config.integrations["faults"]["synthetic"] == true,
+            codex_reaper: process::ReaperControl::from_setting(&config.integrations["faults"])?,
             catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
             hub,
@@ -1439,6 +1456,14 @@ impl Engine {
             } else {
                 self.keeper.lock().unwrap().resume(&key)
             };
+            if let Some(previous) = &mut warm
+                && previous.transcript_missed(&paths.home).await
+            {
+                if previous.child.try_wait()?.is_none() {
+                    previous.child.kill().await?;
+                }
+                warm = None;
+            }
             let mut reused = false;
             let cut = self.synthetic_faults && codex;
             if cut
@@ -1479,8 +1504,10 @@ impl Engine {
             } else {
                 // A changed model can point at the same conversation.
                 // Retire its previous writer before opening it again.
-                if matches!(runtime, "antigravity" | "agy" | "codex")
-                    && let Some(mut previous) = warm.take()
+                if matches!(
+                    runtime,
+                    "antigravity" | "agy" | "codex" | "claude" | "claude-code"
+                ) && let Some(mut previous) = warm.take()
                     && previous.child.try_wait()?.is_none()
                 {
                     previous.child.kill().await?;
@@ -1951,6 +1978,7 @@ impl Engine {
                 && worker.adapter.claude_unkept().is_none()
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
+                && !worker.transcript_missed(&paths.home).await
             {
                 if first
                     && !plan.is_side()
@@ -1967,6 +1995,14 @@ impl Engine {
                 worker.capture = None;
                 worker.last_attempt = id.to_owned();
                 parked = Some((key, worker));
+            } else if codex {
+                let diagnostic = worker.retire(self.codex_reaper).await;
+                if !lost
+                    && *control.borrow() != Control::Lost
+                    && let Some(row) = diagnostic
+                {
+                    stream.append("diagnostic", row).await?;
+                }
             }
             if lost
                 || !held::may_move(attempt, &report, source_continuation.is_some())
@@ -2402,7 +2438,10 @@ impl Engine {
             if shell_due.is_some()
                 && companion.is_none()
                 && self.shells.is_some()
-                && relaunch.settings["synthetic_case"] == "claude-shell"
+                && matches!(
+                    relaunch.settings["synthetic_case"].as_str(),
+                    Some("claude-shell" | "claude-unmatched-shell")
+                )
             {
                 companion = Some(background::launch()?);
             }
@@ -2509,6 +2548,21 @@ impl Engine {
                     }
                     Vec::new()
                 },
+            }
+        }
+        if let Some(child) = companion.take() {
+            let stopped = background::stop_unkept(child).await;
+            if *control.borrow() != Control::Lost {
+                let info = match stopped {
+                    Ok(Some(report)) => Some(report.diagnostic),
+                    Ok(None) => None,
+                    Err(_) => Some(
+                        json!({"text":"Process cleanup incomplete. Could not confirm the background command stopped."}),
+                    ),
+                };
+                if let Some(info) = info {
+                    stream.append("diagnostic", info).await?;
+                }
             }
         }
         authority.read_finished();

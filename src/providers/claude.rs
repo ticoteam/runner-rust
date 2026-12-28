@@ -7,6 +7,7 @@ mod errors;
 mod failures;
 pub mod flags;
 mod restore;
+mod transcript;
 mod wait;
 mod windows;
 
@@ -126,15 +127,32 @@ struct Usage {
     unpriced: bool,
 }
 
+/// What lasts as long as one Claude process, across its turns.
+#[derive(Default)]
+pub(super) struct Meter {
+    spend: Spend,
+    /// The UUID of each main session message the process emitted.
+    said: HashSet<String>,
+}
+
+impl Meter {
+    fn zero() -> Self {
+        Self {
+            spend: Spend::zero(),
+            ..Default::default()
+        }
+    }
+}
+
 // A connected child reports session totals across turns. Keep its last
 // reading separate from the per-turn request list, even after a reset.
 #[derive(Default)]
-pub(super) struct Meter {
+struct Spend {
     usd: Option<f64>,
     models: HashMap<String, [u64; 4]>,
 }
 
-impl Meter {
+impl Spend {
     fn zero() -> Self {
         Self {
             usd: Some(0.0),
@@ -272,15 +290,15 @@ impl Usage {
         counts
     }
 
-    fn bill(&mut self, result: &Value, meter: &mut Meter) {
+    fn bill(&mut self, result: &Value, spend: &mut Spend) {
         let u = &result["usage"];
         let reported = amounts(u);
         let used = total(reported);
-        let previous = std::mem::replace(meter, Meter::read(result, "total_cost_usd"));
-        let growth = meter.growth(&previous, used);
+        let previous = std::mem::replace(spend, Spend::read(result, "total_cost_usd"));
+        let growth = spend.growth(&previous, used);
         if let Some((price, _)) = growth {
             self.cost = Some(self.cost.unwrap_or_default() + price);
-        } else if meter.usd.is_some_and(|n| n > 0.0) {
+        } else if spend.usd.is_some_and(|n| n > 0.0) {
             self.unpriced = true;
         }
         // Compaction may expose only model counters. A cut-short request
@@ -447,7 +465,10 @@ impl Adapter {
                 self.settings["fork_from"].as_str().map(str::to_owned)
             };
             self.claude_meter = match source {
-                Some(id) => Meter::restore(&mut self.settings, &id).unwrap_or_default(),
+                Some(id) => Meter {
+                    spend: Spend::restore(&mut self.settings, &id).unwrap_or_default(),
+                    ..Default::default()
+                },
                 None => Meter::zero(),
             };
         }
@@ -509,6 +530,7 @@ impl Adapter {
     }
 
     pub(super) fn claude_receive(&mut self, frame: &Value) {
+        self.claude_said(frame);
         if self.turn.claude.wait.ending() && self.turn.interrupt.is_none() {
             // The answer is settled. Only a stop can still change the outcome.
             return;
@@ -962,7 +984,7 @@ impl Adapter {
             return;
         }
         state.unread.remove(first);
-        state.usage.bill(result, &mut self.claude_meter);
+        state.usage.bill(result, &mut self.claude_meter.spend);
         if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
             let rejected = state.limited == Some(Limit::Rejected);
             self.turn.error = Some(errors::result_failure(result, rejected));

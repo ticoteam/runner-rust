@@ -278,11 +278,40 @@ impl Sweep {
     pub fn finish(mut self, view: &Snapshot) -> Option<Report> {
         self.failure = self.failure.or(view.failure);
         self.signaled.retain(|s| !view.running(s.id));
+        Report::from_counts(
+            self.signaled.len(),
+            most_common(&self.signaled),
+            programs(&self.signaled),
+            self.failure,
+        )
+    }
+}
+
+impl Report {
+    /// The fixture owns this child's handle throughout. It needs no PID
+    /// lookup, process snapshot or program name supplied by a provider.
+    pub(super) fn stopped_companion() -> Self {
+        Self::from_counts(
+            1,
+            vec![(
+                "tico-runner __synthetic background wait-for-completion".to_owned(),
+                1,
+            )],
+            "tico-runner".to_owned(),
+            None,
+        )
+        .expect("a stopped child always has a diagnostic")
+    }
+
+    fn from_counts(
+        count: usize,
+        top: Vec<(String, usize)>,
+        programs: String,
+        failure: Option<MarkFailure>,
+    ) -> Option<Self> {
         let mut diagnostic = json!({});
         let mut text = Vec::new();
-        if !self.signaled.is_empty() {
-            let count = self.signaled.len();
-            let top = most_common(&self.signaled);
+        if count != 0 {
             let named: Vec<_> = top
                 .iter()
                 .map(|(command, n)| match command.as_str() {
@@ -301,7 +330,7 @@ impl Sweep {
                 .collect();
             diagnostic["leftover_processes"] = json!({"count":count,"top":top});
         }
-        if let Some(failure) = self.failure {
+        if let Some(failure) = failure {
             text.push(format!("Process cleanup incomplete. {}", failure.text()));
         }
         if text.is_empty() {
@@ -310,7 +339,7 @@ impl Sweep {
         diagnostic["text"] = json!(text.join(" "));
         Some(Report {
             diagnostic,
-            programs: programs(&self.signaled),
+            programs,
         })
     }
 }

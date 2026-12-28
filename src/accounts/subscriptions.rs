@@ -346,9 +346,90 @@ struct Work {
     profile: Option<String>,
     runtime: String,
     subscription: Option<String>,
+    /// Ask the loopback stand-in for the provider instead of reporting the
+    /// week that turns already recorded.
+    #[serde(default)]
+    synthetic_read: bool,
+}
+
+/// The stand-in's account and usage answer. Provider replies are not accepted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    synthetic: bool,
+    status: Value,
+    #[serde(default)]
+    limits: Vec<Value>,
 }
 
 impl Work {
+    fn isolated(&self, reg: &Registry) -> bool {
+        self.runtime == "codex"
+            && self.subscription.is_none()
+            && self
+                .profile
+                .as_ref()
+                .and_then(|name| reg.profiles.get(name))
+                .is_some_and(|binding| !binding.is_empty())
+    }
+
+    /// One read of an isolated Codex profile. The login is noted before the
+    /// request leaves. An answer that a sign-in or sign-out has overtaken is
+    /// neither kept nor reported.
+    async fn read(&self, accounts: &Accounts, hub: &Hub) -> Result<Value> {
+        let profile = self.profile.as_deref().unwrap_or_default();
+        ensure!(
+            (profile.is_empty() || label(profile))
+                && RUNTIMES.contains(&self.runtime.as_str())
+                && self.subscription.as_deref().is_none_or(label),
+            "invalid refresh target"
+        );
+        let mut report =
+            json!({"profile":self.profile, "runtime":self.runtime, "state":"unavailable"});
+        if let Some(id) = &self.subscription {
+            report["subscription"] = json!(id);
+        }
+        if !accounts.access(false, |reg| Ok(self.isolated(reg)))? {
+            return Ok(report);
+        }
+        let Ok(reading) = accounts.start_reading(profile, &self.runtime) else {
+            return Ok(report);
+        };
+        report["state"] = json!("failed");
+        let request = json!({"synthetic":true, "profile":profile, "runtime":self.runtime});
+        // The hub client bounds this wait, so a silent stand-in cannot hold
+        // the refresh slot for long.
+        let answer = hub
+            .post("runner-synthetic-account-reads", &request, "")
+            .await;
+        let Some(answer) = answer
+            .ok()
+            .and_then(|reply| serde_json::from_value::<Answer>(reply).ok())
+            .filter(|answer| answer.synthetic)
+        else {
+            return Ok(report);
+        };
+        let now = Utc::now().timestamp();
+        let kept = reading.settle(&answer.status, &answer.limits, now);
+        if !matches!(kept, Ok(Some(true))) {
+            return Ok(report);
+        }
+        // Report this answer's own week, never one recorded earlier.
+        let mut weeks = answer
+            .limits
+            .iter()
+            .filter(|event| event["kind"] == "rate_limits" && event["window_minutes"] == 10080);
+        let (Some(event), None) = (weeks.next(), weeks.next()) else {
+            report["state"] = json!("unavailable");
+            return Ok(report);
+        };
+        if let Some(mut week) = window(event, None, now) {
+            week["reported_at"] = json!(timestamp(now));
+            self.week(&mut report, &week, now);
+        }
+        Ok(report)
+    }
+
     fn report(&self, reg: &Registry, now: i64) -> Result<Value> {
         let profile = self.profile.as_deref().unwrap_or_default();
         ensure!(
@@ -383,17 +464,21 @@ impl Work {
         let Some(week) = entry.state.windows.get("weekly") else {
             return Ok(report);
         };
+        self.week(&mut report, week, now);
+        Ok(report)
+    }
+
+    fn week(&self, report: &mut Value, week: &Value, now: i64) {
+        report["state"] = json!("failed");
         let Some(used) = week["used_percent"]
             .as_f64()
             .filter(|v| (0.0..=100.0).contains(v))
         else {
-            report["state"] = json!("failed");
-            return Ok(report);
+            return;
         };
         if !epoch(&week["resets_at"]).is_some_and(|t| t > now && t <= now.saturating_add(8 * 86400))
         {
-            report["state"] = json!("failed");
-            return Ok(report);
+            return;
         }
         report["state"] = json!("succeeded");
         let mut reading =
@@ -409,13 +494,13 @@ impl Work {
             };
             report["weekly"] = reading;
         }
-        Ok(report)
     }
 }
 
 impl Accounts {
     /// Single-flight polling. A drain can flush a pending report with ask=false.
-    /// Work reads synthetic observations only, never a provider or a home.
+    /// Work reads synthetic observations only, never a provider or a home. A
+    /// `synthetic_read` asks the loopback hub in place of the provider.
     pub async fn poll_refreshes(&self, hub: &Hub, ask: bool) -> Result<()> {
         let Ok(mut poll) = self.poll.try_lock() else {
             return Ok(());
@@ -436,7 +521,11 @@ impl Accounts {
             let work: Work = serde_json::from_value(item.clone())
                 .map_err(|_| anyhow::anyhow!("invalid synthetic refresh request"))?;
             segment(&work.id)?;
-            let body = self.access(false, |reg| work.report(reg, Utc::now().timestamp()))?;
+            let body = if work.synthetic_read {
+                work.read(self, hub).await?
+            } else {
+                self.access(false, |reg| work.report(reg, Utc::now().timestamp()))?
+            };
             poll.report = Some((work.id, body));
         }
         if let Some((id, report)) = &poll.report {

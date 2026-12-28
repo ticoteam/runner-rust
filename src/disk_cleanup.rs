@@ -5,6 +5,7 @@ mod checkout;
 mod folders;
 mod inventory;
 mod protected;
+mod repository;
 mod safety;
 
 use crate::placement::Lane;
@@ -12,6 +13,7 @@ pub use checkout::Evidence;
 use chrono::{DateTime, Utc};
 use inventory::Kind;
 pub(crate) use inventory::rebuildable;
+pub use repository::{Fetch, Fetches};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -281,6 +283,7 @@ pub struct DiskCleanup {
     evidence: Evidence,
     schedule: Schedule,
     report: Option<Value>,
+    fetches: Fetches,
     pub requests: Vec<Request>,
 }
 
@@ -297,6 +300,7 @@ impl DiskCleanup {
             evidence: Evidence::default(),
             schedule: Schedule::default(),
             report: None,
+            fetches: Fetches::default(),
             requests: Vec::new(),
         })
     }
@@ -307,6 +311,11 @@ impl DiskCleanup {
 
     pub fn report(&self) -> Option<Value> {
         self.report.clone()
+    }
+
+    /// The register a fetch must hold its base clone in while it runs.
+    pub fn fetches(&self) -> Fetches {
+        self.fetches.clone()
     }
 
     pub fn woke(&mut self) {
@@ -402,7 +411,10 @@ impl DiskCleanup {
             if reading.free_bytes + tally.gain >= target {
                 return;
             }
-            if inventory::managed(self.root(), base, live) {
+            // A clone being fetched is left for the next pass.
+            if let Some(_sync) = self.fetches.try_hold(base)
+                && inventory::managed(self.root(), base, live)
+            {
                 self.requests.push(Request::WorktreePrune(base.clone()));
                 tally.add(reading, Kind::Git, *bytes);
             }

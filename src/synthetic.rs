@@ -1,9 +1,56 @@
-//! A line-oriented child of the development executable. It has no network or
-//! file content access. It only checks checkout markers and never evaluates a prompt.
+//! A development child with no network access. It uses disposable markers
+//! and records synthetic Claude message IDs. It never evaluates a prompt.
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use uuid::Uuid;
+
+/// Match the provider's transcript shape without writing prompt content.
+fn transcribe(session: &str, frame: &Value) -> Result<()> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Ok(());
+    };
+    if !home
+        .parent()
+        .is_some_and(|dir| dir.ends_with("runner-state/work"))
+        || !home
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|key| Uuid::parse_str(key).is_ok())
+        || !frame["uuid"].is_string()
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(home.canonicalize()? == home);
+    let mut dir = home;
+    for part in [".claude", "projects", "synthetic"] {
+        dir = crate::isolation::directory(&dir, part)?;
+    }
+    let id = Uuid::parse_str(session)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let mut file = options.open(dir.join(format!("{id}.jsonl")))?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(meta.nlink() == 1);
+    }
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"user","uuid":frame["uuid"],"message":{"content":"Synthetic input"}})
+    )?;
+    Ok(())
+}
 
 pub fn child(runtime: &str, case: &str) -> Result<()> {
     if runtime == "background" && case == "wait-for-completion" {
@@ -734,6 +781,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     if word != "bare" {
                         echo["uuid"] = frame["uuid"].clone();
                     }
+                    transcribe(&thread, &echo)?;
                     send(echo)?;
                     claude_eaten = word == "eat";
                     let answer = format!("Said {claude_round}: {word}");
@@ -778,6 +826,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         anyhow::bail!("Synthetic missing session");
                     }
                     anyhow::ensure!(frame["priority"].is_null());
+                    transcribe(&thread, &frame)?;
                     send(frame.clone())?;
                     if body.contains("Current question") {
                         anyhow::ensure!(
@@ -801,6 +850,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     )?;
                     continue;
                 }
+                transcribe(&thread, &frame)?;
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
                 if case == "claude-failed-tool" {
@@ -811,16 +861,21 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                             {"type":"tool_result","tool_use_id":"check","is_error":true,
                              "content":"Exit code 2\nBearer private-sample-two\nOne case failed"}]}}))?;
                 }
-                if case == "claude-shell" {
+                if matches!(case, "claude-shell" | "claude-unmatched-shell") {
+                    let job = if case == "claude-shell" {
+                        "fixture-job"
+                    } else {
+                        "unknown-job"
+                    };
                     send(
                         json!({"type":"assistant","message":{"id":"shell","content":[
                         {"type":"tool_use","id":"task","name":"Bash","input":{"command":"echo fixture","run_in_background":true}}]}}),
                     )?;
                     send(
-                        json!({"type":"system","subtype":"task_started","task_id":"fixture-job","tool_use_id":"task","is_backgrounded":true}),
+                        json!({"type":"system","subtype":"task_started","task_id":job,"tool_use_id":"task","is_backgrounded":true}),
                     )?;
                     send(json!({"type":"system","subtype":"background_tasks_changed",
-                        "tasks":[{"task_id":"fixture-job","task_type":"local_bash","description":"Fixture shell"}]}))?;
+                        "tasks":[{"task_id":job,"task_type":"local_bash","description":"Fixture shell"}]}))?;
                     send(
                         json!({"type":"result","subtype":"success","result":"Suite running.","stop_reason":"end_turn",
                         "usage":{"input_tokens":2,"output_tokens":1}}),

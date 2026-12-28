@@ -1,9 +1,11 @@
 //! Pipe ownership stays with the Worker, including while it is parked.
+mod reaper;
+
 use super::{Effect, Store, Worker};
 use crate::lifecycle::SessionOutput;
 use crate::providers::ClaudeStderr;
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io,
@@ -17,8 +19,10 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf},
     process::{Child, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
+
+pub(super) use reaper::Control as ReaperControl;
 
 const FRAME: usize = 64 * 1024 * 1024;
 const DRAIN: Duration = Duration::from_millis(100);
@@ -26,7 +30,11 @@ const SAMPLE: Duration = Duration::from_secs(1);
 
 // Only Worker::launch constructs commands. Keep the raw handle private so even
 // the keeper's synchronous liveness checks cannot reap ahead of group cleanup.
-pub(super) struct Fixture(Child);
+pub(super) struct Fixture {
+    child: Child,
+    /// Set by the first forced stop and shared by every later wait for it.
+    stop_by: Option<Instant>,
+}
 
 impl Fixture {
     pub(super) fn spawn(cmd: &mut Command) -> io::Result<Self> {
@@ -41,14 +49,17 @@ impl Fixture {
                 Ok(())
             });
         }
-        cmd.spawn().map(Self)
+        cmd.spawn().map(|child| Self {
+            child,
+            stop_by: None,
+        })
     }
 
     // Stop only our private group, either on request or once the leader exits.
     // A true result allows the caller to reap. Never store the numeric id.
     #[cfg(target_os = "linux")]
     fn stop_group(&self, force: bool) -> io::Result<bool> {
-        let Some(pid) = self.0.id() else {
+        let Some(pid) = self.child.id() else {
             return Ok(true);
         };
         if pid <= 1 || pid > i32::MAX as u32 {
@@ -95,7 +106,7 @@ impl Fixture {
         if !self.stop_group(false)? {
             return Ok(None);
         }
-        self.0.try_wait()
+        self.child.try_wait()
     }
 
     pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -111,7 +122,7 @@ impl Fixture {
                 }
             }
         }
-        self.0.wait().await
+        self.child.wait().await
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
@@ -120,12 +131,54 @@ impl Fixture {
             self.stop_group(true).map(|_| ())
         }
         #[cfg(not(target_os = "linux"))]
-        self.0.start_kill()
+        {
+            // Tokio refuses to stop a child it has already reaped.
+            if self.child.id().is_none() {
+                return Ok(());
+            }
+            self.child.start_kill()
+        }
     }
 
-    pub(super) async fn kill(&mut self) -> io::Result<()> {
+    fn stop_by(&mut self) -> Instant {
+        *self
+            .stop_by
+            .get_or_insert_with(|| Instant::now() + reaper::LIMIT)
+    }
+
+    /// Stop the child and wait for as long as reaping it takes.
+    async fn reap(&mut self) -> io::Result<()> {
         self.start_kill()?;
-        self.0.wait().await.map(|_| ())
+        self.child.wait().await.map(|_| ())
+    }
+
+    /// Stop the child. On a timeout this handle still owns it.
+    pub(super) async fn kill(&mut self) -> io::Result<()> {
+        let until = self.stop_by();
+        timeout_at(until, self.reap()).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "provider process was not reaped")
+        })?
+    }
+
+    /// Stop the child now and give it to a task that reaps it, however long
+    /// that takes. `held` is released once the child handle is gone.
+    fn watch(mut self, control: ReaperControl, held: impl Send + 'static) -> reaper::Watch {
+        let until = self.stop_by();
+        // The task tries again and reports any failure.
+        let _ = self.start_kill();
+        reaper::Watch::start(until, async move {
+            // Locals drop in reverse order, so the child goes first.
+            let _held = held;
+            let mut fixture = self;
+            if control == ReaperControl::Pending {
+                sleep_until(until + reaper::OVERRUN).await;
+            }
+            fixture.reap().await?;
+            if control == ReaperControl::Interrupted {
+                return Err(io::Error::other("synthetic interrupted wait"));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -307,7 +360,7 @@ impl Drop for Stderr {
 }
 
 pub(super) fn pipes(fixture: &mut Fixture, runtime: &str) -> Result<(Output, Stderr)> {
-    let child = &mut fixture.0;
+    let child = &mut fixture.child;
     let stdin = child.stdin.take().context("missing provider stdin")?;
     let stdout = child.stdout.take().context("missing provider stdout")?;
     let stderr = child.stderr.take().context("missing provider stderr")?;
@@ -360,6 +413,28 @@ impl Worker {
             .map(|line| self.line(store, id, &line)))
     }
 
+    /// End a Codex process that will not be parked. If it is not reaped in
+    /// time, return the diagnostic and leave the rest to the reaper task.
+    pub(super) async fn retire(self, control: ReaperControl) -> Option<Value> {
+        let Self {
+            scope,
+            child,
+            plan_home,
+            _fixture: script,
+            output,
+            stderr,
+            ..
+        } = self;
+        // Closes stdin and stops reading, as dropping the worker would.
+        drop((output, stderr));
+        child
+            .watch(control, (scope, plan_home, script))
+            .finish()
+            .await
+            .err()
+            .map(reaper::Incomplete::diagnostic)
+    }
+
     pub(super) async fn finish_exit(&mut self) -> Result<Vec<Effect>> {
         self.output.close_input();
         // Give normal exits a chance to report their code. A child that has
@@ -389,7 +464,75 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, duplex};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, duplex},
+        sync::oneshot,
+    };
+
+    /// A child that only waits for its own input to close.
+    fn idle_child() -> Result<(Fixture, ChildStdin, ChildStdout)> {
+        let mut cmd = Command::new("/bin/cat");
+        cmd.env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut fixture = Fixture::spawn(&mut cmd)?;
+        let stdin = fixture.child.stdin.take().context("missing stdin")?;
+        let stdout = fixture.child.stdout.take().context("missing stdout")?;
+        Ok((fixture, stdin, stdout))
+    }
+
+    // No timer is armed after the overrun, so the paused clock cannot skip
+    // the wait for the real child.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_owned_child_is_still_reaped_after_the_report() -> Result<()> {
+        let (fixture, _stdin, mut stdout) = idle_child()?;
+        let (held, mut released) = oneshot::channel::<()>();
+        let start = Instant::now();
+        let watch = fixture.watch(ReaperControl::Pending, held);
+        let mut reaped = watch.reaped.clone();
+        assert_eq!(watch.finish().await, Err(reaper::Incomplete::TimedOut));
+        assert_eq!(start.elapsed(), reaper::LIMIT);
+        assert!(!*reaped.borrow());
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        // Only a successful wait on the child sets this.
+        reaped.wait_for(|gone| *gone).await?;
+        assert!(released.await.is_err(), "resources were released");
+        assert_eq!(stdout.read(&mut [0; 1]).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_and_successful_waits_both_stop_the_owned_child() -> Result<()> {
+        for (control, expected) in [
+            (ReaperControl::Success, Ok(())),
+            (
+                ReaperControl::Interrupted,
+                Err(reaper::Incomplete::Interrupted),
+            ),
+        ] {
+            let (fixture, _stdin, mut stdout) = idle_child()?;
+            let (held, released) = oneshot::channel::<()>();
+            assert_eq!(fixture.watch(control, held).finish().await, expected);
+            assert!(released.await.is_err(), "resources were released");
+            assert_eq!(stdout.read(&mut [0; 1]).await?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_already_reaped_child_needs_no_signal_or_report() -> Result<()> {
+        let (mut fixture, stdin, _stdout) = idle_child()?;
+        drop(stdin);
+        assert!(fixture.wait().await?.success());
+        fixture.kill().await?;
+        let watch = fixture.watch(ReaperControl::Success, ());
+        assert_eq!(watch.finish().await, Ok(()));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn record_limit_counts_bytes_and_never_resynchronizes() -> Result<()> {

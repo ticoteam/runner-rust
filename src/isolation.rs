@@ -26,7 +26,7 @@ fn root(store: &Store) -> Result<PathBuf> {
 
 // All parents are already checked. Create one component at a time so an
 // existing link is rejected before creating anything through it.
-fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
     ensure!(parent.canonicalize()? == parent, "invalid fixture parent");
     let path = parent.join(segment(name)?);
     let mut builder = fs::DirBuilder::new();

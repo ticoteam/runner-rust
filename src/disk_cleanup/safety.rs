@@ -303,6 +303,32 @@ fn suspect(
         && !repo.is_some_and(|repo| vouched(repo, rel, snap))
 }
 
+/// Whether a folder from `top` down to the entry's own holds a repository.
+fn in_checkout(top: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(top))
+        .any(|dir| {
+            dir.join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() || m.is_dir())
+        })
+}
+
+/// Whether the entry is, or is inside, a checkout's own `credentials` folder.
+/// One that ships inside an installed package is the package's.
+fn credential_source(top: &Path, path: &Path, is_dir: bool) -> bool {
+    path.ancestors()
+        .skip(usize::from(!is_dir))
+        .take_while(|dir| *dir != top && dir.starts_with(top))
+        .any(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("credentials"))
+                && in_checkout(top, dir)
+                && !installed(top, dir, true)
+        })
+}
+
 fn secret_name(top: &Path, path: &Path, kind: Kind, is_dir: bool, cache: bool) -> bool {
     let name = path
         .file_name()
@@ -310,7 +336,17 @@ fn secret_name(top: &Path, path: &Path, kind: Kind, is_dir: bool, cache: bool) -
         .to_string_lossy()
         .to_lowercase();
     let n = name.as_str();
-    let in_temp_package = || kind == Kind::Tmp && installed(top, path, is_dir);
+    let source = [".rs", ".ts", ".py", ".pyc", ".py.json", ".md"]
+        .iter()
+        .any(|ext| n.ends_with(ext))
+        && file(path);
+    let own_source = kind == Kind::Tmp && credential_source(top, path, is_dir);
+    // Only folders and source files belong there. A link, a data file or a
+    // package unpacked inside it could be a saved sign-in.
+    if own_source && !is_dir && !source {
+        return true;
+    }
+    let in_temp_package = || kind == Kind::Tmp && !own_source && installed(top, path, is_dir);
     if n == "cookies" {
         // Packages have source folders by this name. A file is a browser's.
         return !(is_dir && in_temp_package());
@@ -339,21 +375,7 @@ fn secret_name(top: &Path, path: &Path, kind: Kind, is_dir: bool, cache: bool) -
     {
         return true;
     }
-    let checkout = || {
-        kind == Kind::Tmp
-            && path
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(top))
-                .any(|dir| {
-                    dir.join(".git")
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_file() || m.is_dir())
-                })
-    };
-    let source = [".rs", ".ts", ".py", ".pyc", ".py.json", ".md"]
-        .iter()
-        .any(|ext| n.ends_with(ext));
+    let checkout = || kind == Kind::Tmp && in_checkout(top, path);
     if !is_dir
         && path.strip_prefix(top).is_ok_and(|r| {
             r.iter()
@@ -410,7 +432,7 @@ impl Scan {
 
 // The fixture's publication decision covers the exact seeded bytes.
 // Size and timestamp comparisons alone also accept in-place edits.
-fn matches_publication(root: &Path, path: &Path, len: u64, snap: &Snapshot) -> bool {
+pub(super) fn matches_publication(root: &Path, path: &Path, len: u64, snap: &Snapshot) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
