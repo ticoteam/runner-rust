@@ -587,3 +587,16 @@ Both [tool receipt trials](tool_retry.md) passed their own checks, including 123
 ### 2026-12-28 21:01 UTC · Recovery of a moved task
 
 The first refusal controls used a closed task and a standalone Boolean. Reading the reference helper at gittests.rs 5671 showed that a moved bot leaves a string destination and that its task can still be open. I connected [the supervisor and WIP save](managed_restore.md#a-bot-moves-while-the-task-stays-open) and added six managed cases, including transfer to a second workspace from three Git refs. The first two changes after the compute hold also added a stable fixture identity for the failed cleanup checks and [push counting](task_pushes.md), with a separate restart case. New code remains uncompiled. The goal meter read 16,864,985 tokens over 35,230 s. Two further excerpt assignments brought the recorded Opus count to 77. The initial orchestration call specified a setup option that only works for newly created worktrees. It was rejected before dispatch. Reusing the assigned worktree without the option started the worker.
+
+## Review checkpoint
+
+On 2026-12-28 at 21:13 UTC the owner reconfirmed the existing standard GitHub-hosted runner exception for the three public rewrites after the workspace refresh. This lifted the hold starting around 20:37. No workflow was rerouted and no running job was cancelled during the hold. The goal meter at 21:13:35 showed 16,959,863 tokens over 35,983 s. The category split and total cost remain unknown.
+
+| Question | Evidence at resumption |
+| --- | --- |
+| Which revision passed all verification jobs together? | [Debug](https://github.com/ticoteam/runner-rust/actions/runs/52378503701), [optimized](https://github.com/ticoteam/runner-rust/actions/runs/52378503618) and [Linux ARM and macOS](https://github.com/ticoteam/runner-rust/actions/runs/52378503687) passed at 605bffd. Both x64 configurations ran 1,471 tests and checked model traces. The Linux ARM repetition applies only to the intermittent cache fixture. |
+| What failed since? | At 32280c1 [verification](https://github.com/ticoteam/runner-rust/actions/runs/52380544456) failed the delayed and unconfirmed [cleanup cases](codex_reaper.md#writer-identity-during-cleanup). The separate [Pi receipt trial](tool_retry.md) passed. |
+| What changed during the hold? | c911bfa and f384000 keep one synthetic identity and check each actual reservation. aa77604 and 4ac8a80 add [push counts](task_pushes.md) and retry across restart. a81bc45 and 72cdf79 add [moved-task recovery](managed_restore.md#a-bot-moves-while-the-task-stays-open) and suppress topic publication for finished work. 7c4fbca covers [admission and queued notices](capabilities.md#admission-during-heartbeat-changes). These changes still needed their first verification run when the hold lifted. |
+| Which performance claims carry forward? | [Build pairs](ci.md) and [runtime rounds](runtime.md) describe frozen sources. The [post-freeze retry exercise](retry.md) has separate cost and regression records. None measures the current supervisor or establishes parity. |
+
+A review candidate still needs repeat green checks on exactly the same source and tests, an updated assertion inventory and separate measurement. Keep earlier failures, unverified paths and the three fresh-install omissions visible.

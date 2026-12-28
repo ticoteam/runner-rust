@@ -8,7 +8,7 @@ The [CLI checks](docs/cli_parity.md) cover registration and diagnostics. The tur
 
 See the [heartbeat capability ledger](docs/capabilities.md) for offer order, rollback and managed behavior. The [late-edit checks](docs/late_checkout.md) distinguish a disposable linked Git checkout from [simulated disk cleanup](docs/disk_cleanup.md).
 
-Recent investigations cover [managed Pi receipt loss](docs/tool_retry.md), [task push attribution](docs/task_pushes.md) and [the release profile trial](docs/results/release-pair.md). See the [development log](docs/development.md) for verification status by revision.
+The [verification record](docs/development.md#review-checkpoint) separates the last complete green run, later failures and pending work. Recent investigations cover [managed Pi receipt loss](docs/tool_retry.md), [task push attribution](docs/task_pushes.md) and [the release profile trial](docs/results/release-pair.md). See the [development log](docs/development.md) for verification status by revision.
 
 ## Follow a turn
 
@@ -25,7 +25,7 @@ Since the measurement freeze, [lane admission](docs/placement.md), [harness mana
 
 ## Reproduce the evidence
 
-Use [AGENTS.md](AGENTS.md) and the [comparison protocol](COMPARISON.md). All compilation, tests, analysis and measurements run on standard GitHub-hosted workers. The workflows accept trusted maintainer pushes to the assigned branch. A fork or pull request cannot dispatch them. Inspect the Git hooks before pushing.
+Use the [compute instructions](AGENTS.md) and [comparison protocol](COMPARISON.md). The owner reconfirmed standard GitHub-hosted runners for these three public rewrites on 2026-12-28 at 21:13 UTC. The workflows accept trusted maintainer pushes to the assigned branch. A fork or pull request cannot dispatch them. Keep builds, tests and measurements off the development machine and inspect hooks before pushing.
 
 - [Verify](.github/workflows/verify.yml) builds the locked workspace, runs the synthetic suite, publishes the test inventory, checks ten schedules and negative controls with EveryState, and runs Clippy. The [runner fixture](tests/runner.rs) creates its own hub and exercises the real executable.
 - [Platform checks](.github/workflows/platform.yml) repeat the suite on macOS and Linux ARM when the platform marker changes.
