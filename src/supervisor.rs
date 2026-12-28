@@ -34,14 +34,18 @@ use uuid::Uuid;
 enum Signal {
     Frame(Notice),
     Dropped,
-    KeepAlive,
+    Failed(anyhow::Error),
 }
 
 fn jitter() -> f64 {
     f64::from(Uuid::new_v4().as_bytes()[0]) / 255.
 }
 
-async fn listen(hub: Hub, send: mpsc::Sender<Signal>) {
+async fn listen(
+    hub: Hub,
+    integrations: crate::integrations::Integrations,
+    send: mpsc::Sender<Signal>,
+) {
     let mut decoder = Notices::default();
     let mut failures = 0;
     let mut dropped = None;
@@ -62,15 +66,22 @@ async fn listen(hub: Hub, send: mpsc::Sender<Signal>) {
                 let Ok(messages) = decoder.feed(&chunk) else {
                     break;
                 };
-                if decoder.take_keepalive()
-                    && messages.is_empty()
-                    && send.send(Signal::KeepAlive).await.is_err()
-                {
-                    return;
+                if decoder.take_keepalive() && messages.is_empty() {
+                    integrations.heard();
                 }
                 for m in messages {
                     if m.kind == "expired" {
                         break 'stream;
+                    }
+                    // Voice deadlines must follow the stream even during a slow heartbeat.
+                    if m.kind == "ready" {
+                        integrations.stream_ready(&m.data["release"]);
+                    } else {
+                        integrations.heard();
+                    }
+                    if let Err(error) = integrations.notice(&m).await {
+                        let _ = send.send(Signal::Failed(error)).await;
+                        return;
                     }
                     if send.send(Signal::Frame(m)).await.is_err() {
                         return;
@@ -93,6 +104,7 @@ async fn listen(hub: Hub, send: mpsc::Sender<Signal>) {
         if decoder.live() {
             dropped = Some(Instant::now());
         }
+        integrations.disconnected();
         if send.send(Signal::Dropped).await.is_err() {
             return;
         }
@@ -797,6 +809,14 @@ impl Supervisor {
         }
         let id = id.to_owned();
         attempt["_names"] = self.computer.names.clone();
+        attempt["_login_holds"] = json!(self.computer.login_holds);
+        if !self.computer.fallback_models.is_empty()
+            && attempt["config"].is_object()
+            && attempt["config"]["fallback_models"].is_null()
+            && attempt["config"]["default_fallbacks"].is_null()
+        {
+            attempt["config"]["fallback_models"] = json!(self.computer.fallback_models);
+        }
         attempt["bot"] = json!(lane_info.bot);
         attempt["lane"] = json!(lane_info.name);
         self.departed.protect();
@@ -828,7 +848,11 @@ impl Supervisor {
         let mut deferred = self.engine.recover_startup(!once).await?;
         let (tx, mut hints) = mpsc::channel(128);
         let mut listeners = JoinSet::new();
-        listeners.spawn(listen(self.engine.hub.clone(), tx));
+        listeners.spawn(listen(
+            self.engine.hub.clone(),
+            self.engine.integrations.clone(),
+            tx,
+        ));
         listeners.spawn(
             self.engine
                 .diagnostics
@@ -1016,28 +1040,20 @@ impl Supervisor {
                     let hints = &self.engine.integrations;
                     let hint = match signal {
                         Signal::Dropped => {
-                            hints.disconnected();
                             hints.wake_screen();
                             polls.dropped(Instant::now(), jitter());
                             continue;
                         }
-                        Signal::KeepAlive => {
-                            hints.heard();
-                            continue;
-                        }
+                        Signal::Failed(error) => return Err(error),
                         Signal::Frame(hint) => hint,
                     };
                     if matches!(hint.kind.as_str(),"ready"|"reset"|"assignments"){self.departed.wake();}
                     if hint.kind == "ready" {
                         polls.ready();
-                        hints.stream_ready(&hint.data["release"]);
-                    } else {
-                        hints.heard();
                     }
                     if hint.kind == "pushed" && let Some(bots) = hint.data["bots"].as_array() {
                         self.engine.pushed(bots);
                     }
-                    self.engine.integrations.notice(&hint).await?;
                     if hint.channels.contains(&"config") { self.computer.refresh(); }
                     if hint.channels.contains(&"refresh") {self.refresh_due=true;}
                     if hint.channels.contains(&"importers") {self.side.hint();}

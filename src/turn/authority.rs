@@ -11,14 +11,49 @@ pub(super) struct Authority {
     pub signal: watch::Sender<Control>,
     pub refused: Arc<Notify>,
     readable: AtomicBool,
+    deadline: watch::Sender<Instant>,
 }
 
 impl Authority {
-    pub fn new(signal: watch::Sender<Control>) -> Self {
+    pub fn new(signal: watch::Sender<Control>, deadline: Instant) -> Self {
         Self {
             signal,
             refused: Arc::default(),
             readable: AtomicBool::new(false),
+            deadline: watch::Sender::new(deadline),
+        }
+    }
+
+    /// The attempt owns one clock, even if the model changes.
+    pub fn constrain(&self, limit: impl FnOnce(Instant) -> Instant) {
+        self.deadline.send_if_modified(|current| {
+            let next = limit(*current);
+            if next >= *current {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
+    pub fn timer(&self) -> impl Future<Output = ()> + use<> {
+        let mut deadline = self.deadline.subscribe();
+        let control = self.signal.clone();
+        async move {
+            loop {
+                let until = *deadline.borrow_and_update();
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => break,
+                    changed = deadline.changed() => if changed.is_err() { return },
+                }
+            }
+            control.send_if_modified(|state| {
+                if *state != Control::Run {
+                    return false;
+                }
+                *state = Control::Interrupt;
+                true
+            });
         }
     }
 
@@ -97,6 +132,21 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_providers_never_extends_an_attempt() {
+        let start = Instant::now();
+        let (tx, mut state) = watch::channel(Control::Run);
+        let authority = Authority::new(tx, start + Duration::from_secs(100));
+        let task = tokio::spawn(authority.timer());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        authority.constrain(|_| start + Duration::from_secs(40));
+        authority.constrain(|_| start + Duration::from_secs(85));
+        state.changed().await.unwrap();
+        assert_eq!(*state.borrow(), Control::Interrupt);
+        assert_eq!(start.elapsed(), Duration::from_secs(40));
+        task.await.unwrap();
+    }
     use crate::{
         state::Config,
         turn::{Engine, LeaseLost},

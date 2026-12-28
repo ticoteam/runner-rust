@@ -3,7 +3,9 @@
 use super::*;
 use crate::integrations::Voice;
 
+mod reads;
 mod resume;
+use reads::{Reads, poll};
 
 pub(super) struct Call<'a> {
     attempt: &'a Value,
@@ -96,7 +98,13 @@ impl<'a> Call<'a> {
             priming: false,
         };
         let result = conversation
-            .listen(worker, control, &wake, opening, &self)
+            .listen(
+                worker,
+                control,
+                Reads::new(&engine.integrations, wake),
+                opening,
+                &self,
+            )
             .await;
         conversation.transcript.close();
         match result {
@@ -171,15 +179,6 @@ struct Conversation<'a> {
     priming: bool,
 }
 
-async fn poll(hub: &Hub, id: &str, phase: &str) -> Result<Value> {
-    let key = format!("voice-input:{}", uuid::Uuid::new_v4());
-    let request = hub
-        .request(&format!("attempts/{id}/inputs"), Some((&json!({}), &key)))?
-        .query(&[("voice", phase)]);
-    let mut response = Hub::response(request).await?;
-    Ok(response["call_voice"].take())
-}
-
 fn closed(state: &Value) -> bool {
     state.is_null() || state["closed"] == true
 }
@@ -189,7 +188,7 @@ impl Conversation<'_> {
         &mut self,
         worker: &mut Worker,
         control: &mut watch::Receiver<Control>,
-        wake: &Notify,
+        mut reads: Reads,
         opening: Vec<Effect>,
         call: &Call<'_>,
     ) -> Result<End> {
@@ -220,11 +219,6 @@ impl Conversation<'_> {
             self.apply(worker, effects).await?;
         }
         let mut seen = HashSet::new();
-        let mut next = if self.warmed {
-            Instant::now()
-        } else {
-            began + self.engine.integrations.voice_interval()
-        };
         let mut reading = None;
         let mut busy = true;
         let mut start_deadline = Instant::now() + Duration::from_secs(10);
@@ -251,6 +245,7 @@ impl Conversation<'_> {
                         return Ok(End::Retry);
                     };
                     let active = worker.adapter.active();
+                    let answering = self.question.is_some();
                     if worker.claude && let Some(q) = self.question.as_mut() {
                         let frame: Value = serde_json::from_str(&line)?;
                         if frame["parent_tool_use_id"].is_null() {
@@ -265,13 +260,15 @@ impl Conversation<'_> {
                     }
                     let effects = worker.line(&self.engine.store, id, &line);
                     self.apply(worker, effects).await?;
-                    if active && !worker.adapter.active() {
-                        next = Instant::now();
+                    // A question waiting behind the primer is due now. After an
+                    // answer the next hint or the current deadline applies.
+                    if active && !answering && !worker.adapter.active() {
+                        reads.refresh();
                     }
                 }
-                _ = async { tokio::select! { _ = wake.notified() => (), _ = sleep_until(next) => () } }, if reading.is_none() => {
+                _ = reads.due(), if reading.is_none() => {
                     busy = worker.adapter.active();
-                    began = Instant::now();
+                    began = reads.began();
                     reading = Some(Box::pin(poll(hub, id, if busy { "busy" } else { "ready" })));
                 }
                 result = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
@@ -281,7 +278,6 @@ impl Conversation<'_> {
                         let _ = self.cancel(worker).await;
                         return Ok(End::Closed);
                     }
-                    next = began + self.engine.integrations.voice_interval();
                     let turn = &state["turn"];
                     let key = text(&turn["id"]);
                     if busy {
@@ -294,7 +290,7 @@ impl Conversation<'_> {
                             return Err(error);
                         }
                         if !worker.adapter.active() {
-                            next = Instant::now();
+                            reads.refresh();
                         }
                         continue;
                     }

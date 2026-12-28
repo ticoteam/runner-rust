@@ -21,7 +21,7 @@ def relate(module, target, checks, *cases):
     for case in cases:
         key = (module + ".rs", case)
         if key in LINKS:
-            raise ValueError("duplicate reference case")
+            raise ValueError(f"duplicate reference case {module}.{case}")
         LINKS[key] = [(target + ".rs", name) for name in names]
 
 
@@ -2053,10 +2053,95 @@ supplement("disk_clean", "tests/cleanup_protections", "a_folder_can_finish_after
        "orphan_data_reclaims_clean_nested_git_and_keeps_dirty_stashed_or_ignored")
 supplement("disk_clean", "tests/cleanup_protections", "a_planned_checkout_stays_when_its_bot_returns_or_it_stops_being_one",
        "a_departed_bot_that_returns_or_starts_a_git_step_during_the_check_keeps_its_checkout")
-relate("disk_clean", "src/disk_cleanup/protected", "private_folders_are_refused_from_above_within_and_in_any_case",
+supplement("disk_clean", "src/disk_cleanup/protected", "private_folders_are_refused_from_above_within_and_in_any_case",
        "the_denylist_refuses_every_sign_in_credential_browser_and_runner_folder")
 relate("disk_clean", "src/disk_cleanup/safety", "entry_cap_keeps_a_tree_the_scan_could_not_finish",
        "a_walk_past_its_entry_cap_or_with_an_unread_folder_keeps_the_tree")
+
+supplement("events", "tests/voice_hints", "codex_call_polls_through_a_drop_and_backs_off_after_reconnect",
+       "voice_inputs_wake_only_the_named_attempt_and_call")
+relate("events", "tests/voice_hints", "codex_call_polls_through_a_drop_and_backs_off_after_reconnect claude_call_polls_through_a_drop_and_backs_off_after_reconnect",
+       "a_voice_hint_wakes_the_session_before_its_backstop_from_every_server_that_sends_one")
+supplement("events", "tests/voice_hints", "an_older_hub_can_name_the_attempt_run_id",
+       "a_voice_hint_wakes_the_session_before_its_backstop_from_every_server_that_sends_one")
+relate("events", "src/turn/voice/reads", "reads_slow_down_only_while_hints_can_arrive",
+       "voice_inputs_back_off_only_while_hints_are_pushed")
+supplement("events", "tests/voice_hints", "a_hub_that_refuses_voice_hints_keeps_the_fast_poll",
+       "voice_inputs_back_off_only_while_hints_are_pushed")
+relate("events", "src/turn/voice/reads", "a_drop_and_a_reconnect_each_cause_one_immediate_read",
+       "voice_inputs_poll_after_a_drop_and_fetch_on_reconnect")
+supplement("events", "tests/voice_hints", "codex_call_polls_through_a_drop_and_backs_off_after_reconnect",
+       "voice_inputs_poll_after_a_drop_and_fetch_on_reconnect")
+supplement("events", "tests/voice_hints", "claude_call_polls_through_a_drop_and_backs_off_after_reconnect",
+       "voice_inputs_poll_after_a_drop_and_fetch_on_reconnect")
+supplement("client", "tests/voice_hints", "one_failed_read_is_repeated_with_its_key_and_a_second_ends_the_call",
+       "a_5xx_then_success_retries_with_the_same_idempotency_key")
+relate("client", "tests/voice_hints", "one_failed_read_is_repeated_with_its_key_and_a_second_ends_the_call",
+       "retries_stop_after_the_budget_and_a_cloudflare_title_is_kept")
+relate("fallback", "tests/fallback_parity", "a_refused_named_login_ends_the_chain_unless_a_subscription_covers_it",
+       "a_configured_fallback_its_runtime_refused_for_this_bot_is_not_taken")
+relate("fallback", "tests/fallback_parity", "a_refused_named_login_ends_the_chain_unless_a_subscription_covers_it",
+       "a_configured_fallback_a_delivered_subscription_covers_is_taken_despite_the_refusal")
+relate("fallback", "tests/fallback_parity", "an_incomplete_or_unknown_named_route_never_becomes_a_company_route",
+       "the_fallback_needs_a_harness_and_a_model")
+supplement("fallback", "tests/fallback_parity", "an_incomplete_or_unknown_named_route_never_becomes_a_company_route",
+       "the_default_keeps_an_explicit_fallback_honours_off_and_skips_the_primary")
+supplement("fallback", "tests/fallback_parity", "named_effort_wins_and_company_routes_keep_the_turns_effort",
+       "the_fallback_needs_a_harness_and_a_model")
+supplement("fallback", "tests/fallback_parity", "named_effort_wins_and_company_routes_keep_the_turns_effort",
+       "the_default_keeps_an_explicit_fallback_honours_off_and_skips_the_primary")
+relate("fallback", "tests/fallback_parity", "compaction_window_belongs_to_the_named_route_only",
+       "a_named_fallback_compacts_at_its_own_window_and_any_other_hop_at_the_turns")
+relate("fallback", "tests/fallback_parity", "a_named_model_on_the_spent_login_yields_to_other_company_providers",
+       "a_named_model_on_the_limited_primary_login_does_not_hide_the_next_company_provider")
+relate("fallback", "tests/fallback_parity", "company_routes_follow_row_order_and_skip_mismatched_blocked_or_unready_rows",
+       "a_company_row_whose_harness_runs_on_another_runtime_is_skipped_for_the_next")
+supplement("fallback", "tests/fallback_parity", "company_routes_follow_row_order_and_skip_mismatched_blocked_or_unready_rows",
+       "the_default_keeps_an_explicit_fallback_honours_off_and_skips_the_primary")
+relate("fallback", "tests/fallback_parity", "pi_needs_its_bot_key_and_the_gateway_needs_only_the_relay",
+       "a_key_only_provider_is_skipped_unless_the_turn_carries_its_key")
+supplement("fallback", "tests/fallback_parity", "pi_needs_its_bot_key_and_the_gateway_needs_only_the_relay",
+       "the_gateway_row_runs_only_with_the_turn_relay_and_last")
+relate("fallback", "tests/fallback_parity", "the_gateway_pick_replaces_only_a_company_gateway_model",
+       "the_gateway_hop_runs_the_bots_own_pick_when_the_server_sent_one")
+relate("fallback", "tests/fallback_parity", "a_pi_primary_can_end_on_the_gateway_and_a_gateway_primary_never_returns_to_pi",
+       "a_pi_bot_on_its_own_key_can_end_on_the_gateway_and_a_gateway_bot_never_hops_to_itself")
+relate("fallback", "tests/fallback_parity", "a_pi_primary_can_end_on_the_gateway_and_a_gateway_primary_never_returns_to_pi",
+       "a_gateway_hop_that_hit_its_cap_is_not_chosen_again_for_the_turn")
+supplement("fallback", "tests/fallback_parity", "holds_separate_logins_and_end_at_a_future_reset_window_or_success",
+       "a_login_out_of_quota_with_no_reset_is_skipped_for_the_next_fallback_row_until_the_window_passes")
+supplement("fallback", "tests/fallback_parity", "holds_separate_logins_and_end_at_a_future_reset_window_or_success",
+       "a_login_out_of_quota_is_ready_again_at_the_providers_reset_or_once_it_works_or_signs_out")
+relate("fallback", "tests/fallback_parity", "holds_separate_logins_and_end_at_a_future_reset_window_or_success",
+       "a_bots_own_key_is_never_kept_as_a_login_another_bot_shares")
+supplement("fallback", "tests/fallback_parity", "replay_keeps_the_newest_contiguous_visible_messages_in_order",
+       "a_fallback_replays_the_newest_messages_that_fit_oldest_first_with_its_own_replies")
+supplement("fallback", "tests/fallback_parity", "replay_keeps_the_newest_contiguous_visible_messages_in_order",
+       "a_first_turn_pack_is_the_conversations_own_and_leaves_out_what_its_readers_may_not_read")
+relate("fallback", "tests/fallback_parity", "managed_limits_try_each_company_provider_once_in_order",
+       "a_hop_that_hits_its_limit_too_moves_on_to_the_next_row_it_has_not_tried")
+relate("fallback", "tests/fallback_parity", "managed_limits_try_each_company_provider_once_in_order",
+       "a_turn_whose_every_hop_hits_its_limit_tries_each_place_once_and_ends")
+relate("gateway_relay", "tests/gateway_parity", "retry_after_tracks_the_latest_answer_without_a_second_dispatch",
+       "gateway_retry_after_reaches_the_turn_without_inventing_an_hour")
+relate("gateway_relay", "tests/gateway_parity", "limits_and_deadlines_do_not_reset_for_a_fallback",
+       "primary_and_fallback_share_one_deadline_inside_the_rotation_grace")
+supplement("gateway_relay", "tests/gateway_parity", "request_bytes_pass_unchanged_and_connection_headers_stay_local",
+       "a_turn_reaches_the_gateway_with_the_key_it_never_holds")
+relate("gateway_relay", "tests/gateway_parity", "request_bytes_pass_unchanged_and_connection_headers_stay_local",
+       "a_turn_gets_past_an_edge_that_refuses_any_agent_but_ticos")
+supplement("gateway_relay", "tests/gateway_parity", "refused_requests_never_reach_the_hub",
+       "another_token_or_path_gets_nothing_sent")
+relate("gateway_relay", "tests/gateway_parity", "redirects_and_upstream_failures_are_not_followed_or_repeated",
+       "a_redirect_is_neither_followed_nor_handed_on")
+supplement("gateway_relay", "tests/gateway_parity", "slow_heads_may_finish_and_stalled_ones_expire",
+       "a_head_split_across_reads_is_found_and_a_stalled_one_times_out")
+relate("gateway_relay", "tests/gateway_parity", "gateway_and_tool_bodies_share_room_until_upstream_answers",
+       "a_body_past_the_shared_budget_is_refused")
+relate("gateway_relay", "tests/gateway_parity", "unread_answers_allow_bursts_but_do_not_wait_forever",
+       "a_caller_that_reads_an_answer_in_bursts_gets_it_whole")
+supplement("gateway_relay", "src/turn/authority", "changing_providers_never_extends_an_attempt",
+       "primary_and_fallback_share_one_deadline_inside_the_rotation_grace")
 
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)

@@ -1,3 +1,5 @@
+mod gateway;
+
 use super::{Integrations, access::Access, browser::Browser};
 use crate::hub::segment;
 use anyhow::{Result, bail, ensure};
@@ -6,6 +8,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
+use chrono::{DateTime, Utc};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -18,10 +21,11 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 const CALLS: usize = 8;
+const BODY_BYTES: usize = 1_000_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(65);
@@ -57,11 +61,26 @@ pub struct Lease {
     env: BTreeMap<String, String>,
     server: Option<JoinHandle<()>>,
     turn: Option<Arc<Turn>>,
+    gateway: Option<gateway::Gateway>,
 }
 
 impl Lease {
     pub fn environment(&self) -> &BTreeMap<String, String> {
         &self.env
+    }
+
+    /// Keep a run inside the lifetime of this lease's gateway key. Carry the
+    /// result into the next harness so a fallback cannot extend it.
+    pub fn limit(&self, requested: Instant) -> Instant {
+        match &self.gateway {
+            Some(gateway) => gateway.limit(requested),
+            None => requested,
+        }
+    }
+
+    /// The reset from the latest gateway answer. Read it before dropping the lease.
+    pub fn limit_reset(&self) -> Option<DateTime<Utc>> {
+        self.gateway.as_ref()?.limit_reset()
     }
 }
 
@@ -150,6 +169,17 @@ impl Integrations {
                 );
             }
         }
+        // Finish fallible work before reserving a display or call slot.
+        if options.gateway {
+            let gateway = gateway::Gateway::start(&self.0.hub).await?;
+            lease
+                .env
+                .insert("TICOAI_GATEWAY_URL".into(), gateway.url.clone());
+            lease
+                .env
+                .insert("TICOAI_GATEWAY_KEY".into(), gateway.token.clone());
+            lease.gateway = Some(gateway);
+        }
         let wake = Arc::new(Notify::new());
         let display = {
             let mut state = self.0.state.lock().unwrap();
@@ -183,10 +213,6 @@ impl Integrations {
                 .env
                 .insert("SYNTHETIC_DISPLAY".into(), format!(":{n}"));
         }
-        if options.gateway {
-            lease.env.insert("TICOAI_GATEWAY_URL".into(), url.clone());
-            lease.env.insert("TICOAI_GATEWAY_KEY".into(), token.clone());
-        }
         for tool in &options.tools {
             lease.env.insert(
                 format!("TICO_TOOL_{}_URL", tool.to_uppercase()),
@@ -206,7 +232,7 @@ impl Integrations {
         lease.turn = Some(turn.clone());
         let app = Router::new()
             .route("/{*path}", post(handle))
-            .layer(DefaultBodyLimit::max(1_000_000))
+            .layer(DefaultBodyLimit::max(BODY_BYTES))
             .with_state(turn);
         lease.server = Some(tokio::spawn(serve(listener, app)));
         Ok(lease)
@@ -261,6 +287,19 @@ async fn handle(State(turn): State<Arc<Turn>>, request: Request) -> Response {
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    // Tool bodies share the gateway's process budget until the hub answers.
+    let _room = if path.starts_with("/tools/") || path == "/chat/completions" {
+        let declared = headers
+            .get("content-length")
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+            .unwrap_or(BODY_BYTES);
+        let Some(room) = gateway::reserve(declared.min(BODY_BYTES)).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        Some(room)
+    } else {
+        None
+    };
     let body = match timeout(REQUEST_TIMEOUT, Json::<Value>::from_request(request, &())).await {
         Ok(Ok(Json(body))) => body,
         Ok(Err(rejection)) => return rejection.into_response(),

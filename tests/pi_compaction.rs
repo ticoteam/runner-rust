@@ -110,7 +110,7 @@ async fn gateway_fallback_uses_its_own_limits_and_reserve_bounds() -> Result<()>
     ] {
         let config = json!({
             "runtime":"claude", "gateway_ready":true, "compact_at":target,
-            "fallback":{"harness":"pi","model":"tico-low-1.0","compact_at":170_000},
+            "default_fallbacks":[{"harness":"pi","model":"tico-low-1.0","compact_at":170_000}],
             "gateway_fallback":"tico-future-2.0",
             "gateway_limits":{"tico-future-2.0":{"contextWindow":window}},
             "gateway_inputs":{"tico-future-2.0":["image","pdf"]}

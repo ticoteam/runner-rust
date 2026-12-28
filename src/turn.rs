@@ -22,7 +22,7 @@ use crate::{
     integrations::Integrations,
     lifecycle::{Keeper, KeptSession, Phase},
     placement::{Pressure, Start},
-    providers::{Adapter, Effect, choices},
+    providers::{Adapter, Effect},
     shared,
     state::{self, Store, flight},
 };
@@ -68,6 +68,7 @@ impl std::fmt::Display for NotSpawned {
 }
 
 struct Worker {
+    relay_keys: Vec<String>,
     last_attempt: String,
     capture: Option<capture::Capture>,
     claude: bool,
@@ -160,6 +161,10 @@ impl Worker {
         let mut child = process::Fixture::spawn(&mut cmd).context(NotSpawned)?;
         let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
+            relay_keys: ["SYNTHETIC_RELAY_TOKEN", "TICOAI_GATEWAY_KEY"]
+                .into_iter()
+                .filter_map(|name| relay.environment().get(name).cloned())
+                .collect(),
             last_attempt: String::new(),
             capture: None,
             claude: matches!(runtime, "claude" | "claude-code"),
@@ -181,6 +186,8 @@ impl Worker {
     }
 
     fn line(&mut self, store: &Store, id: &str, line: &str) -> Vec<Effect> {
+        let cleaned = process::without_relay_keys(line, &self.relay_keys);
+        let line = cleaned.as_ref();
         if let Some(trace) = &self.capture {
             trace.received(line);
         }
@@ -427,6 +434,7 @@ struct Report {
     partial: String,
     error: Value,
     limit: bool,
+    resets_at: Option<chrono::DateTime<chrono::Utc>>,
     used_tool: bool,
     spoke: bool,
     busy: Option<Value>,
@@ -465,6 +473,9 @@ impl Report {
         }
         if self.limit {
             body["limited"] = json!(true);
+            if let Some(reset) = self.resets_at {
+                body["resets_at"] = json!(reset);
+            }
         }
         if !self.undelivered.is_empty() {
             body["undelivered"] = json!(
@@ -768,7 +779,6 @@ impl Engine {
         if lease <= 0. {
             control.send_replace(Control::Lost);
         }
-        let authority = authority::Authority::new(control.clone());
         let mut supervisors = tokio::task::JoinSet::new();
         // The handle belongs to this single attempt. No mutable registry
         // or ID lookup can stop a later occupant of the same lane.
@@ -777,22 +787,14 @@ impl Engine {
             self.leases
                 .supervise(&mut supervisors, id, control.clone(), lease),
         );
-        let interrupted = control.clone();
         let minutes = attempt["config"]["max_run_minutes"]
             .as_f64()
             .filter(|v| *v > 0.)
             .unwrap_or(1440.);
-        supervisors.spawn(async move {
-            sleep(Duration::from_secs_f64((minutes * 60.).min(86400.0 * 365.))).await;
-            interrupted.send_if_modified(|v| {
-                if *v == Control::Run {
-                    *v = Control::Interrupt;
-                    true
-                } else {
-                    false
-                }
-            });
-        });
+        let deadline =
+            Instant::now() + Duration::from_secs_f64((minutes * 60.).min(86400.0 * 365.));
+        let authority = authority::Authority::new(control.clone(), deadline);
+        supervisors.spawn(authority.timer());
         // Keep the reservation and its renewal alive while recovering the
         // failed worker. The failed future is dropped before reopening its log.
         let work = async {
@@ -1010,7 +1012,7 @@ impl Engine {
         let mut first = true;
         let mut acknowledged = false;
         let capture = capture::Capture::new(&attempt["config"]);
-        let mut providers = choices(&attempt["config"]);
+        let mut providers = self.accounts.routes(attempt)?;
         if grant.is_some() {
             providers.truncate(1);
         }
@@ -1122,6 +1124,7 @@ impl Engine {
             settings["source"] = json!(account.source);
             settings["subscription"] = json!(account.subscription);
             let relay = self.integrations.start_turn(id, &settings).await?;
+            authority.constrain(|deadline| relay.limit(deadline));
             flight::mark(&self.store, id, "prepared");
             let mut plan =
                 match continuity::Plan::open(&self.store, &placed, &mut settings, index > 0) {
@@ -1525,6 +1528,13 @@ impl Engine {
             let after_action = report.busy.is_some() && (report.used_tool || report.spoke);
             if after_action {
                 report.limit = false;
+            }
+            if report.limit
+                && settings["model"]
+                    .as_str()
+                    .is_some_and(|model| model.starts_with("tico-"))
+            {
+                report.resets_at = relay.limit_reset();
             }
             if !lost && let Some(account) = report.account.take() {
                 if !after_action

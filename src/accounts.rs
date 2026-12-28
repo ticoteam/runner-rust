@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub mod antigravity;
 pub mod claude;
 mod discovery;
+mod fallback;
 mod readiness;
 mod storage;
 mod subscriptions;
@@ -520,16 +521,7 @@ impl Accounts {
     ) -> Result<Lease> {
         let runtime = subscriptions::runtime(hop)?;
         let bot = attempt["bot"].as_str().unwrap_or_default();
-        let requested = attempt["profile"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| hop["profile"].as_str().filter(|s| !s.is_empty()))
-            .or_else(|| reg.assignments.get(bot).map(String::as_str));
-        let profile = if attempt["computer_logins_v1"] == true {
-            reg.default.clone()
-        } else {
-            requested.unwrap_or(&reg.default).to_owned()
-        };
+        let profile = reg.profile_for(attempt, hop);
         let binding = reg.profiles.get(&profile).context("unknown profile")?;
         let bot_login = Login::new(runtime, &format!("bot:{bot}"));
         let (login, subscription) = if let Some(sub) = grant {

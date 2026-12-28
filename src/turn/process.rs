@@ -317,6 +317,24 @@ pub(super) fn pipes(fixture: &mut Fixture, runtime: &str) -> Result<(Output, Std
     Ok((output, Stderr::drain(stderr, claude)))
 }
 
+/// Filter fixture relay keys before recording or parsing provider output.
+pub(super) fn without_relay_keys<'a>(line: &'a str, keys: &[String]) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let mut clean = Cow::Borrowed(line);
+    if !keys.is_empty()
+        && line.contains("\\u")
+        && let Ok(frame) = serde_json::from_str::<serde_json::Value>(line)
+    {
+        clean = Cow::Owned(frame.to_string());
+    }
+    for key in keys {
+        if !key.is_empty() && clean.contains(key) {
+            clean = Cow::Owned(clean.replace(key, REDACTED));
+        }
+    }
+    clean
+}
+
 impl Worker {
     pub(super) async fn receive(&mut self, store: &Store, id: &str) -> Result<Option<Vec<Effect>>> {
         let record = tokio::select! {
@@ -409,6 +427,20 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn both_relay_keys_are_removed_before_the_provider_frame_is_seen() {
+        let keys = ["fixture-alpha".into(), "fixture-beta".into()];
+        let frame = r#"{"text":"fixture-alpha fixture-\u0062eta fixture-alpha"}"#;
+        assert_eq!(
+            without_relay_keys(frame, &keys),
+            r#"{"text":"[redacted] [redacted] [redacted]"}"#
+        );
+        assert_eq!(
+            without_relay_keys("malformed fixture-alpha", &keys),
+            "malformed [redacted]"
+        );
     }
 
     #[test]

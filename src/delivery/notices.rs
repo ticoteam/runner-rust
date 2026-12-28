@@ -57,7 +57,10 @@ impl Notice {
     pub fn wakes_voice(&self, attempt: &str, call: &str) -> bool {
         matches!(self.kind.as_str(), "ready" | "reset")
             || (self.kind == "voice_inputs"
-                && self.data["attempt_id"] == attempt
+                && self.data["attempt_id"]
+                    .as_str()
+                    .or_else(|| self.data["run_id"].as_str())
+                    == Some(attempt)
                 && self.data["call_id"] == call)
     }
 }

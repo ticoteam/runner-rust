@@ -107,7 +107,7 @@ fn only_the_named_model_can_override_the_turn_window() {
     cfg["fallback"] = Value::Null;
     assert_eq!(choices(&cfg)[1]["compact_at"], 120000);
     cfg["gateway_ready"] = json!(true);
-    cfg["fallback"] = json!({"harness":"pi", "model":"tico-a", "compact_at":40000});
+    cfg["default_fallbacks"] = json!([{"harness":"pi", "model":"tico-a", "compact_at":40000}]);
     cfg["gateway_fallback"] = json!("tico-b");
     let selected = choices(&cfg);
     assert_eq!(selected[1]["model"], "tico-b");

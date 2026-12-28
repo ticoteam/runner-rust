@@ -123,6 +123,8 @@ pub(super) fn newest(sent: &Value) -> Option<&Value> {
 #[derive(Default)]
 pub(super) struct ComputerLogin {
     pub names: Value,
+    pub fallback_models: Vec<Value>,
+    pub login_holds: Vec<Value>,
     supported: bool,
     last: Option<tokio::time::Instant>,
 }
@@ -139,7 +141,30 @@ impl ComputerLogin {
             .last
             .is_none_or(|last| now.duration_since(last) >= period)
         {
-            let config = hub.get("config").await.unwrap_or_default();
+            let response = hub.get("config").await;
+            if let Ok(config) = &response {
+                // Project the public model metadata. The hub cannot add
+                // fixture launch options or grant a local login.
+                self.fallback_models = config["fallback_models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row.is_object())
+                    .map(|row| {
+                        ["runtime", "harness", "model"]
+                            .into_iter()
+                            .filter_map(|key| {
+                                Some((key.to_owned(), Value::from(row[key].as_str()?)))
+                            })
+                            .collect::<serde_json::Map<_, _>>()
+                            .into()
+                    })
+                    .collect();
+                self.login_holds = config["login_holds"].as_array().into_iter().flatten()
+                    .filter(|row| row.is_object())
+                    .map(|row| serde_json::json!({"runtime":row["runtime"].as_str(),"profile":row["profile"].as_str(),"until":row["until"].as_str()})).collect();
+            }
+            let config = response.unwrap_or_default();
             self.supported = config["computer_logins_v1"] == true;
             self.names = ["assistant_bot", "company_name", "app_name"]
                 .into_iter()
