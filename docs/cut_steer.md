@@ -1,0 +1,58 @@
+# Codex follow-ups at interruption
+
+[Two pinned tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs#L5770-L5875)
+ask what happens to a follow-up when the provider accepted a steer and the
+turn ends before the usual read receipt. The rewrite exercises this through
+[the managed executable](../tests/cut_steer.rs), a temporary shared database,
+a synthetic Codex child and a loopback hub.
+
+## Test conditions
+
+Each run claims one task. The hub returns the same message `m-late` on
+every input poll. A read-only SQLite connection waits for the corresponding
+`inputs.phase` to reach `steered`. An acknowledgment or completion observed
+while waiting fails the test. Each scenario has a 20 second deadline.
+
+Both tests exercise both ways of interrupting the turn.
+
+* The stop case sends SIGTERM and SIGINT to the disposable runner's PID.
+  Distinct signals let the two installed listeners observe both requests
+  even if the first one is still pending.
+* The drain case sends a capacity event on the runner's event stream. The
+  hub answers the next heartbeat with a draining burst lease with no time
+  left. The test requires exactly one such reply.
+
+The reference calls the shutdown handler twice or backdates a drain.
+The executable launches its built-in provider by reusing its own process
+image, so these tests use the actual runner command and external controls.
+The burst case exercises the supervisor's expired lease path. Update timer
+expiry, the first stop's grace period and repeated identical signals remain
+separate concerns.
+
+## Expected evidence
+
+| Test and child fixture | During interruption | Final input phase | Input acknowledgments | Completion |
+| --- | --- | --- | ---: | --- |
+| `unread_follow_up_survives_either_cut_without_ack`, `cut-unread` | No read receipt | `carried` | 0 | `interrupted`, with `undelivered` equal to `["m-late"]` |
+| `late_record_during_either_cut_acks_once_without_resteering`, `cut-late` | A matching user message appears after the interrupt | `applied` | 1 | `interrupted`, with `undelivered` absent |
+
+Each of the four runs must produce a single `/started` request, capture and
+completion. The late acknowledgment must carry the key
+`input-ack:a-cut:m-late`. The entire posted completion must equal the
+synced SQLite row. With `config.capture_stream` set to `on`, the test
+also reads the in-memory redacted capture as newline-delimited JSON.
+It requires exactly one Codex attachment, one turn start, one steer, one
+interrupt, the expected read receipt and one end in order. A truncated
+capture fails. This measures provider protocol activity within the turn.
+It cannot establish behavior after a crash or a lost acknowledgment.
+
+The target is Unix-only. Non-Unix signal handling, live providers and the
+reference implementation itself are outside this test run.
+
+## Work record
+
+Assignment 95 used the same delegated contributor as assignment 93, with
+no nested agents. First clock observation 2026-12-28 15:17:53 UTC. Test
+handoff at 15:20 UTC. No local build, formatting, lint or test ran.
+Hosted results are pending at handoff. Exact start, first compile,
+first turn, model time, waits, token categories and cost are unknown.

@@ -164,7 +164,9 @@ impl<T: KeptSession> Keeper<T> {
             return None;
         }
         entry.child.resume_output();
-        Some(entry.child)
+        // The idle reader may have retired the session or borrowed stdin
+        // for a reply since the first probe. Only hand off an intact pair.
+        entry.child.alive().then_some(entry.child)
     }
 
     pub fn prune(&mut self) {

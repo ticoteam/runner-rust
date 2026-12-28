@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf},
     process::{Child, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout},
@@ -41,10 +41,6 @@ impl Fixture {
             });
         }
         cmd.spawn().map(Self)
-    }
-
-    pub(super) fn stdin(&mut self) -> &mut Option<ChildStdin> {
-        &mut self.0.stdin
     }
 
     // Stop only our private group, either on request or once the leader exits.
@@ -105,7 +101,6 @@ impl Fixture {
         #[cfg(target_os = "linux")]
         {
             use tokio::signal::unix::{SignalKind, signal};
-            self.0.stdin.take();
             // Subscribe before probing, including when the child has already
             // exited. A notification can also be for some other worker.
             let mut changes = signal(SignalKind::child())?;
@@ -195,7 +190,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Bounded<R> {
     }
 }
 
-pub(super) type Output = SessionOutput<BufReader<Bounded<ChildStdout>>>;
+pub(super) type Output = SessionOutput<BufReader<Bounded<ChildStdout>>, ChildStdin>;
 
 // The synthetic children have a closed vocabulary. Match whole lines
 // without retaining raw stderr, even temporarily between read calls.
@@ -307,14 +302,11 @@ impl Drop for Stderr {
 
 pub(super) fn pipes(fixture: &mut Fixture, runtime: &str) -> Result<(Output, Stderr)> {
     let child = &mut fixture.0;
+    let stdin = child.stdin.take().context("missing provider stdin")?;
     let stdout = child.stdout.take().context("missing provider stdout")?;
     let stderr = child.stderr.take().context("missing provider stderr")?;
     let reader = BufReader::new(Bounded::new(stdout, FRAME));
-    let output = if runtime == "pi" {
-        SessionOutput::pi(reader)
-    } else {
-        SessionOutput::new(reader.lines(), runtime)
-    };
+    let output = SessionOutput::with_input(reader, runtime, stdin);
     Ok((output, Stderr::drain(stderr)))
 }
 
@@ -344,7 +336,7 @@ impl Worker {
     }
 
     pub(super) async fn finish_exit(&mut self) -> Result<Vec<Effect>> {
-        // Run outside the read select. Dropping a pending wait closes stdin.
+        self.output.close_input();
         // Give normal exits a chance to report their code. A child that has
         // closed stdout can no longer answer a protocol interrupt.
         let status = match timeout(Duration::from_millis(250), self.child.wait()).await {
@@ -363,7 +355,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, duplex};
 
     #[tokio::test]
     async fn record_limit_counts_bytes_and_never_resynchronizes() -> Result<()> {

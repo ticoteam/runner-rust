@@ -1102,6 +1102,11 @@ supplement("runner", "tests/runner", computer_offer,
 relate("execute/tests", "tests/runner", "allocation_is_reported_at_the_provider_boundary",
        "lazy_claude_spawn_failure_after_start_acknowledgement_runs_the_fallback")
 
+relate("execute/tests", "tests/cut_steer", "unread_follow_up_survives_either_cut_without_ack",
+       "a_follow_up_codex_never_read_is_reported_undelivered_however_its_turn_is_cut_off")
+relate("execute/tests", "tests/cut_steer", "late_record_during_either_cut_acks_once_without_resteering",
+       "a_follow_up_codex_records_as_its_turn_is_cut_off_is_acknowledged_not_sent_again")
+
 # See docs/assertions_new.md for the observed outcomes and fixture boundaries.
 relate("env", "tests/attempt_grant",
        "missing_mismatched_stale_or_disabled_grants_never_start paid_admission_runs_only_the_bound_provider",
@@ -1125,8 +1130,9 @@ supplement("execute/voice", "tests/voice_resume", warm_call,
 supplement("execute/tests", "tests/voice_resume", "missing_rollout_requires_a_new_hub_primer",
            "voice_restarts_for_context_and_a_stalled_interrupt_and_meters_the_whole_call")
 plan_homes = "managed_connect_and_turn_use_separate_plan_homes"
-relate("login_tests", "tests/antigravity_plan", f"{plan_homes} invalid_checks_never_publish_or_release_a_plan",
-       "an_antigravity_connect_signs_in_on_the_side_and_counts_only_what_agy_accepts")
+for check in (plan_homes, "invalid_checks_never_publish_or_release_a_plan"):
+    supplement("login_tests", "tests/antigravity_plan", check,
+               "an_antigravity_connect_signs_in_on_the_side_and_counts_only_what_agy_accepts")
 relate("model_subscriptions", "tests/antigravity_plan", plan_homes,
        "an_antigravity_plan_gets_a_private_home_per_turn_with_the_bots_conversations_and_nothing_else",
        "antigravity_turn_home_stages_unified_and_legacy_slots_and_cleans_up")

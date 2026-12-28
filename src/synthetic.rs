@@ -34,8 +34,11 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut compacted = false;
     let mut pause_first = case == "hang-first";
     let mut followup: Option<String> = None;
+    let mut unread = None;
     let mut pending = Value::Null;
     let mut acp_model = Value::Null;
+    let mut waiting_for_cancel = false;
+    let mut approval_cancelled = false;
     let mut output = std::io::stdout().lock();
     let mut send = |value: Value| -> Result<()> {
         writeln!(output, "{value}")?;
@@ -181,7 +184,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     )?;
                     continue;
                 }
-                if matches!(case, "hang" | "hang-interrupt") || std::mem::take(&mut pause_first) {
+                if matches!(case, "hang" | "hang-interrupt" | "cut-late" | "cut-unread")
+                    || std::mem::take(&mut pause_first)
+                {
                     continue;
                 }
                 if matches!(case, "steer" | "unread" | "carry" | "refuse") {
@@ -342,6 +347,11 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     anyhow::ensure!(p["expectedTurnId"] == turn && p["threadId"] == thread);
                     let item = json!({"type":"userMessage","id":"input",
                         "clientId":p["clientUserMessageId"],"content":p["input"]});
+                    if matches!(case, "cut-late" | "cut-unread") {
+                        anyhow::ensure!(unread.replace(item).is_none(), "duplicate steer");
+                        send(answer(json!({"turnId":turn})))?;
+                        continue;
+                    }
                     if case == "steer" {
                         for kind in ["item/started", "item/completed"] {
                             send(
@@ -359,6 +369,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     } else {
                         followup = p["input"][0]["text"].as_str().map(str::to_owned);
                     }
+                }
+                if method == "turn/interrupt" && case == "cut-late" {
+                    let item = unread.take().expect("cut before steer");
+                    send(
+                        json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":item}}),
+                    )?;
                 }
                 if method == "turn/steer" && case == "refuse" {
                     send(
@@ -452,7 +468,22 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "options":[{"value":"minimal"},{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"},{"value":"max"}]}
                 ]})))?;
             }
+            ("antigravity" | "agy", "") if waiting_for_cancel && id == "late-approval" => {
+                anyhow::ensure!(
+                    frame
+                        == json!({"jsonrpc":"2.0","id":"late-approval",
+                    "result":{"outcome":{"outcome":"cancelled"}}})
+                );
+                waiting_for_cancel = false;
+                approval_cancelled = true;
+            }
             ("antigravity" | "agy", "session/prompt") => {
+                anyhow::ensure!(!waiting_for_cancel, "unanswered idle permission");
+                let text = if approval_cancelled {
+                    "permission cancelled"
+                } else {
+                    text
+                };
                 pending = id.clone();
                 if case == "hang" {
                     continue;
@@ -461,6 +492,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":text}}}}),
                 )?;
                 send(answer(json!({"stopReason":"end_turn"})))?;
+                if case == "parked-permission" && !approval_cancelled {
+                    waiting_for_cancel = true;
+                    send(
+                        json!({"jsonrpc":"2.0","id":"late-approval","method":"session/request_permission",
+                        "params":{"sessionId":thread,"options":[{"kind":"allow_once","optionId":"permit"}]}}),
+                    )?;
+                }
             }
             ("antigravity" | "agy", "session/cancel") => {
                 send(json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"cancelled"}}))?

@@ -194,7 +194,7 @@ impl Worker {
         if let Some(trace) = &self.capture {
             trace.sent(frame);
         }
-        let input = self.child.stdin().as_mut().context("closed child input")?;
+        let input = self.output.input().context("closed child input")?;
         input.write_all(format!("{frame}\n").as_bytes()).await?;
         Ok(())
     }
@@ -285,7 +285,7 @@ impl Worker {
             match effect {
                 Effect::Write(frame) => self.send(&frame).await?,
                 Effect::Close => {
-                    self.child.stdin().take();
+                    self.output.close_input();
                 }
                 Effect::Terminate => {
                     let _ = self.child.kill().await;
@@ -546,7 +546,7 @@ impl Engine {
         // Send EOF to the whole pool together. A slow exit consumes only
         // the remaining portion of the pool's shared grace period.
         for worker in &mut children {
-            worker.child.stdin().take();
+            worker.output.close_input();
         }
         let until = Instant::now() + Duration::from_secs(2);
         for mut worker in children {
@@ -1603,6 +1603,9 @@ impl Engine {
                     .buffered(stream, report, &self.store, id, Vec::new())
                     .await;
             }
+            for mid in worker.adapter.accepted_steers() {
+                shared::input_phase(&self.store, id, &mid, "steered")?;
+            }
             // A steer response is not proof of delivery. The matching main-thread
             // userMessage may arrive before that response or during interruption.
             let carried = carrying && worker.adapter.turn_id().is_some() && worker.adapter.active();
@@ -1613,6 +1616,7 @@ impl Engine {
                     next += 1;
                     continue;
                 }
+                shared::input_phase(&self.store, id, mid, "applied")?;
                 self.hub
                     .post(
                         &format!("attempts/{id}/inputs/{mid}/ack"),
@@ -1723,12 +1727,14 @@ impl Engine {
                             let text = message["body"].as_str().unwrap_or_default();
                             let apply=worker.adapter.steer_message(mid, text);
                             if apply.is_empty(){break;}
+                            shared::input_phase(&self.store, id, mid, "dispatching")?;
                             worker.apply(apply,stream,report,&self.store,id).await?;
                             sent.insert(mid.to_owned());
                             if worker.adapter.needs_input_record() {
                                 report.undelivered.push((mid.to_owned(), text.to_owned()));
                                 continue;
                             }
+                            shared::input_phase(&self.store, id, mid, "applied")?;
                             self.hub.post(&format!("attempts/{id}/inputs/{mid}/ack"),&json!({}),&format!("input-ack:{id}:{mid}")).await?;
                         }
                     }
@@ -1737,6 +1743,9 @@ impl Engine {
             }
         }
         authority.read_finished();
+        for (mid, _) in &report.undelivered {
+            shared::input_phase(&self.store, id, mid, "carried")?;
+        }
         if worker.adapter.goal_controlled() {
             report.outcome = "completed";
         }

@@ -119,19 +119,6 @@ fn site(mut url: Url) -> Result<Url> {
     Ok(url)
 }
 
-fn enabled(services: &Integrations, bot: &str) -> Result<()> {
-    let state = services.0.state.lock().unwrap();
-    ensure!(
-        state.browser != Some(false)
-            && state
-                .bots
-                .as_ref()
-                .is_none_or(|bots| bots.iter().any(|id| id == bot)),
-        "exit disabled"
-    );
-    Ok(())
-}
-
 impl Browser {
     pub(super) async fn command(
         &self,
@@ -148,7 +135,7 @@ impl Browser {
             session.refs.clear();
             return Ok(json!({"ok":true}));
         }
-        enabled(services, bot)?;
+        let mut access = services.browser_access(bot)?;
         let (url, new_tab) = if verb == "open" {
             let raw = input["url"].as_str().unwrap_or_default().trim();
             if raw.is_empty() {
@@ -177,14 +164,12 @@ impl Browser {
             session.tabs.iter().map(|t| t.history.len()).sum::<usize>() < MAX_PAGES,
             "fixture page capacity"
         );
-        let mut grant = services
-            .0
-            .hub
-            .post(
+        let mut grant = access
+            .during(services.0.hub.post(
                 "runners/me/browser-exit/tunnels",
                 &json!({"host":url.host_str(),"port":url.port_or_known_default(),"bot":bot}),
                 "",
-            )
+            ))
             .await?;
         let mut fixture: Fixture = serde_json::from_value(grant["page"].take())?;
         ensure!(fixture.elements.len() <= 500, "invalid page");
@@ -195,7 +180,8 @@ impl Browser {
                 node.placeholder.clear();
             }
         }
-        enabled(services, bot)?;
+        let _state = services.0.state.lock().unwrap();
+        access.check()?;
         let page = Page {
             url,
             fixture,

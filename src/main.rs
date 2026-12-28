@@ -216,14 +216,30 @@ fn execute(cli: Cli) -> Result<bool> {
     runtime.enable_all().build()?.block_on(dispatch(cli))
 }
 
-async fn signal() {
-    #[cfg(unix)]
-    if let Ok(mut terms) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        tokio::select! {_=terms.recv()=>(),_=tokio::signal::ctrl_c()=>()}
-        return;
-    }
-    let _ = tokio::signal::ctrl_c().await;
+#[cfg(unix)]
+fn stops() -> std::io::Result<impl futures_util::Stream<Item = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let listeners = (
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+    );
+    Ok(futures_util::stream::unfold(
+        listeners,
+        |(mut term, mut interrupt)| async move {
+            tokio::select! {
+                _ = term.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+            Some(((), (term, interrupt)))
+        },
+    ))
+}
+
+#[cfg(not(unix))]
+fn stops() -> std::io::Result<impl futures_util::Stream<Item = ()>> {
+    Ok(futures_util::stream::unfold((), |_| async {
+        tokio::signal::ctrl_c().await.ok().map(|()| ((), ()))
+    }))
 }
 
 async fn dispatch(cli: Cli) -> Result<bool> {
@@ -269,7 +285,7 @@ async fn dispatch(cli: Cli) -> Result<bool> {
                     let _ = std::panic::catch_unwind(|| panic!("synthetic panic payload"));
                 }
             }
-            supervisor::run_with_faults(cfg, once, signal(), faults).await?;
+            supervisor::run_with_stops(cfg, once, stops()?, faults).await?;
             return Ok(true);
         }
         Action::Doctor => {

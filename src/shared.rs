@@ -151,6 +151,18 @@ pub(crate) fn finished(store: &Store, id: &str) -> Result<bool> {
     )?)
 }
 
+// Persist the provider's acceptance separately from observation of the
+// actual message. A delayed RPC response cannot undo a recorded read.
+pub(crate) fn input_phase(store: &Store, id: &str, mid: &str, phase: &str) -> Result<()> {
+    open(&store.0)?.execute(
+        "INSERT INTO inputs(attempt_id,message_id,phase) VALUES(?1,?2,?3)
+         ON CONFLICT(attempt_id,message_id) DO UPDATE SET phase=excluded.phase
+         WHERE inputs.phase <> 'applied'",
+        params![id, mid, phase],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn running(store: &Store, id: &str) -> Result<()> {
     let updated = open(&store.0)?.execute(
         "UPDATE attempts SET phase='running'

@@ -17,6 +17,7 @@ use crate::{
     turn::{Control, Engine, PendingCompletion, SavedResult},
 };
 use anyhow::{Context, Result, ensure};
+use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -757,7 +758,7 @@ impl Supervisor {
         Ok(true)
     }
 
-    async fn drive(&mut self, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
+    async fn drive(&mut self, once: bool, stops: impl Stream<Item = ()>) -> Result<()> {
         let mut deferred = self.engine.recover_startup(!once).await?;
         let (tx, mut hints) = mpsc::channel(128);
         let mut listeners = JoinSet::new();
@@ -773,7 +774,10 @@ impl Supervisor {
             self.config.path.clone(),
             self.report_shutdown.subscribe(),
         ));
-        tokio::pin!(shutdown);
+        let stops = stops.fuse();
+        tokio::pin!(stops);
+        let mut stopping = false;
+        let mut forced_stop = false;
         let mut burst_fence = self.engine.burst_fence.subscribe();
         let mut heartbeat = Instant::now();
         let mut prune = heartbeat;
@@ -854,7 +858,18 @@ impl Supervisor {
                     self.closing = true;
                     self.clock.stop(Instant::now());
                 },
-                _=&mut shutdown,if !self.closing=>{
+                Some(())=stops.next(),if !forced_stop=>{
+                    if stopping {
+                        forced_stop = true;
+                        for turn in self.active.values() {
+                            turn.control.send_if_modified(|control| {
+                                if *control != Control::Run { return false; }
+                                *control = Control::Stop("Runner stopped".to_owned());
+                                true
+                            });
+                        }
+                    }
+                    stopping = true;
                     self.closing=true;
                     self.jobs.close(true);
                     self.clock.stop(Instant::now());
@@ -984,6 +999,17 @@ pub async fn run_with_faults(
     shutdown: impl Future<Output = ()>,
     faults: crate::faults::Faults,
 ) -> Result<()> {
+    run_with_stops(config, once, futures_util::stream::once(shutdown), faults).await
+}
+
+/// A first stop drains active work. A second interrupts each running turn
+/// while leaving the provider's final read and durable settlement intact.
+pub async fn run_with_stops(
+    config: Config,
+    once: bool,
+    stops: impl Stream<Item = ()>,
+    faults: crate::faults::Faults,
+) -> Result<()> {
     let engine = Engine::new(&config)?;
     let _lock = engine.store.acquire()?;
     let _flight = crate::state::flight::start(&engine.store);
@@ -1033,7 +1059,7 @@ pub async fn run_with_faults(
         refresh_due: false,
         assignments: json!([]),
     };
-    let result = runner.drive(once, shutdown).await;
+    let result = runner.drive(once, stops).await;
     runner.report_shutdown.send_replace(true);
     runner.side.stop().await;
     runner.faults.report(&runner.engine.hub).await;

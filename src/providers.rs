@@ -100,6 +100,8 @@ struct Turn {
     interrupt: Option<String>,
     seen: HashSet<String>,
     recorded_inputs: HashSet<String>,
+    steering: HashMap<u64, String>,
+    accepted_steers: Vec<String>,
     error: Option<Value>,
     claude: claude::Stream,
     acp: acp::Stream,
@@ -382,6 +384,10 @@ impl Adapter {
         self.runtime == Runtime::Codex
     }
 
+    pub(crate) fn accepted_steers(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.turn.accepted_steers)
+    }
+
     pub(crate) fn input_recorded(&self, message: &str) -> bool {
         self.turn.recorded_inputs.contains(message)
     }
@@ -396,6 +402,7 @@ impl Adapter {
                     "threadId":self.thread,"expectedTurnId":self.turn.id,"clientUserMessageId":message,
                     "input":[{"type":"text","text":text}]
                 }));
+                self.turn.steering.insert(self.next, message.to_owned());
             }
             Runtime::Claude => self.claude_input(text, true),
             Runtime::Antigravity if self.connected && self.acp_steers => self.acp_prompt(text),

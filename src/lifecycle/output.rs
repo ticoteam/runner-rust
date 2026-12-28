@@ -1,6 +1,6 @@
 //! Keep draining the same buffered pipe across turn boundaries. A pending
 //! read belongs to Lines, so cancelling the idle poll preserves a split line.
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     future::poll_fn,
@@ -8,15 +8,20 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, Lines, Split},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines, Sink, Split, sink},
     task::JoinHandle,
+    time::timeout,
 };
+
+const REPLY_WAIT: Duration = Duration::from_secs(5);
 
 enum Activity {
     Codex(HashSet<String>),
     Acp(HashSet<String>),
+    Claude,
     Quiet,
 }
 
@@ -24,7 +29,7 @@ impl Activity {
     fn busy(&self) -> bool {
         match self {
             Self::Codex(open) | Self::Acp(open) => !open.is_empty(),
-            Self::Quiet => false,
+            Self::Claude | Self::Quiet => false,
         }
     }
 
@@ -33,7 +38,7 @@ impl Activity {
         let relevant = match self {
             Self::Codex(_) => line.contains("item/started") || line.contains("item/completed"),
             Self::Acp(_) => line.contains("tool_call"),
-            Self::Quiet => return,
+            Self::Claude | Self::Quiet => return,
         };
         if !relevant && !line.contains('\\') {
             return;
@@ -41,6 +46,13 @@ impl Activity {
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        self.track_notification(&frame);
+    }
+
+    fn track_notification(&mut self, frame: &Value) {
+        if !frame["id"].is_null() {
+            return;
+        }
         match self {
             Self::Codex(open) => {
                 let starting = match frame["method"].as_str() {
@@ -97,6 +109,61 @@ impl Activity {
             _ => {}
         }
     }
+
+    fn parked(&mut self, line: &str) -> Action {
+        if matches!(self, Self::Quiet) {
+            return Action::Ignore;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            return Action::Ignore;
+        };
+        if matches!(self, Self::Claude) {
+            return match frame["type"].as_str() {
+                Some("assistant" | "stream_event" | "user" | "result") => Action::Retire,
+                _ => Action::Ignore,
+            };
+        }
+        let id = &frame["id"];
+        if id.is_null() {
+            self.track_notification(&frame);
+            return Action::Ignore;
+        }
+        let Some(method) = frame["method"].as_str() else {
+            return Action::Ignore;
+        };
+        if !id.is_string() && !id.is_number() {
+            return Action::Ignore;
+        }
+
+        // No attempt owns a parked child. Never send a grant or consult
+        // the active turn's adapter, even when the session ID matches.
+        let result = match (self, method) {
+            (Self::Acp(_), "session/request_permission") => {
+                json!({"outcome":{"outcome":"cancelled"}})
+            }
+            (Self::Acp(_), "elicitation/create" | "session/elicitation")
+            | (Self::Codex(_), "mcpServer/elicitation/request") => json!({"action":"cancel"}),
+            (Self::Codex(_), "item/permissions/requestApproval") => {
+                json!({"permissions":{},"scope":"turn"})
+            }
+            (
+                Self::Codex(_),
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+            ) => json!({"decision":"decline"}),
+            (Self::Codex(_), "item/tool/requestUserInput") => json!({"answers":{}}),
+            _ => {
+                return Action::Reply(json!({"jsonrpc":"2.0","id":id,
+                    "error":{"code":-32601,"message":"unsupported client request"}}));
+            }
+        };
+        Action::Reply(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+}
+
+enum Action {
+    Ignore,
+    Retire,
+    Reply(Value),
 }
 
 fn track(open: &mut HashSet<String>, id: &str, running: bool) {
@@ -128,17 +195,44 @@ impl<R: AsyncBufRead + Unpin> Records<R> {
     }
 }
 
-struct Pipe<R> {
+struct Pipe<R, W> {
     lines: Records<R>,
     activity: Activity,
+    input: Option<W>,
 }
 
-struct Idle<R> {
-    pipe: Arc<Mutex<Option<Pipe<R>>>>,
+enum Step<W> {
+    Read,
+    Stop,
+    Write(W, Value),
+}
+
+impl<R: AsyncBufRead + Unpin, W> Pipe<R, W> {
+    fn poll_idle(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Step<W>> {
+        let action = match std::task::ready!(self.lines.poll_record(cx)) {
+            Ok(Some(line)) => self.activity.parked(&line),
+            _ => Action::Retire,
+        };
+        Poll::Ready(match action {
+            Action::Ignore => Step::Read,
+            Action::Retire => {
+                self.input.take();
+                Step::Stop
+            }
+            Action::Reply(frame) => match self.input.take() {
+                Some(input) => Step::Write(input, frame),
+                None => Step::Stop,
+            },
+        })
+    }
+}
+
+struct Idle<R, W> {
+    pipe: Arc<Mutex<Option<Pipe<R, W>>>>,
     task: JoinHandle<()>,
 }
 
-impl<R> Drop for Idle<R> {
+impl<R, W> Drop for Idle<R, W> {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -146,41 +240,64 @@ impl<R> Drop for Idle<R> {
 
 /// Active turns have exclusive access, with no queue between the child and
 /// the adapter. Only a parked reader shares ownership with its next caller.
-pub struct SessionOutput<R> {
-    active: Option<Pipe<R>>,
-    idle: Option<Idle<R>>,
+pub struct SessionOutput<R, W = Sink> {
+    active: Option<Pipe<R, W>>,
+    idle: Option<Idle<R, W>>,
 }
 
 impl<R: AsyncBufRead + Unpin + Send + 'static> SessionOutput<R> {
     pub fn new(lines: Lines<R>, runtime: &str) -> Self {
+        Self::from_records(Records::Text(lines), runtime, sink())
+    }
+}
+
+impl<R, W> SessionOutput<R, W>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    pub fn with_input(reader: R, runtime: &str, input: W) -> Self {
+        let lines = if runtime == "pi" {
+            Records::Pi(reader.split(b'\n'))
+        } else {
+            Records::Text(reader.lines())
+        };
+        Self::from_records(lines, runtime, input)
+    }
+
+    fn from_records(lines: Records<R>, runtime: &str, input: W) -> Self {
         let activity = match runtime {
             "codex" => Activity::Codex(HashSet::new()),
             "antigravity" | "agy" => Activity::Acp(HashSet::new()),
+            "claude" | "claude-code" => Activity::Claude,
             _ => Activity::Quiet,
         };
         Self {
             active: Some(Pipe {
-                lines: Records::Text(lines),
+                lines,
                 activity,
+                input: Some(input),
             }),
             idle: None,
         }
     }
 
-    pub(crate) fn pi(reader: R) -> Self {
-        Self {
-            active: Some(Pipe {
-                lines: Records::Pi(reader.split(b'\n')),
-                activity: Activity::Quiet,
-            }),
-            idle: None,
+    pub fn input(&mut self) -> Option<&mut W> {
+        self.active.as_mut()?.input.as_mut()
+    }
+
+    pub fn close_input(&mut self) {
+        self.resume();
+        if let Some(pipe) = &mut self.active {
+            pipe.input.take();
         }
     }
 
     pub fn open(&self) -> bool {
-        self.idle
-            .as_ref()
-            .is_none_or(|idle| !idle.task.is_finished())
+        match &self.idle {
+            Some(idle) => !idle.task.is_finished(),
+            None => self.active.as_ref().is_some_and(|p| p.input.is_some()),
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -216,23 +333,32 @@ impl<R: AsyncBufRead + Unpin + Send + 'static> SessionOutput<R> {
             loop {
                 // Hold the lock for a single nonblocking poll. It is never
                 // held while awaiting a newline, a wakeup or the next turn.
-                let more = poll_fn(|cx| {
+                let step = poll_fn(|cx| {
                     let mut slot = reader.lock().unwrap();
-                    let Some(input) = slot.as_mut() else {
-                        return Poll::Ready(false);
-                    };
-                    match input.lines.poll_record(cx) {
-                        Poll::Ready(Ok(Some(line))) => {
-                            input.activity.observe(&line);
-                            Poll::Ready(true)
-                        }
-                        Poll::Ready(_) => Poll::Ready(false),
-                        Poll::Pending => Poll::Pending,
+                    match slot.as_mut() {
+                        Some(pipe) => pipe.poll_idle(cx),
+                        None => Poll::Ready(Step::Stop),
                     }
                 })
                 .await;
-                if !more {
-                    break;
+                match step {
+                    Step::Read => {}
+                    Step::Stop => break,
+                    Step::Write(mut input, frame) => {
+                        // Taking the writer marks the pipe unfit for reuse until
+                        // the full line has been sent. Reclaim can interrupt a
+                        // blocked write without ever appending a new prompt.
+                        let line = format!("{frame}\n");
+                        let sent = timeout(REPLY_WAIT, input.write_all(line.as_bytes())).await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            break;
+                        }
+                        let mut slot = reader.lock().unwrap();
+                        let Some(pipe) = slot.as_mut() else {
+                            break;
+                        };
+                        pipe.input = Some(input);
+                    }
                 }
                 tokio::task::yield_now().await;
             }

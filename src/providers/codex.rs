@@ -201,6 +201,14 @@ impl Adapter {
         let Some(method) = self.pending.remove(&key) else {
             return;
         };
+        if method == "turn/steer"
+            && let Some(mid) = self.turn.steering.remove(&key)
+            && msg["error"].is_null()
+            && msg["result"].is_object()
+            && msg["result"]["turnId"].as_str() == self.turn.id.as_deref()
+        {
+            self.turn.accepted_steers.push(mid);
+        }
         if matches!(method, "thread/goal/set" | "thread/goal/clear")
             && self.turn.interrupt.is_some()
         {

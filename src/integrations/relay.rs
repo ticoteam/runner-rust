@@ -1,4 +1,4 @@
-use super::{Integrations, browser::Browser};
+use super::{Integrations, access::Access, browser::Browser};
 use crate::hub::segment;
 use anyhow::{Result, bail, ensure};
 use axum::body::Body;
@@ -345,7 +345,7 @@ impl Turn {
                 payload["call_voice"].take()
             }
             "/chat/completions" if options.gateway => {
-                return self.stream("chat/completions", body, false).await;
+                return self.stream("chat/completions", body, false, None).await;
             }
             "/v1/messages" | "/v1/messages/count_tokens"
                 if options.model.as_deref() == Some("claude") =>
@@ -366,51 +366,67 @@ impl Turn {
                     "tool unavailable"
                 );
                 return self
-                    .stream(&format!("tool-proxy/{tool}"), body, false)
+                    .stream(&format!("tool-proxy/{tool}"), body, false, None)
                     .await;
             }
         };
         Ok(Json(result).into_response())
     }
 
-    async fn stream(&self, path: &str, body: Value, beta: bool) -> Result<Response> {
+    async fn stream(
+        &self,
+        path: &str,
+        body: Value,
+        beta: bool,
+        mut access: Option<Access>,
+    ) -> Result<Response> {
         ensure!(!self.stopped.load(Ordering::Acquire), "closed");
         let key = format!("relay:{}:{}", self.id, Uuid::new_v4());
         let mut request = self.integrations.0.hub.request(path, Some((&body, &key)))?;
         if beta {
             request = request.query(&[("beta", "true")]);
         }
-        let response = request.timeout(STREAM_TIMEOUT).send().await?;
+        let send = async { Ok(request.timeout(STREAM_TIMEOUT).send().await?) };
+        let response = match access.as_mut() {
+            Some(permit) => permit.during(send).await?,
+            None => send.await?,
+        };
         ensure!(!response.status().is_redirection(), "redirect refused");
         let mut builder = Response::builder().status(response.status());
         if let Some(content_type) = response.headers().get("content-type") {
             builder = builder.header("content-type", content_type);
         }
-        Ok(builder.body(Body::from_stream(response.bytes_stream()))?)
+        let body = if let Some(permit) = access {
+            Body::from_stream(futures_util::stream::try_unfold(
+                (response, permit),
+                |(mut response, mut permit)| async move {
+                    let chunk = permit.during(async { Ok(response.chunk().await?) }).await?;
+                    Ok::<_, anyhow::Error>(chunk.map(|data| (data, (response, permit))))
+                },
+            ))
+        } else {
+            Body::from_stream(response.bytes_stream())
+        };
+        Ok(builder.body(body)?)
     }
 
     async fn model(&self, path: &str, body: Value, beta: bool) -> Result<Response> {
-        ensure!(
-            self.integrations.0.state.lock().unwrap().model != Some(false),
-            "model exit disabled"
-        );
-        let grant = self
-            .integrations
-            .0
-            .hub
-            .post(
+        let mut permit = self.integrations.model_access()?;
+        let grant = permit
+            .during(self.integrations.0.hub.post(
                 "runners/me/browser-exit/tunnels",
                 &json!({
                     "kind":"model","attempt_id":self.id,"generation":self.options.generation,
                 }),
                 "",
-            )
+            ))
             .await?;
         let tunnel = segment(grant["tunnel_id"].as_str().unwrap_or_default())?;
         self.stream(
             &format!("runners/me/browser-exit/tunnels/{tunnel}{path}"),
             body,
             beta,
+            Some(permit),
         )
         .await
     }

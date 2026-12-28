@@ -1,6 +1,7 @@
 //! Optional integration fixtures. Only explicit synthetic assignments can start
 //! a turn relay. Every upstream request is addressed to the existing test hub.
 
+mod access;
 mod browser;
 mod files;
 mod hints;
@@ -34,9 +35,7 @@ struct State {
     screen: screen::Screen,
     managed_browser: browser::Managed,
     voice: BTreeMap<(String, String), Weak<Notify>>,
-    browser: Option<bool>,
-    model: Option<bool>,
-    bots: Option<Vec<String>>,
+    permissions: access::Permissions,
 }
 
 #[derive(Clone)]
@@ -56,9 +55,7 @@ impl Integrations {
 
     pub fn heartbeat(&self, heartbeat: &Heartbeat) {
         let mut state = self.0.state.lock().unwrap();
-        state.model = heartbeat.model_exit;
-        state.browser = heartbeat.browser_exit;
-        state.bots = heartbeat.browser_exit_bots.clone();
+        state.permissions.update(heartbeat);
     }
 
     pub async fn notice(&self, notice: &Notice) -> Result<()> {
