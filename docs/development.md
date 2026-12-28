@@ -269,3 +269,7 @@ At 14:45 UTC [ad14952](https://github.com/ticoteam/runner-rust/actions/runs/5231
 ### Negotiated hint timing, 2026-12-28 UTC
 
 Tracing the accepted body showed that the supervisor received voice and relay hints without feeding acceptance into the polling clocks. Connected both intervals to the accepted list, release, stream activity and disconnect. The paused-time loopback case refuses only the relay name and compares the config reads of two supervisors. A separate test exercises the shorter voice quiet interval, both backstops, stream loss, release change and the listener wake after a refusal. Timing evidence pending.
+
+### New workload cohort after negotiated admission, 2026-12-28 UTC
+
+Both [ARM jobs at ad14952](https://github.com/ticoteam/runner-rust/actions/runs/52317677544) passed. The 14:47 UTC workload cohort uses the Rust source of ec734dd with measurement-only edits. The synthetic hub now answers the config handshake. The mixed admission barrier holds every start acknowledgement, including cold Claude requests which have no child until acceptance. The probe asserts the allocation bit, the exact number of deferred starts and all completions. The 1, 10 and 30 mixed runs expect 1, 7 and 22 children at that point. Earlier mixed snapshots counted all turns as children. Only the PIDs present at the snapshot are checked individually after exit. The separate native and independent Python Pi cases still require all children, including the post-prompt held samples. No frozen results changed.

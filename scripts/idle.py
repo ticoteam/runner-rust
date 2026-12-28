@@ -37,6 +37,9 @@ class Idle(BaseHTTPRequestHandler):
         if self.path.split("?")[0] == "/api/v2/runners/desired":
             self.server.record["desired"] += 1
             return self.reply(b'{"version":"0.5.4","features":{}}')
+        if self.path == "/api/v2/config":
+            self.server.record["configs"] = self.server.record.get("configs", 0) + 1
+            return self.reply(b'{"computer_logins_v1":false}')
         if self.path == "/api/v2/runners/assignments":
             self.server.record["assignments"] += 1
             return self.reply(b"[]")

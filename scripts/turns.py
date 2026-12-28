@@ -41,6 +41,7 @@ class Turns(Hub):
         self.done = threading.Event()
         self.all_ready = threading.Barrier(count, action=self.snapshot, timeout=8)
         self.starts = set()
+        self.deferred = set()
         self.completions = set()
         self.events = {}
         self.owner = None
@@ -50,8 +51,8 @@ class Turns(Hub):
         super().__init__(("127.0.0.1", 0), Handler)
 
     def snapshot(self):
-        # Every fake provider has opened its pipes. None has received its
-        # first prompt yet. Only read the runner and its own direct children.
+        # All /started requests are pending, before any prompt. Cold Claude
+        # workers allocate only after acceptance. Count those separately.
         children = set()
         for thread in Path(f"/proc/{self.owner}/task").iterdir():
             try:
@@ -64,6 +65,8 @@ class Turns(Hub):
                 Path(f"/proc/{pid}/exe").resolve() == Path("/usr/bin/python3").resolve()
                 for pid in children)
             assert self.record["python_processes"] == self.count
+        self.record.update(snapshot_point="before_started_ack", deferred_claude=len(self.deferred))
+        assert len(children) + len(self.deferred) == self.count
         sizes = [rss(pid) for pid in children]
         self.record.update(children=len(children), child_rss_sum_kib=sum(sizes),
                            runner_rss_kib=rss(self.owner))
@@ -118,6 +121,12 @@ class Turns(Hub):
                 return {"reserved": True}
             if op == "started":
                 assert body["thread_id"] and key not in self.starts
+                cold_claude = self.record["mix"] == "mixed" and int(key[3:]) % 4 == 1
+                if cold_claude:
+                    assert "harness_allocated" not in body
+                    self.deferred.add(key)
+                else:
+                    assert body["harness_allocated"] is True
                 self.starts.add(key)
             elif op == "inputs":
                 if len(self.prompted) == self.count and key not in self.acked:
@@ -212,7 +221,8 @@ def measure(count, mix):
             row["scripts_left"] = len(list(Path(root, "runner-state", "work").glob("*/fixture-pi-*.py")))
         row["verified"] = (row["remaining"] == row["scripts_left"] == 0 and not row["timed_out"] and row["exit_code"] == row["errors"] == 0
                            and (not mix.endswith("-held") or (row["releases"] == count and "snapshot_ms" in row))
-                           and row["completions"] == row["starts"] == row.get("children") == count)
+                           and row["completions"] == row["starts"] == count
+                           and row.get("children", -1) + row.get("deferred_claude", 0) == count)
     except Exception as error:
         row["error"] = type(error).__name__
     harness = resource.getrusage(resource.RUSAGE_SELF)
