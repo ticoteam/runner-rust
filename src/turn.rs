@@ -1714,7 +1714,8 @@ impl Engine {
             // The hub can hand over a follow-up while the last provider
             // frame is arriving. Finish that read before closing this turn.
             if !worker.adapter.active()
-                && let Some(answer) = inputs.next().await
+                && !inputs.is_empty()
+                && let Some(answer) = inputs::settle(inputs.next(), control).await
             {
                 let answer: Result<Value> = answer;
                 match answer {

@@ -1,5 +1,5 @@
 //! Sequence a batch of human follow-ups without blocking provider output.
-use super::{Adapter, Engine, Report, Stream, Worker, shared};
+use super::{Adapter, Control, Engine, Report, Stream, Worker, shared};
 use crate::hub::segment;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -11,6 +11,20 @@ impl Engine {
         self.hub
             .post(&format!("attempts/{id}/inputs"), &serde_json::json!({}), "")
             .await
+    }
+}
+
+// A stop can coincide with a human message already handed to us. A drain
+// deadline, on the other hand, bounds shutdown even when the hub is silent.
+// Poll the response first to retain any ready message at the cut.
+pub(super) async fn settle<T>(
+    read: impl Future<Output = Option<T>>,
+    control: &mut tokio::sync::watch::Receiver<Control>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer = read => answer,
+        _ = control.wait_for(|state| matches!(state, Control::Drain { .. } | Control::Lost)) => None,
     }
 }
 
@@ -169,6 +183,23 @@ impl Cadence {
 mod tests {
     use super::*;
     use tokio::{sync::Notify, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_input_wins_at_the_cap_but_a_hung_request_cannot_delay_it() {
+        use std::future::{pending, ready};
+        use tokio::sync::watch;
+        let (send, mut control) = watch::channel(Control::Run);
+        let cap = Control::Drain { safe: false };
+        let start = Instant::now();
+        let signal = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            send.send(cap).unwrap();
+        };
+        let (result, ()) = tokio::join!(settle(pending::<Option<u32>>(), &mut control), signal);
+        assert_eq!(result, None);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert_eq!(settle(ready(Some(7)), &mut control).await, Some(7));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn notices_coalesce_but_failures_and_disconnects_retry_next_step() {

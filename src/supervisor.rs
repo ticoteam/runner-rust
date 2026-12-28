@@ -1022,6 +1022,7 @@ pub async fn run_with_stops(
     let services = Services::new(&engine.store.0, engine.hub.clone())?.background_watchers();
     let side = SideJobs::new(&engine.store.0)?;
     let update = Policy::new(&config)?;
+    let clock = Clock::new(config.integrations["follow"]["drain_timeout_seconds"].as_u64());
     let mut runner = Supervisor {
         faults,
         limit: config.capacity,
@@ -1049,7 +1050,7 @@ pub async fn run_with_stops(
         report_compute: false,
         disk: None,
         disk_details: false,
-        clock: Clock::default(),
+        clock,
         start: Instant::now(),
         claims: placement::Claims::default(),
         closing: false,

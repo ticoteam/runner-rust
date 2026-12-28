@@ -59,6 +59,9 @@ pub fn choices(config: &Value) -> Vec<Value> {
         if name == "codex" && row["synthetic_case"] == "busy-after" {
             next["synthetic_case"] = json!("busy-after");
         }
+        if matches!(name, "claude" | "claude-code") && row["synthetic_case"] == "drain-wait" {
+            next["synthetic_case"] = json!("drain-wait");
+        }
         if key == "tico-gateway" && string(&config["gateway_fallback"]).starts_with("tico-") {
             next["model"] = config["gateway_fallback"].clone();
         }

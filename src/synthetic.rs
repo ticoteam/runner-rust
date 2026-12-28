@@ -14,6 +14,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(30));
         return Ok(());
     }
+    let mut drain_observer = None;
     let mut thread = Uuid::new_v4().to_string();
     if matches!(runtime, "claude" | "claude-code") && case == "plan-resume" {
         // The adapter puts its own session last, after any parent fork ID.
@@ -430,6 +431,28 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ("claude" | "claude-code", "user") => {
                 send(frame.clone())?;
                 send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                if case == "drain-wait"
+                    && !frame["message"]["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.trim_end().ends_with("Seed prior session"))
+                {
+                    let home = std::env::current_dir()?;
+                    anyhow::ensure!(
+                        home.parent()
+                            .is_some_and(|dir| dir.ends_with("runner-state/work"))
+                            && home
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|v| Uuid::parse_str(v).is_ok())
+                    );
+                    drain_observer =
+                        Some(std::fs::File::create_new(home.join(".drain-interrupt"))?);
+                    send(
+                        json!({"type":"assistant","message":{"id":"draft","role":"assistant",
+                        "content":[{"type":"text","text":"Unfinished report"}]}}),
+                    )?;
+                    continue;
+                }
                 if matches!(
                     case,
                     "progress-only" | "early-tool" | "nested-tool" | "after-tool"
@@ -505,6 +528,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 )?;
             }
             ("claude" | "claude-code", "control_request") => {
+                if let Some(mut observer) = drain_observer.take() {
+                    anyhow::ensure!(frame["request"]["subtype"] == "interrupt");
+                    let received =
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                    writeln!(observer, "{}", received.as_micros())?;
+                }
                 send(
                     json!({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":{}}}),
                 )?;

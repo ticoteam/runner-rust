@@ -42,13 +42,13 @@ impl Gate {
         if *state == Progress::Returning {
             return Wake::Idle;
         }
-        let update = clock.updating.map(|start| {
-            start
-                + Duration::from_secs(if *state == Progress::CannotResume {
-                    1200
-                } else {
-                    300
-                })
+        let update = clock.updating.and_then(|start| {
+            let default = if *state == Progress::CannotResume {
+                1200
+            } else {
+                300
+            };
+            start.checked_add(Duration::from_secs(clock.update_seconds.unwrap_or(default)))
         });
         let stop = clock.stopping.map(|start| start + Duration::from_secs(300));
         let burst = clock.burst.map(|b| b.cutoff);
@@ -80,9 +80,17 @@ struct Expiry {
 pub(crate) struct Clock {
     burst: Option<Expiry>,
     updating: Option<Instant>,
+    update_seconds: Option<u64>,
     stopping: Option<Instant>,
 }
 impl Clock {
+    pub fn new(update_seconds: Option<u64>) -> Self {
+        Self {
+            update_seconds,
+            ..Default::default()
+        }
+    }
+
     pub fn confirm(&mut self, sent: Instant, grant: Burst) {
         let mut cutoff = sent
             .checked_add(Duration::from_secs(grant.run_seconds))
@@ -126,6 +134,27 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_override_covers_both_session_types_and_leaves_stop_independent() {
+        let now = Instant::now();
+        for resumable in [true, false] {
+            let mut clock = Clock::new(Some(1));
+            clock.stop(now);
+            clock.update(now);
+            let gate = Gate::default();
+            assert!(gate.begin(resumable));
+            let due = now + Duration::from_secs(1);
+            assert_eq!(gate.poll(&clock, now), Wake::At(due));
+            clock.cancel_update();
+            assert_eq!(
+                gate.poll(&clock, now),
+                Wake::At(now + Duration::from_secs(300))
+            );
+            clock.update(now);
+            assert_eq!(gate.poll(&clock, due), Wake::Return { safe: resumable });
+        }
+    }
+
     #[test]
     fn stale_shorter_and_duplicate_grants_do_not_move_the_deadline() {
         let now = Instant::now();

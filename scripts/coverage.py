@@ -1389,6 +1389,24 @@ relate("gittests", publication_cases, "dirty_catch_up_names_staged_paths_and_kee
        "a_catch_up_held_by_staged_changes_names_them_and_merges_nothing")
 
 
+managed_cap = "only_a_saved_primary_can_yield_while_inputs_are_unanswered"
+supplement("execute/tests", "tests/drain_pending", managed_cap,
+           "drain_caps_a_midturn_worker_and_keeps_its_session_for_the_queued_continuation",
+           "drain_cap_holds_a_stateless_chat_for_review_since_it_keeps_no_session")
+relate("execute/tests", "tests/drain_pending", managed_cap,
+       "drain_cap_holds_a_fallback_turn_for_review_since_its_side_session_is_never_kept",
+       "drain_cap_holds_a_run_beside_the_saved_session_for_review_since_its_thread_is_not_kept")
+relate("drain", "src/drain", "update_override_covers_both_session_types_and_leaves_stop_independent",
+       "a_computers_own_limit_covers_every_running_turn",
+       "a_container_stop_has_its_own_five_minutes_whatever_drain_timeout_says")
+relate("drain", "src/drain", "independent_stop_survives_update_failure_and_refused_starts",
+       "a_container_stop_keeps_its_deadline_whatever_an_update_does",
+       "start_boundary_and_deadline_survive_repeat_drain_and_update_failure",
+       "an_update_stops_a_running_turn_after_five_minutes_and_one_it_cannot_resume_after_twenty")
+relate("drain", "src/drain", "stale_shorter_and_duplicate_grants_do_not_move_the_deadline",
+       "burst_deadline_survives_a_lost_stale_or_shorter_reply")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
