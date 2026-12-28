@@ -1,0 +1,1463 @@
+{
+  "run": 52395477643,
+  "CONTROL": [
+    {
+      "phase": "exit_control",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 7,
+      "wall_s": 0.013206755,
+      "user_s": 0.009189,
+      "system_s": 0.0030629999999999998,
+      "cpu_cores": 0.9277070711162582,
+      "maxrss_kib": 12948,
+      "in_blocks": 0,
+      "out_blocks": 0,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "exit_control",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 7,
+      "wall_s": 0.014149517,
+      "user_s": 0.010192,
+      "system_s": 0.003057,
+      "cpu_cores": 0.9363570502088516,
+      "maxrss_kib": 12864,
+      "in_blocks": 0,
+      "out_blocks": 0,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "exit_control",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 7,
+      "wall_s": 0.013361836,
+      "user_s": 0.012258999999999999,
+      "system_s": 0.0,
+      "cpu_cores": 0.9174637377677738,
+      "maxrss_kib": 13012,
+      "in_blocks": 0,
+      "out_blocks": 0,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "exit_control",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 7,
+      "wall_s": 0.015167069,
+      "user_s": 0.010251,
+      "system_s": 0.0040999999999999995,
+      "cpu_cores": 0.9461946800663991,
+      "maxrss_kib": 12864,
+      "in_blocks": 0,
+      "out_blocks": 0,
+      "voluntary": 1,
+      "involuntary": 2
+    },
+    {
+      "phase": "exit_control",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 7,
+      "wall_s": 0.021618854,
+      "user_s": 0.015217999999999999,
+      "system_s": 0.002029,
+      "cpu_cores": 0.7977758673054547,
+      "maxrss_kib": 12956,
+      "in_blocks": 0,
+      "out_blocks": 0,
+      "voluntary": 1,
+      "involuntary": 0
+    }
+  ],
+  "RESOURCE": [
+    {
+      "phase": "cold.compiler_init.rustc",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 3.685929826,
+      "user_s": 0.008074,
+      "system_s": 0.02725,
+      "cpu_cores": 0.009583470567136076,
+      "maxrss_kib": 27040,
+      "in_blocks": 83800,
+      "out_blocks": 8,
+      "voluntary": 439,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.compiler_init.cargo",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 1.228889514,
+      "user_s": 0.006233,
+      "system_s": 0.008310999999999999,
+      "cpu_cores": 0.011835075354056604,
+      "maxrss_kib": 14920,
+      "in_blocks": 22488,
+      "out_blocks": 8,
+      "voluntary": 125,
+      "involuntary": 1
+    },
+    {
+      "phase": "cold.fetch",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 1.89596729,
+      "user_s": 0.52088,
+      "system_s": 0.314638,
+      "cpu_cores": 0.4406816533211393,
+      "maxrss_kib": 168600,
+      "in_blocks": 27512,
+      "out_blocks": 325776,
+      "voluntary": 1232,
+      "involuntary": 15
+    },
+    {
+      "phase": "cold.build_debug",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 57.783872125,
+      "user_s": 118.387897,
+      "system_s": 11.898128,
+      "cpu_cores": 2.254712607666044,
+      "maxrss_kib": 1909620,
+      "in_blocks": 758928,
+      "out_blocks": 3699208,
+      "voluntary": 23231,
+      "involuntary": 18758
+    },
+    {
+      "phase": "cold.build_release",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 139.904772322,
+      "user_s": 422.23825,
+      "system_s": 14.325618,
+      "cpu_cores": 3.120435856149493,
+      "maxrss_kib": 1559688,
+      "in_blocks": 35568,
+      "out_blocks": 1570208,
+      "voluntary": 17674,
+      "involuntary": 60137
+    },
+    {
+      "phase": "cold.noop_release",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.094389046,
+      "user_s": 0.059906999999999995,
+      "system_s": 0.035944,
+      "cpu_cores": 1.0154885981155057,
+      "maxrss_kib": 61604,
+      "in_blocks": 0,
+      "out_blocks": 448,
+      "voluntary": 194,
+      "involuntary": 8
+    },
+    {
+      "phase": "cold.verify_original.debug",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.002298105,
+      "user_s": 0.0,
+      "system_s": 0.002189,
+      "cpu_cores": 0.952523927322729,
+      "maxrss_kib": 15956,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.verify_original.release",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.001195422,
+      "user_s": 0.0,
+      "system_s": 0.001096,
+      "cpu_cores": 0.9168310437652979,
+      "maxrss_kib": 15956,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.check",
+      "round": 5,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 101,
+      "wall_s": 22.287339854,
+      "user_s": 59.942993,
+      "system_s": 7.685155,
+      "cpu_cores": 3.0343750507247056,
+      "maxrss_kib": 1204256,
+      "in_blocks": 6136,
+      "out_blocks": 243800,
+      "voluntary": 3852,
+      "involuntary": 8996
+    },
+    {
+      "phase": "cold.compiler_init.rustc",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 1.450545202,
+      "user_s": 0.0022689999999999997,
+      "system_s": 0.020422,
+      "cpu_cores": 0.01564308369619494,
+      "maxrss_kib": 27328,
+      "in_blocks": 84032,
+      "out_blocks": 8,
+      "voluntary": 432,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.compiler_init.cargo",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.592474468,
+      "user_s": 0.004415,
+      "system_s": 0.007064,
+      "cpu_cores": 0.019374674555596206,
+      "maxrss_kib": 14936,
+      "in_blocks": 22736,
+      "out_blocks": 8,
+      "voluntary": 132,
+      "involuntary": 2
+    },
+    {
+      "phase": "cold.fetch",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 2.222151701,
+      "user_s": 0.578324,
+      "system_s": 0.41440299999999997,
+      "cpu_cores": 0.446741327134983,
+      "maxrss_kib": 173528,
+      "in_blocks": 27040,
+      "out_blocks": 325776,
+      "voluntary": 1730,
+      "involuntary": 4
+    },
+    {
+      "phase": "cold.build_debug",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 55.261598253,
+      "user_s": 125.60291,
+      "system_s": 13.900411,
+      "cpu_cores": 2.5244170528930865,
+      "maxrss_kib": 1888960,
+      "in_blocks": 759600,
+      "out_blocks": 3699216,
+      "voluntary": 22639,
+      "involuntary": 23645
+    },
+    {
+      "phase": "cold.build_release",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 150.760907459,
+      "user_s": 460.500128,
+      "system_s": 16.128167,
+      "cpu_cores": 3.1614846516469854,
+      "maxrss_kib": 1559064,
+      "in_blocks": 29952,
+      "out_blocks": 1570096,
+      "voluntary": 17256,
+      "involuntary": 67134
+    },
+    {
+      "phase": "cold.noop_release",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.095680618,
+      "user_s": 0.058997999999999995,
+      "system_s": 0.037637,
+      "cpu_cores": 1.0099746638342157,
+      "maxrss_kib": 61632,
+      "in_blocks": 0,
+      "out_blocks": 448,
+      "voluntary": 199,
+      "involuntary": 2
+    },
+    {
+      "phase": "cold.verify_original.debug",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.002219873,
+      "user_s": 0.001071,
+      "system_s": 0.001071,
+      "cpu_cores": 0.9649200652469758,
+      "maxrss_kib": 15956,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.verify_original.release",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.001141286,
+      "user_s": 0.0,
+      "system_s": 0.001053,
+      "cpu_cores": 0.9226434040196759,
+      "maxrss_kib": 15956,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.check",
+      "round": 3,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 101,
+      "wall_s": 23.042389779,
+      "user_s": 61.800419,
+      "system_s": 8.165766,
+      "cpu_cores": 3.0364118336269375,
+      "maxrss_kib": 1223548,
+      "in_blocks": 6320,
+      "out_blocks": 243704,
+      "voluntary": 3598,
+      "involuntary": 10042
+    },
+    {
+      "phase": "cold.compiler_init.rustc",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 3.305606842,
+      "user_s": 0.006876999999999999,
+      "system_s": 0.026135,
+      "cpu_cores": 0.009986668583982802,
+      "maxrss_kib": 26912,
+      "in_blocks": 83800,
+      "out_blocks": 8,
+      "voluntary": 435,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.compiler_init.cargo",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 1.082804553,
+      "user_s": 0.0058119999999999995,
+      "system_s": 0.007749,
+      "cpu_cores": 0.01252395915996855,
+      "maxrss_kib": 14928,
+      "in_blocks": 22488,
+      "out_blocks": 8,
+      "voluntary": 125,
+      "involuntary": 1
+    },
+    {
+      "phase": "cold.fetch",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 2.034714808,
+      "user_s": 0.51433,
+      "system_s": 0.326289,
+      "cpu_cores": 0.41313848834976385,
+      "maxrss_kib": 171736,
+      "in_blocks": 27512,
+      "out_blocks": 325776,
+      "voluntary": 1229,
+      "involuntary": 6
+    },
+    {
+      "phase": "cold.build_debug",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 57.30585673,
+      "user_s": 113.380884,
+      "system_s": 11.521361,
+      "cpu_cores": 2.1795720739065896,
+      "maxrss_kib": 1885912,
+      "in_blocks": 758712,
+      "out_blocks": 3699208,
+      "voluntary": 22973,
+      "involuntary": 18955
+    },
+    {
+      "phase": "cold.build_release",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 140.140961649,
+      "user_s": 422.903818,
+      "system_s": 13.799164,
+      "cpu_cores": 3.1161694401225497,
+      "maxrss_kib": 1562484,
+      "in_blocks": 30008,
+      "out_blocks": 1570264,
+      "voluntary": 17645,
+      "involuntary": 63294
+    },
+    {
+      "phase": "cold.noop_release",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.095184786,
+      "user_s": 0.058935999999999995,
+      "system_s": 0.037597,
+      "cpu_cores": 1.0141641753546622,
+      "maxrss_kib": 61956,
+      "in_blocks": 0,
+      "out_blocks": 448,
+      "voluntary": 192,
+      "involuntary": 3
+    },
+    {
+      "phase": "cold.verify_original.debug",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.002408183,
+      "user_s": 0.001531,
+      "system_s": 0.000765,
+      "cpu_cores": 0.9534159156509285,
+      "maxrss_kib": 16072,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.verify_original.release",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.001226556,
+      "user_s": 0.0,
+      "system_s": 0.001156,
+      "cpu_cores": 0.9424763321038746,
+      "maxrss_kib": 16072,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.check",
+      "round": 2,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 101,
+      "wall_s": 22.391285796,
+      "user_s": 60.722108,
+      "system_s": 7.633303,
+      "cpu_cores": 3.0527684574599587,
+      "maxrss_kib": 1220972,
+      "in_blocks": 6424,
+      "out_blocks": 243656,
+      "voluntary": 3443,
+      "involuntary": 9340
+    },
+    {
+      "phase": "cold.compiler_init.rustc",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.12834423,
+      "user_s": 0.007810999999999999,
+      "system_s": 0.016599,
+      "cpu_cores": 0.19019164320826887,
+      "maxrss_kib": 26904,
+      "in_blocks": 84032,
+      "out_blocks": 8,
+      "voluntary": 432,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.compiler_init.cargo",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.132801073,
+      "user_s": 0.0064139999999999996,
+      "system_s": 0.0064139999999999996,
+      "cpu_cores": 0.09659560506713677,
+      "maxrss_kib": 15044,
+      "in_blocks": 22480,
+      "out_blocks": 8,
+      "voluntary": 127,
+      "involuntary": 3
+    },
+    {
+      "phase": "cold.fetch",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 1.946966306,
+      "user_s": 0.534193,
+      "system_s": 0.75405,
+      "cpu_cores": 0.6616668177718326,
+      "maxrss_kib": 169480,
+      "in_blocks": 27512,
+      "out_blocks": 325776,
+      "voluntary": 1563,
+      "involuntary": 43
+    },
+    {
+      "phase": "cold.build_debug",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 55.602092893,
+      "user_s": 129.073911,
+      "system_s": 18.502972,
+      "cpu_cores": 2.654160577804062,
+      "maxrss_kib": 1928268,
+      "in_blocks": 759416,
+      "out_blocks": 3698944,
+      "voluntary": 21899,
+      "involuntary": 24129
+    },
+    {
+      "phase": "cold.build_release",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 152.443854861,
+      "user_s": 441.911289,
+      "system_s": 22.081288,
+      "cpu_cores": 3.0436948568577824,
+      "maxrss_kib": 1561224,
+      "in_blocks": 35704,
+      "out_blocks": 1570144,
+      "voluntary": 17525,
+      "involuntary": 66834
+    },
+    {
+      "phase": "cold.noop_release",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.113855014,
+      "user_s": 0.070876,
+      "system_s": 0.043923,
+      "cpu_cores": 1.008291123656618,
+      "maxrss_kib": 61796,
+      "in_blocks": 0,
+      "out_blocks": 448,
+      "voluntary": 193,
+      "involuntary": 2
+    },
+    {
+      "phase": "cold.verify_original.debug",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.002893667,
+      "user_s": 0.0,
+      "system_s": 0.002766,
+      "cpu_cores": 0.9558805487984623,
+      "maxrss_kib": 16184,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 0,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.verify_original.release",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.001714762,
+      "user_s": 0.00162,
+      "system_s": 0.0,
+      "cpu_cores": 0.944737520425575,
+      "maxrss_kib": 16184,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.check",
+      "round": 4,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 101,
+      "wall_s": 26.818661757,
+      "user_s": 69.76075,
+      "system_s": 13.049181,
+      "cpu_cores": 3.087772676740128,
+      "maxrss_kib": 1225408,
+      "in_blocks": 6256,
+      "out_blocks": 244232,
+      "voluntary": 3776,
+      "involuntary": 12071
+    },
+    {
+      "phase": "cold.compiler_init.rustc",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.177179467,
+      "user_s": 0.003698,
+      "system_s": 0.029588,
+      "cpu_cores": 0.18786601271353862,
+      "maxrss_kib": 26976,
+      "in_blocks": 84032,
+      "out_blocks": 8,
+      "voluntary": 425,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.compiler_init.cargo",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.465594426,
+      "user_s": 0.0036249999999999998,
+      "system_s": 0.015708,
+      "cpu_cores": 0.04152326342497923,
+      "maxrss_kib": 14900,
+      "in_blocks": 22480,
+      "out_blocks": 8,
+      "voluntary": 128,
+      "involuntary": 1
+    },
+    {
+      "phase": "cold.fetch",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 2.257325593,
+      "user_s": 0.642425,
+      "system_s": 0.865277,
+      "cpu_cores": 0.6679151668130668,
+      "maxrss_kib": 177132,
+      "in_blocks": 27056,
+      "out_blocks": 325776,
+      "voluntary": 893,
+      "involuntary": 34
+    },
+    {
+      "phase": "cold.build_debug",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 67.189140057,
+      "user_s": 160.765098,
+      "system_s": 22.279258,
+      "cpu_cores": 2.7243146116279218,
+      "maxrss_kib": 1906056,
+      "in_blocks": 759264,
+      "out_blocks": 3699024,
+      "voluntary": 23116,
+      "involuntary": 27476
+    },
+    {
+      "phase": "cold.build_release",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 180.697473234,
+      "user_s": 538.888499,
+      "system_s": 24.845616,
+      "cpu_cores": 3.119767559062513,
+      "maxrss_kib": 1555164,
+      "in_blocks": 35336,
+      "out_blocks": 1570024,
+      "voluntary": 17646,
+      "involuntary": 79690
+    },
+    {
+      "phase": "cold.noop_release",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.132997708,
+      "user_s": 0.074685,
+      "system_s": 0.059545999999999995,
+      "cpu_cores": 1.0092730319833783,
+      "maxrss_kib": 61740,
+      "in_blocks": 0,
+      "out_blocks": 448,
+      "voluntary": 199,
+      "involuntary": 1
+    },
+    {
+      "phase": "cold.verify_original.debug",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.003047629,
+      "user_s": 0.0,
+      "system_s": 0.002936,
+      "cpu_cores": 0.9633718539887892,
+      "maxrss_kib": 15924,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.verify_original.release",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 0,
+      "wall_s": 0.001737996,
+      "user_s": 0.0,
+      "system_s": 0.001642,
+      "cpu_cores": 0.9447662710385986,
+      "maxrss_kib": 15924,
+      "in_blocks": 0,
+      "out_blocks": 8,
+      "voluntary": 1,
+      "involuntary": 0
+    },
+    {
+      "phase": "cold.check",
+      "round": 1,
+      "run": "52395477643",
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "job": "pair",
+      "exit_code": 101,
+      "wall_s": 30.761369874,
+      "user_s": 79.987644,
+      "system_s": 14.121488,
+      "cpu_cores": 3.0593283844469665,
+      "maxrss_kib": 1219660,
+      "in_blocks": 6208,
+      "out_blocks": 243512,
+      "voluntary": 3558,
+      "involuntary": 13055
+    }
+  ],
+  "MEASURE": [
+    {
+      "round": 5,
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "instrumentation": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "attempt": 1,
+      "arch": "x86_64",
+      "cores": 4,
+      "memory_kib": 16078396,
+      "image": "20261129.29.1",
+      "free_bytes": 94499676160,
+      "flags": {
+        "build": [
+          "--frozen"
+        ],
+        "optimized": [
+          "--frozen",
+          "--release"
+        ],
+        "check": [
+          "--frozen",
+          "--all-targets"
+        ],
+        "test": [
+          "--frozen",
+          "--all-targets",
+          "--no-fail-fast"
+        ],
+        "initial_debug": [
+          "--frozen",
+          "--message-format=json"
+        ],
+        "initial_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ],
+        "noop_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ]
+      },
+      "rows": [
+        {
+          "cache": "cold",
+          "started": "2026-12-28T22:05:51.637+00:00",
+          "seconds": {
+            "compiler_init": 4.915361,
+            "fetch": 1.896216,
+            "build_debug": 57.785645,
+            "build_release": 139.906377,
+            "noop_release": 0.095946,
+            "verify_original": 0.003848,
+            "check": 22.287876
+          },
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "artifacts": {
+            "debug": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "release": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "noop_release": {
+              "total": 200,
+              "rebuilt": 0
+            }
+          },
+          "debug_bytes": 227214000,
+          "release_bytes": 28607888,
+          "failed": "check",
+          "error": "CalledProcessError",
+          "exit_code": 101,
+          "ended": "2026-12-28T22:09:38.529+00:00"
+        }
+      ],
+      "series": "candidate"
+    },
+    {
+      "round": 3,
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "instrumentation": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "attempt": 1,
+      "arch": "x86_64",
+      "cores": 4,
+      "memory_kib": 16366488,
+      "image": "20261129.29.1",
+      "free_bytes": 91060080640,
+      "flags": {
+        "build": [
+          "--frozen"
+        ],
+        "optimized": [
+          "--frozen",
+          "--release"
+        ],
+        "check": [
+          "--frozen",
+          "--all-targets"
+        ],
+        "test": [
+          "--frozen",
+          "--all-targets",
+          "--no-fail-fast"
+        ],
+        "initial_debug": [
+          "--frozen",
+          "--message-format=json"
+        ],
+        "initial_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ],
+        "noop_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ]
+      },
+      "rows": [
+        {
+          "cache": "cold",
+          "started": "2026-12-28T22:05:49.349+00:00",
+          "seconds": {
+            "compiler_init": 2.043629,
+            "fetch": 2.22243,
+            "build_debug": 55.263692,
+            "build_release": 150.762952,
+            "noop_release": 0.097189,
+            "verify_original": 0.003745,
+            "check": 23.042609
+          },
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "artifacts": {
+            "debug": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "release": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "noop_release": {
+              "total": 200,
+              "rebuilt": 0
+            }
+          },
+          "debug_bytes": 227214000,
+          "release_bytes": 28611576,
+          "failed": "check",
+          "error": "CalledProcessError",
+          "exit_code": 101,
+          "ended": "2026-12-28T22:09:42.786+00:00"
+        }
+      ],
+      "series": "candidate"
+    },
+    {
+      "round": 2,
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "instrumentation": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "attempt": 1,
+      "arch": "x86_64",
+      "cores": 4,
+      "memory_kib": 16078396,
+      "image": "20261129.29.1",
+      "free_bytes": 94499676160,
+      "flags": {
+        "build": [
+          "--frozen"
+        ],
+        "optimized": [
+          "--frozen",
+          "--release"
+        ],
+        "check": [
+          "--frozen",
+          "--all-targets"
+        ],
+        "test": [
+          "--frozen",
+          "--all-targets",
+          "--no-fail-fast"
+        ],
+        "initial_debug": [
+          "--frozen",
+          "--message-format=json"
+        ],
+        "initial_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ],
+        "noop_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ]
+      },
+      "rows": [
+        {
+          "cache": "cold",
+          "started": "2026-12-28T22:05:54.900+00:00",
+          "seconds": {
+            "compiler_init": 4.388967,
+            "fetch": 2.034978,
+            "build_debug": 57.307613,
+            "build_release": 140.142592,
+            "noop_release": 0.096605,
+            "verify_original": 0.003962,
+            "check": 22.391966
+          },
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "artifacts": {
+            "debug": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "release": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "noop_release": {
+              "total": 200,
+              "rebuilt": 0
+            }
+          },
+          "debug_bytes": 227214000,
+          "release_bytes": 28608856,
+          "failed": "check",
+          "error": "CalledProcessError",
+          "exit_code": 101,
+          "ended": "2026-12-28T22:09:41.267+00:00"
+        }
+      ],
+      "series": "candidate"
+    },
+    {
+      "round": 4,
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "instrumentation": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "attempt": 1,
+      "arch": "x86_64",
+      "cores": 4,
+      "memory_kib": 16367500,
+      "image": "20261129.29.1",
+      "free_bytes": 91060084736,
+      "flags": {
+        "build": [
+          "--frozen"
+        ],
+        "optimized": [
+          "--frozen",
+          "--release"
+        ],
+        "check": [
+          "--frozen",
+          "--all-targets"
+        ],
+        "test": [
+          "--frozen",
+          "--all-targets",
+          "--no-fail-fast"
+        ],
+        "initial_debug": [
+          "--frozen",
+          "--message-format=json"
+        ],
+        "initial_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ],
+        "noop_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ]
+      },
+      "rows": [
+        {
+          "cache": "cold",
+          "started": "2026-12-28T22:05:49.001+00:00",
+          "seconds": {
+            "compiler_init": 0.261742,
+            "fetch": 1.947218,
+            "build_debug": 55.604509,
+            "build_release": 152.445928,
+            "noop_release": 0.11566,
+            "verify_original": 0.005153,
+            "check": 26.818905
+          },
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "artifacts": {
+            "debug": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "release": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "noop_release": {
+              "total": 200,
+              "rebuilt": 0
+            }
+          },
+          "debug_bytes": 227214000,
+          "release_bytes": 28611696,
+          "failed": "check",
+          "error": "CalledProcessError",
+          "exit_code": 101,
+          "ended": "2026-12-28T22:09:46.200+00:00"
+        }
+      ],
+      "series": "candidate"
+    },
+    {
+      "round": 1,
+      "revision": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "instrumentation": "18842cb1dc0b635b9361532c82a3114dc49804b4",
+      "attempt": 1,
+      "arch": "x86_64",
+      "cores": 4,
+      "memory_kib": 16367492,
+      "image": "20261129.29.1",
+      "free_bytes": 91055071232,
+      "flags": {
+        "build": [
+          "--frozen"
+        ],
+        "optimized": [
+          "--frozen",
+          "--release"
+        ],
+        "check": [
+          "--frozen",
+          "--all-targets"
+        ],
+        "test": [
+          "--frozen",
+          "--all-targets",
+          "--no-fail-fast"
+        ],
+        "initial_debug": [
+          "--frozen",
+          "--message-format=json"
+        ],
+        "initial_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ],
+        "noop_release": [
+          "--frozen",
+          "--release",
+          "--message-format=json"
+        ]
+      },
+      "rows": [
+        {
+          "cache": "cold",
+          "started": "2026-12-28T22:05:49.308+00:00",
+          "seconds": {
+            "compiler_init": 0.643452,
+            "fetch": 2.257606,
+            "build_debug": 67.191974,
+            "build_release": 180.699791,
+            "noop_release": 0.135056,
+            "verify_original": 0.005321,
+            "check": 30.76158
+          },
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "artifacts": {
+            "debug": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "release": {
+              "total": 200,
+              "rebuilt": 200
+            },
+            "noop_release": {
+              "total": 200,
+              "rebuilt": 0
+            }
+          },
+          "debug_bytes": 227214000,
+          "release_bytes": 28610904,
+          "failed": "check",
+          "error": "CalledProcessError",
+          "exit_code": 101,
+          "ended": "2026-12-28T22:10:31.003+00:00"
+        }
+      ],
+      "series": "candidate"
+    }
+  ],
+  "TIMING": [
+    {
+      "5": {
+        "job": "https://github.com/ticoteam/runner-rust/actions/runs/52395477643/job/162070448556",
+        "conclusion": "failure",
+        "queue": 3.0,
+        "runner": 236.0,
+        "push_to_result": 242.0,
+        "billed": null
+      },
+      "3": {
+        "job": "https://github.com/ticoteam/runner-rust/actions/runs/52395477643/job/162070448994",
+        "conclusion": "failure",
+        "queue": 3.0,
+        "runner": 242.0,
+        "push_to_result": 248.0,
+        "billed": null
+      },
+      "2": {
+        "job": "https://github.com/ticoteam/runner-rust/actions/runs/52395477643/job/162070449155",
+        "conclusion": "failure",
+        "queue": 3.0,
+        "runner": 241.0,
+        "push_to_result": 247.0,
+        "billed": null
+      },
+      "4": {
+        "job": "https://github.com/ticoteam/runner-rust/actions/runs/52395477643/job/162070449186",
+        "conclusion": "failure",
+        "queue": 3.0,
+        "runner": 246.0,
+        "push_to_result": 252.0,
+        "billed": null
+      },
+      "1": {
+        "job": "https://github.com/ticoteam/runner-rust/actions/runs/52395477643/job/162070449382",
+        "conclusion": "failure",
+        "queue": 3.0,
+        "runner": 290.0,
+        "push_to_result": 296.0,
+        "billed": null
+      }
+    }
+  ],
+  "SUMMARY": [
+    {
+      "pairs": [],
+      "cold": {
+        "compiler_init": {
+          "n": 0
+        },
+        "fetch": {
+          "n": 0
+        },
+        "build_debug": {
+          "n": 0
+        },
+        "build_release": {
+          "n": 0
+        },
+        "noop_release": {
+          "n": 0
+        },
+        "verify_original": {
+          "n": 0
+        },
+        "check": {
+          "n": 0
+        },
+        "noop_check": {
+          "n": 0
+        },
+        "tests": {
+          "n": 0
+        },
+        "proof_setup": {
+          "n": 0
+        },
+        "proofs": {
+          "n": 0
+        },
+        "archive": {
+          "n": 0
+        },
+        "discard": {
+          "n": 0
+        },
+        "restore": {
+          "n": 0
+        },
+        "behavior_edit": {
+          "n": 0
+        },
+        "rebuild_debug": {
+          "n": 0
+        },
+        "rebuild_release": {
+          "n": 0
+        },
+        "verify_edit": {
+          "n": 0
+        },
+        "restore_source": {
+          "n": 0
+        },
+        "pass_elapsed": {
+          "n": 0
+        },
+        "release_bytes": {
+          "n": 0
+        },
+        "archive_bytes": {
+          "n": 0
+        }
+      },
+      "warm": {
+        "compiler_init": {
+          "n": 0
+        },
+        "fetch": {
+          "n": 0
+        },
+        "build_debug": {
+          "n": 0
+        },
+        "build_release": {
+          "n": 0
+        },
+        "noop_release": {
+          "n": 0
+        },
+        "verify_original": {
+          "n": 0
+        },
+        "check": {
+          "n": 0
+        },
+        "noop_check": {
+          "n": 0
+        },
+        "tests": {
+          "n": 0
+        },
+        "proof_setup": {
+          "n": 0
+        },
+        "proofs": {
+          "n": 0
+        },
+        "archive": {
+          "n": 0
+        },
+        "discard": {
+          "n": 0
+        },
+        "restore": {
+          "n": 0
+        },
+        "behavior_edit": {
+          "n": 0
+        },
+        "rebuild_debug": {
+          "n": 0
+        },
+        "rebuild_release": {
+          "n": 0
+        },
+        "verify_edit": {
+          "n": 0
+        },
+        "restore_source": {
+          "n": 0
+        },
+        "pass_elapsed": {
+          "n": 0
+        },
+        "release_bytes": {
+          "n": 0
+        },
+        "archive_bytes": {
+          "n": 0
+        }
+      },
+      "job": {
+        "queue": {
+          "n": 0
+        },
+        "runner": {
+          "n": 0
+        },
+        "push_to_result": {
+          "n": 0
+        },
+        "billed": {
+          "n": 0
+        }
+      }
+    }
+  ]
+}

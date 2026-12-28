@@ -654,3 +654,22 @@ The package and restore checks exercise separate locks. Both previously relied o
 The [initial build](https://github.com/ticoteam/runner-rust/actions/runs/52395477401) and [platform checks](https://github.com/ticoteam/runner-rust/actions/runs/52395477436) at 18842cb failed before the full suite could execute. While consolidating the lock guards, I missed a unit test in src/jobs/storage.rs:186 that still accessed the private field of the old guard. Rust reported E0616 at the descriptor duplication. Use the existing test-only duplicate method there too. Results from that SHA remain separate even for jobs that can run without compiling unit tests.
 
 The earlier [descriptor trial](https://github.com/ticoteam/runner-rust/actions/runs/52394708201) ran the entire managed restore target 40 times on each of 71b658e and a1c29ee. All passed. In a separate controlled interleaving, the successor failed to acquire the older supervisor's lock until the duplicate closed. With explicit release the successor acquired it while the duplicate was still held. The control did not reproduce the original restore failure.
+
+### Separating the failures
+
+[Optimized 10a42c8](https://github.com/ticoteam/runner-rust/actions/runs/52393201371) and [debug a1c29ee](https://github.com/ticoteam/runner-rust/actions/runs/52394708074) both failed at tests/runner.rs:1134:37. The assertion indexed the filtered effort field. The synthetic child now checks the actual setting without exposing that field in capture. [Debug records for 18842cb](results/verify-18842cb.json) preserve the private-field compilation error described above. The [incomplete paired trial](results/ci-incomplete-18842cb-1.json) recorded 45 commands and no restored pass. All five cold checks failed. Neither revision contributes to the comparison.
+
+| Diagnostic run | Normal concurrent fixtures | Duplicated descriptor |
+| --- | --- | --- |
+| [71b658e](https://github.com/ticoteam/runner-rust/actions/runs/52395477507/job/162070448331) | Cleanup sample 3 reproduced the refusal at tests/cleanup_protections.rs:177:9. The task cache node_modules was classified as in use. | Both locks stayed unavailable after the owner dropped. |
+| [18842cb](https://github.com/ticoteam/runner-rust/actions/runs/52395477507/job/162070448683) | 40 restore and 100 cleanup targets passed. | Unit test compilation failed before the control ran. |
+| [71b658e again](https://github.com/ticoteam/runner-rust/actions/runs/52396172604/job/162072797907) | Both series passed on this worker. | Both stale locks reproduced. |
+| [c10612f](https://github.com/ticoteam/runner-rust/actions/runs/52396172604/job/162072798508) | 40 restore and 100 cleanup targets passed. | Both locks excluded a contender while owned. Explicit unlock let a successor acquire each while a duplicate remained open. |
+
+Each control appends two isolated tests to the disposable checkout after the unmodified targets finish. Those tests demonstrate the lock lifetime and preserve genuine contention checks. The original warm restore failure remains unexplained. The [new series](candidate.md) uses the test-only duplicate method and separately records all build and verification results.
+
+### Follow-ups after the comparison source
+
+[Base publication and release](https://github.com/ticoteam/runner-rust/actions/runs/52396794498) at b1f64b8 passed 1,510 tests plus models, formatting and lint. The [phase records](results/verify-b1f64b8.json) and [checkout notes](checkout_turn.md) describe the sealed source and disposable bare peer. A matching local tracking ref alone cannot authorize cleanup. The inventory reached 1,054 partial mappings and 504 unverified declarations, with three fresh-install omissions.
+
+[5afa9ad](https://github.com/ticoteam/runner-rust/actions/runs/52397646221) passed 1,512 debug tests, models, formatting and lint. The [phase data](results/verify-5afa9ad.json) and [main-turn check](codex_park.md#main-turn-ownership-after-the-second-review-series) cover delayed and paginated replies, a live terminal, refusal and an intervening frame. The active driver keeps ownership while checking. The pin can hand off earlier. Repeated cursors stop pagination in both implementations. An unreadable or interleaved reply can leave the tool open. The inventory recorded 1,055 partial mappings, 503 unverified declarations and three omissions. Neither follow-up belongs to the c10612f measurements.
