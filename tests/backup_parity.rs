@@ -547,3 +547,159 @@ async fn a_new_disk_restores_the_copy_ahead_of_the_task_branch() -> Result<()> {
     assert_eq!(fs::read_to_string(file)?, "first");
     Ok(())
 }
+
+#[tokio::test]
+async fn removal_saves_an_amended_commit_its_topic_refuses() -> Result<()> {
+    let rig = Rig::new()?;
+    let mut at = rig.checkout("amended").await?;
+    let published = rig.commit(&at, "published\n").await?;
+    let source = at.source.to_str().context("invalid source path")?;
+    let push = ["push", "-q", source, "HEAD:refs/heads/topic"];
+    git(&at.tree, &push)?;
+    assert_eq!(head_of(&at.source, "topic")?.as_ref(), Some(&published));
+    fs::write(at.tree.join("file"), "amended\n")?;
+    git(
+        &at.tree,
+        &["commit", "-q", "-a", "--amend", "-m", "amended"],
+    )?;
+    let amended = git(&at.tree, &["rev-parse", "HEAD"])?;
+    assert_ne!(
+        git(&at.tree, &["merge-base", "HEAD", &published])?,
+        published
+    );
+    // Real non-fast-forward refusal in the fixture. Removal itself goes
+    // directly to the separate WIP ref.
+    assert!(git_try(&at.tree, &push)?.is_none());
+    assert!(at.copied()?.is_none());
+    let list = [
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/heads",
+    ];
+    let before = git(&at.source, &list)?;
+    at.row["task_closed"] = json!(true);
+    at.row["left_behind"] = json!(true);
+    soon("left-behind removal", rig.run("remove", &at)).await??;
+    assert!(!at.tree.try_exists()?);
+    assert_eq!(at.copied()?.as_ref(), Some(&amended));
+    let copy = format!("refs/heads/{} {amended}", at.wip());
+    let after = git(&at.source, &list)?;
+    assert_eq!(
+        after
+            .lines()
+            .filter(|line| *line != copy)
+            .collect::<Vec<_>>(),
+        before.lines().collect::<Vec<_>>()
+    );
+    let recovered = rig.root.path().join("recovered");
+    git(
+        rig.root.path(),
+        &[
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch",
+            &at.wip(),
+            source,
+            "recovered",
+        ],
+    )?;
+    assert_eq!(git(&recovered, &["rev-parse", "HEAD"])?, amended);
+    assert_eq!(fs::read(recovered.join("file"))?, b"amended\n");
+    Ok(())
+}
+
+const LOCAL_WORK: [(&str, &[u8]); 4] = [
+    ("file", b"start\nlocal edit"),
+    ("draft.bin", b"draft\0\xff\r\nend"),
+    ("notes.private", b"tried \xfe twice\r\n"),
+    ("generated/report.bin", b"\0\x01report"),
+];
+
+fn leave_local_work(at: &Checkout) -> Result<String> {
+    fs::write(at.tree.join(".gitignore"), "*.private\n/generated/\n")?;
+    git(&at.tree, &["add", ".gitignore"])?;
+    git(&at.tree, &["commit", "-q", "-m", "ignore local files"])?;
+    fs::create_dir(at.tree.join("generated"))?;
+    for (name, bytes) in LOCAL_WORK {
+        fs::write(at.tree.join(name), bytes)?;
+    }
+    for name in ["notes.private", "generated/report.bin"] {
+        git(&at.tree, &["check-ignore", "-q", name])?;
+    }
+    git(&at.tree, &["rev-parse", "HEAD"])
+}
+
+fn check_local_work(at: &Checkout) -> Result<()> {
+    for (name, bytes) in LOCAL_WORK {
+        assert_eq!(fs::read(at.tree.join(name))?, bytes, "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_save_keeps_left_behind_drafts_and_ignored_files() -> Result<()> {
+    let rig = Rig::new()?;
+    let mut at = rig.checkout("refused-save").await?;
+    let head = leave_local_work(&at)?;
+    // Build the sibling in the base so it is available to the ancestry check.
+    let other = git(
+        &at.base,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "other work",
+        ],
+    )?;
+    let wip = at.wip();
+    for branch in ["topic", wip.as_str()] {
+        git(
+            &at.base,
+            &[
+                "push",
+                at.source.to_str().context("invalid source path")?,
+                &format!("{other}:refs/heads/{branch}"),
+            ],
+        )?;
+    }
+    at.row["task_closed"] = json!(true);
+    at.row["left_behind"] = json!(true);
+    let error = soon("refused removal", rig.run("remove", &at))
+        .await?
+        .expect_err("conflicting WIP");
+    ensure!(
+        format!("{error:#}").contains("holds other work"),
+        "wrong refusal: {error:#}"
+    );
+    check_local_work(&at)?;
+    git(&at.tree, &["merge-base", "--is-ancestor", &head, "HEAD"])?;
+    for branch in ["topic", wip.as_str()] {
+        assert_eq!(head_of(&at.source, branch)?.as_ref(), Some(&other));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_task_on_its_own_machine_refuses_ignored_files() -> Result<()> {
+    let rig = Rig::new()?;
+    let mut at = rig.checkout("own-machine").await?;
+    let head = leave_local_work(&at)?;
+    let topic = head_of(&at.source, "topic")?;
+    let copied = at.copied()?;
+    at.row["task_closed"] = json!(true);
+    let error = soon("own-machine removal", rig.run("remove", &at))
+        .await?
+        .expect_err("ignored files must block removal");
+    ensure!(
+        format!("{error:#}").contains("kept ignored files"),
+        "wrong refusal: {error:#}"
+    );
+    check_local_work(&at)?;
+    assert_eq!(git(&at.tree, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(head_of(&at.source, "topic")?, topic);
+    assert_eq!(at.copied()?, copied);
+    Ok(())
+}

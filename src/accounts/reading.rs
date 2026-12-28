@@ -45,6 +45,10 @@ fn signed_out(status: &Value) -> bool {
         || (status["account"].is_null() && status["requiresOpenaiAuth"] == true)
 }
 
+fn identity_of(account: &Value) -> [u8; 32] {
+    Sha256::digest(json!([account["kind"], account["email"]]).to_string()).into()
+}
+
 impl Entry {
     fn next_generation(&self) -> Result<u64> {
         self.state
@@ -56,8 +60,7 @@ impl Entry {
     /// Another account on the same login drops what was kept for the last
     /// one. A plan alone names no account to compare with.
     pub(super) fn identify(&mut self, account: Value) -> Result<()> {
-        let identity: [u8; 32] =
-            Sha256::digest(json!([account["kind"], account["email"]]).to_string()).into();
+        let identity = identity_of(&account);
         if self.state.identity.is_some_and(|known| known != identity) {
             self.state = LoginState {
                 id: self.state.id,
@@ -98,6 +101,7 @@ pub struct Reading {
     id: Uuid,
     generation: u64,
     revision: u64,
+    identity: Option<[u8; 32]>,
 }
 
 impl Accounts {
@@ -114,6 +118,7 @@ impl Accounts {
                 id: entry.state.id,
                 generation: entry.state.generation,
                 revision: entry.state.revision,
+                identity: entry.state.identity,
                 login,
             })
         })
@@ -142,7 +147,16 @@ impl Reading {
             }) else {
                 return Ok(None);
             };
-            if let Some(account) = account(status) {
+            // First identification keeps the current generation so turns
+            // already using this login can report usage. An overlapping
+            // probe can only corroborate the new identity in that case.
+            let answer = account(status);
+            if self.identity != entry.state.identity
+                && answer.as_ref().map(identity_of) != entry.state.identity
+            {
+                return Ok(None);
+            }
+            if let Some(account) = answer {
                 entry.identify(account)?;
                 entry.state.active = true;
                 for event in limits.iter().filter(|e| e["kind"] == "rate_limits") {

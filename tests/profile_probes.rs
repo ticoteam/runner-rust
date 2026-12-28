@@ -430,3 +430,29 @@ async fn a_refresh_reports_only_the_week_its_own_read_found() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn first_identification_fences_an_overlapping_sign_out_or_different_login() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let accounts = Accounts::open(&register(
+        root.path(),
+        &format!("http://{}", listener.local_addr()?),
+    )?)?;
+    let start = || accounts.start_reading("lab", "codex");
+    let now = chrono::Utc::now().timestamp();
+    let known = account("first@example.test");
+    for _ in 0..2 {
+        let (logout, replacement, matching) = (start()?, start()?, start()?);
+        assert!(start()?.finish(&known, &[week(23)], now)?);
+        assert!(!logout.finish(&signed_out(), &[], now)?);
+        assert!(!replacement.finish(&account("other@example.test"), &[week(99)], now)?);
+        assert_eq!(
+            accounts.readiness()["codex"]["profiles"]["lab"]["weekly"]["used_percent"],
+            23
+        );
+        assert!(matching.finish(&known, &[week(42)], now)?);
+        assert!(start()?.finish(&signed_out(), &[], now)?);
+    }
+    Ok(())
+}

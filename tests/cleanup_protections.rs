@@ -154,6 +154,7 @@ fn runner_state_inside_a_candidate_keeps_it_in_any_case() {
 
 #[test]
 fn package_files_named_for_tokens_go_and_sign_ins_beside_them_stay() {
+    let blocked = |disk: &DiskCleanup| disk.report().map(|report| report["blocked"].clone());
     let app = "workspace/tasks/done/app";
     let modules = format!("{app}/node_modules");
     let venv = format!("{app}/.venv");
@@ -173,7 +174,7 @@ fn package_files_named_for_tokens_go_and_sign_ins_beside_them_stay() {
     let mut disk = DiskCleanup::new().unwrap();
     disk.check(&reading(base.clone())).unwrap();
     for tree in trees {
-        assert!(!exists(&disk, tree), "{tree}");
+        assert!(!exists(&disk, tree), "{tree} blocked={:?}", blocked(&disk));
     }
     for (tree, member) in [
         (&modules, "server.pem"),
@@ -193,7 +194,11 @@ fn package_files_named_for_tokens_go_and_sign_ins_beside_them_stay() {
         assert!(exists(&disk, &secret), "{secret}");
         assert_eq!(kept_for(&disk, "credential_name"), 1, "{secret}");
         for other in trees.into_iter().filter(|other| *other != tree) {
-            assert!(!exists(&disk, other), "{secret}: {other}");
+            assert!(
+                !exists(&disk, other),
+                "{secret}: {other} blocked={:?}",
+                blocked(&disk)
+            );
         }
     }
 }
