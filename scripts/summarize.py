@@ -97,7 +97,7 @@ def report():
         pair = json.loads(pairs.get(f"pair{i}") or "{}")
         job = timings.get(i, {})
         label = f"[{i}]({job.get('job', LINK)})"
-        if (pair.get("revision") != ENV["GITHUB_SHA"] or pair.get("attempt") != ATTEMPT
+        if (pair.get("revision") != ENV.get("SOURCE_SHA", ENV["GITHUB_SHA"]) or pair.get("instrumentation") != ENV["GITHUB_SHA"] or pair.get("attempt") != ATTEMPT
                 or pair.get("round") != i or pair.get("arch") != "x86_64"):
             lines.append(f"{label} | missing or mismatched | — | — | — | — | — | —")
             continue

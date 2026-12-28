@@ -496,6 +496,9 @@ impl Supervisor {
 pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
     let engine = Engine::new(&config)?;
     let _lock = engine.store.acquire()?;
+    // Keep WAL sidecars open for the supervisor lifetime. Short-lived
+    // per-turn connections can otherwise race with the last close.
+    let _database = crate::shared::open(&engine.store.0)?;
     let jobs = Jobs::new(&engine.store.0)?;
     jobs.probes(Probes {
         work_bytes: Some(32 << 30),

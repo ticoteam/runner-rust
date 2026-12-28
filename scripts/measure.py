@@ -148,7 +148,8 @@ def main():
         raise SystemExit("GitHub Actions x64 only")
     pair = {
         "round": int(os.environ["ROUND"]),
-        "revision": os.environ["GITHUB_SHA"],
+        "revision": os.getenv("SOURCE_SHA", os.environ["GITHUB_SHA"]),
+        "instrumentation": os.environ["GITHUB_SHA"],
         "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
         "arch": platform.machine(),
         "cores": len(os.sched_getaffinity(0)),

@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  SOURCE_SHA: cbfee5d26cc622673965fdf6bc2a0630da5363e6
+
 jobs:
   pair:
     name: Pair ${{ matrix.round }}
@@ -41,14 +44,20 @@ jobs:
             runner-rs/tests/fixtures
             runner-rs/harnesses
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: frozen
+          persist-credentials: false
       - name: Cold build, snapshot and warm repeat
         id: measure
         env:
           ROUND: ${{ matrix.round }}
           REFERENCE: ${{ github.workspace }}/reference
           TICO_FIXTURES: ${{ github.workspace }}/reference/runner-rs/tests/fixtures
-          BUILD_REVISION: ${{ github.sha }}
-        run: python3 scripts/measure.py
+          BUILD_REVISION: ${{ env.SOURCE_SHA }}
+        working-directory: frozen
+        run: python3 ../scripts/measure.py
 
   report:
     needs: pair

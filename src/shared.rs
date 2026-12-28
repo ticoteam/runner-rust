@@ -24,6 +24,11 @@ pub(crate) fn open(root: &Path) -> Result<Connection> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
+                // A retiring SQLite sidecar can report zero links to a
+                // concurrent stat. Reject additional names for the same inode.
+                if metadata.nlink() == 0 && !suffix.is_empty() {
+                    continue;
+                }
                 ensure!(metadata.nlink() == 1, "linked state file");
             }
         }

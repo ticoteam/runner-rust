@@ -2,6 +2,7 @@
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ def sample(phase, command, *, stdin=None, capture=False, control=False):
     if os.getenv("GITHUB_ACTIONS") != "true" or platform.machine() != "x86_64":
         raise SystemExit("Use the standard hosted x64 jobs")
     record = dict(phase=phase, round=int(os.getenv("ROUND", 0)),
-                  run=os.environ["GITHUB_RUN_ID"], revision=os.environ["GITHUB_SHA"],
+                  run=os.environ["GITHUB_RUN_ID"], revision=os.getenv("SOURCE_SHA", os.environ["GITHUB_SHA"]),
                   job=os.environ["GITHUB_JOB"], exit_code=127)
     with ExitStack() as stack:
         output = stack.enter_context(tempfile.TemporaryFile()) if capture else None
@@ -42,6 +43,17 @@ def sample(phase, command, *, stdin=None, capture=False, control=False):
                     and record["wall_s"] > 0 and record["cpu_cores"] > 0):
                 raise RuntimeError("resource accounting negative control failed")
         elif record["exit_code"]:
+            if output is not None:
+                output.seek(0)
+                for line in output.read().decode(errors="replace").splitlines():
+                    if re.fullmatch(r"test [a-zA-Z0-9_:]+ \.\.\. FAILED",line):
+                        print("FAILED_TEST",phase,line,flush=True)
+                    elif match := re.search(r"panicked at ((?:src|tests)/[a-zA-Z0-9_/]+\.rs:\d+:\d+)",line):
+                        print("FAILED_LOCATION",phase,match[1],flush=True)
+                    elif "linked state file" in line or "database is locked" in line:
+                        print("FAILED_REASON",phase,"state links" if "linked state file" in line else "database lock",flush=True)
+                    elif re.fullmatch(r"Error: (?:deadline has elapsed|pinned reader integration failed|upload lease lost)",line):
+                        print("FAILED_REASON",phase,line,flush=True)
             raise subprocess.CalledProcessError(record["exit_code"], phase)
         if output is not None:
             output.seek(0)
