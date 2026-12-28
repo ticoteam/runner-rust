@@ -1,0 +1,38 @@
+name: Paired release profiles
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/release-pair']
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 88d0a149579bd153065937329df201df785daced
+
+jobs:
+  pair:
+    name: Pair ${{ matrix.round }}
+    if: >-
+      github.repository == 'ticoteam/runner-rust' && !github.event.repository.fork &&
+      github.actor == 'mchusma' && github.triggering_actor == 'mchusma' &&
+      github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: frozen
+          persist-credentials: false
+      - name: Compare independent targets in opposite orders
+        working-directory: frozen
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 ../scripts/release_pair.py
