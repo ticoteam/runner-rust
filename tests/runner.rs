@@ -1753,7 +1753,11 @@ async fn desired_and_heartbeat_gate_timing_and_snapshot_fields() -> Result<()> {
 
 #[tokio::test]
 async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<()> {
-    for (scenario, warm) in [("hang-first", true), ("hang-interrupt", false)] {
+    for (scenario, warm) in [
+        ("hang-first", true),
+        ("late-interrupt", true),
+        ("hang-until-resume", false),
+    ] {
         let mut first = attempt("stop-active", "codex", scenario);
         first["lane"] = json!("main");
         first["lease_seconds"] = json!(1);
@@ -1768,10 +1772,8 @@ async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<
         let after = &h.saved["complete:another"];
         assert_eq!(after["session"]["kind"], "resumed", "{scenario}");
         assert_eq!(after["timings"]["warm"], warm, "{scenario}");
-        if warm {
-            assert_eq!(after["outcome"], "completed");
-            assert_eq!(after["text"], "Synthetic reply");
-        }
+        assert_eq!(after["outcome"], "completed");
+        assert_eq!(after["text"], "Synthetic reply");
     }
     Ok(())
 }

@@ -66,6 +66,7 @@ struct Relaunch<'a> {
     attempt: &'a Value,
     placed: &'a Value,
     key: &'a str,
+    keep: bool,
     plan: &'a mut continuity::Plan,
 }
 
@@ -1983,6 +1984,7 @@ impl Engine {
                             attempt,
                             placed: &placed,
                             key: &key,
+                            keep,
                             plan: &mut plan,
                         },
                     ),
@@ -2622,6 +2624,18 @@ impl Engine {
                 .filter(|due| shell_due.is_none_or(|shell| *due < shell));
             let acp_due = worker.adapter.acp_silence_deadline();
             let codex_due = worker.adapter.codex_retry_deadline();
+            // A confirmed Codex interruption may end after the ordinary
+            // process grace. Keep reading its output while the lease lasts.
+            let stop_by = grace.map(|short| {
+                if relaunch.keep
+                    && !matches!(*control.borrow(), Control::Drain { .. })
+                    && let Some(by) = worker.adapter.codex_stop_deadline()
+                {
+                    short.max(by.min(authority.deadline()))
+                } else {
+                    short
+                }
+            });
             effects = tokio::select! {
                 _=async{if let Some(at)=codex_due{sleep_until(at).await}},if grace.is_none() && codex_due.is_some()=>{
                     worker.adapter.expire_codex_retries()
@@ -2693,8 +2707,8 @@ impl Engine {
                         }
                     }
                 },
-                _=control.changed(),if grace.is_none()=>Vec::new(),
-                _=async{if let Some(t)=grace{sleep_until(t).await}},if grace.is_some()=>{
+                _=control.changed()=>Vec::new(),
+                _=async{if let Some(t)=stop_by{sleep_until(t).await}},if stop_by.is_some()=>{
                     let _=worker.child.kill().await;
                     worker.adapter.exit(-1,"")
                 }

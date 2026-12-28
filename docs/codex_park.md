@@ -47,7 +47,7 @@ The [managed fixture](../tests/runner.rs) exercises `a_codex_command_without_a_t
 ## Limitations
 
 - At c10612f the terminal check happens after the attempt. The follow-up in [commands.rs](../src/turn/commands.rs) checks the main turn before applying its final event. All pages share a ten-second deadline and a change in lease control stops the check. An interleaved frame is left for the normal reader and cancels this check. In that case the parked reader can release the process later without a tool end reaching the old attempt. The same limitation applies to an interrupted shutdown, a subagent or an unreadable list.
-- The pin waits up to 15 seconds for an acknowledged interrupt to finish. The shared driver here allows two seconds and then retires the process.
+- At c10612f and 5afa9ad the shared driver allowed two seconds after interruption. The follow-up below extends this for acknowledged Codex stops only when the process can be kept.
 - A goal start that the operating system has not yet delivered at takeover can still be read by the next attempt. The pipe is drained first, which narrows that race without removing it.
 - At c10612f and 5afa9ad, the compact gate looked only at the last prompt. The process-lifetime change and maintenance waits below still need verification.
 - A goal paused while parked stays paused until a new goal revision or control sets it active, as in the pin.
@@ -64,3 +64,11 @@ New cases pending CI include the following.
 - [Managed restart](../tests/source_binding.rs) checks outgoing methods, session identity, the failure diagnostic, replacement and subsequent resume. This exercises Codex directly. The historical inventory linked the similar Pi case only.
 
 Remaining limitations include notifications without a turn ID, concurrent activity on the same thread and the timing of cancellation while changing processes. A thread-only notice cannot identify a particular compaction. The fixture sends no live prompts. The failure detail uses a fixed description to keep private server text out of reports.
+
+## Acknowledged interruptions after 5afa9ad
+
+The [pinned host](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/codex.rs#L791-L824) gives a running turn whose interrupt was accepted up to 15 seconds to end before reuse. The [driver](../src/turn.rs) now keeps reading after an acknowledgment for the current main turn. The reply must match the outstanding request ID, contain a successful result and agree with the turn ID if present. A second reply cannot restart the clock. Lease loss wakes the reader during the wait. Reuse still requires an actual terminal event and an accepted attempt completion.
+
+The ordinary two-second shutdown grace remains in force for unconfirmed requests, non-reusable workers and update drains. The additional wait ends by the attempt deadline. The driver holds the attempt open during this interval. The [model trace](proof_fidelity.md) uses the shorter test clock and exercises a separate release schedule.
+
+Pending checks include the [paused clock](../src/providers/codex/frames.rs) cases for failed, mismatched and repeated receipts. The [managed test](../tests/runner.rs) exercises an immediate end, a three-second delayed end and a missing end. The first two require a warm successor and the third requires a fresh process.

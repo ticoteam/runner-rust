@@ -508,3 +508,43 @@ fn an_interrupted_maintenance_turn_cannot_start_the_next_prompt() {
     assert!(matches!(&done[..], [Effect::Event(e)] if e["kind"] == "turn_failed"));
     assert!(!host.active());
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_a_matching_interrupt_receipt_allows_one_late_end_window() {
+    use tokio::time::{Duration, Instant, advance};
+    for (reply, accepted) in [
+        (json!({"result":{}}), true),
+        (json!({"result":{"turnId":"a"}}), true),
+        (json!({"result":{"turnId":"another"}}), false),
+        (json!({"error":{"message":"not accepted"}}), false),
+        (json!({}), false),
+    ] {
+        let (mut host, _) = open(json!({}));
+        write(answer(&mut host, 2, json!({"thread":{"id":"main"}})));
+        host.receive(started("main", "a"));
+        let stop = write(host.interrupt());
+        assert_eq!(stop["method"], "turn/interrupt");
+        assert_eq!(host.codex_stop_deadline(), None);
+
+        // A server request on the same id and a different numeric response
+        // cannot grant the wait or consume our response.
+        let key = stop["id"].as_u64().unwrap();
+        host.receive(json!({"method":"item/commandExecution/requestApproval","id":key}));
+        answer(&mut host, key + 1, json!({}));
+        assert_eq!(host.codex_stop_deadline(), None);
+
+        let mut reply = reply;
+        reply["id"] = json!(key);
+        host.receive(reply);
+        let until = accepted.then(|| Instant::now() + Duration::from_secs(15));
+        assert_eq!(host.codex_stop_deadline(), until);
+        advance(Duration::from_secs(3)).await;
+        answer(&mut host, key, json!({}));
+        assert_eq!(host.codex_stop_deadline(), until);
+        assert!(host.active());
+        host.receive(json!({"method":"turn/completed","params":{
+            "threadId":"main","turn":{"id":"a","status":"interrupted"}}}));
+        assert_eq!(host.codex_stop_deadline(), None);
+        assert!(!host.active());
+    }
+}

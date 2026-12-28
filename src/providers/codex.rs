@@ -37,6 +37,14 @@ pub(super) struct Session {
     resumed: bool,
 }
 
+/// The retry monitor can also interrupt a child thread. Only a receipt
+/// for the main turn's own request lets release wait for a late end.
+#[derive(Clone, Copy)]
+pub(super) enum Interrupt {
+    Requested(u64),
+    Accepted(tokio::time::Instant),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ResumeFailure {
     Missing,
@@ -345,6 +353,15 @@ impl Adapter {
         self.request("turn/start", params);
     }
 
+    pub(crate) fn codex_stop_deadline(&self) -> Option<tokio::time::Instant> {
+        match self.turn.codex_stop {
+            Some(Interrupt::Accepted(until)) if self.active() && self.codex_parkable() => {
+                Some(until)
+            }
+            _ => None,
+        }
+    }
+
     fn codex_response(&mut self, msg: &Value) {
         let Some(key) = msg["id"].as_u64() else {
             return;
@@ -352,6 +369,17 @@ impl Adapter {
         let Some(method) = self.pending.remove(&key) else {
             return;
         };
+        if method == "turn/interrupt"
+            && matches!(self.turn.codex_stop, Some(Interrupt::Requested(request)) if request == key)
+            && msg["error"].is_null()
+            && msg["result"].is_object()
+            && (msg["result"].get("turnId").is_none()
+                || msg["result"]["turnId"].as_str() == self.turn_id())
+        {
+            self.turn.codex_stop = Some(Interrupt::Accepted(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+            ));
+        }
         if method == "turn/steer"
             && let Some(mid) = self.turn.steering.remove(&key)
             && msg["error"].is_null()

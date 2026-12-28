@@ -115,7 +115,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut replacing_voice = false;
     let mut primed_voice = false;
     let mut compacted = false;
-    let mut pause_first = case == "hang-first";
+    let mut pause_first = matches!(case, "hang-first" | "late-interrupt");
     let mut parked_goal = None;
     let mut followup: Option<String> = None;
     let mut unread = None;
@@ -445,7 +445,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     anyhow::ensure!(followup.is_none(), "turn started after a lost lease");
                     continue;
                 }
+                // A stopped process that never ended must be replaced.
+                // Only a new process resuming its thread can answer again.
                 if matches!(case, "hang" | "hang-interrupt" | "cut-late" | "cut-unread")
+                    || (case == "hang-until-resume" && !resumed)
                     || std::mem::take(&mut pause_first)
                 {
                     continue;
@@ -804,8 +807,15 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 } else {
                     send(answer(json!({"turnId":turn})))?;
                 }
-                if method == "turn/interrupt" && case == "hang-interrupt" {
+                if method == "turn/interrupt"
+                    && matches!(case, "hang-interrupt" | "hang-until-resume")
+                {
                     continue;
+                }
+                if method == "turn/interrupt" && case == "late-interrupt" {
+                    // The receipt above has been flushed. Stay active past
+                    // the ordinary grace before emitting the real turn end.
+                    std::thread::sleep(std::time::Duration::from_secs(3));
                 }
                 let status = if method == "turn/interrupt" || case == "unread" {
                     "interrupted"

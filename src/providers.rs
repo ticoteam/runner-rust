@@ -128,6 +128,7 @@ struct Turn {
     reply: String,
     active: bool,
     interrupt: Option<String>,
+    codex_stop: Option<codex::Interrupt>,
     seen: HashSet<String>,
     recorded_inputs: HashSet<String>,
     steering: HashMap<u64, String>,
@@ -532,6 +533,7 @@ impl Adapter {
                     "turn/interrupt",
                     json!({"threadId":self.thread,"turnId":self.turn.id}),
                 );
+                self.turn.codex_stop = Some(codex::Interrupt::Requested(self.next));
             }
             Runtime::Antigravity if self.connected => {
                 self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.thread}}));
