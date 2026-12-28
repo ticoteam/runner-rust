@@ -49,34 +49,9 @@ These come from reading the pinned code and Git's documented behavior. None was 
 
 The checkout follows any move that passes the checks, including a rewind, as the pin does. The old commit stays in both logs until they expire or are removed.
 
-## Required wiring
+## Managed integration
 
-The checkout must catch up before anything reads its status, commits, saves a snapshot or starts a turn. Add this to `impl Tree` in `src/jobs/worktrees.rs`:
-
-```rust
-/// Catch up with a branch that another checkout moved. See moved.rs.
-async fn follow_branch(&self) -> Result<()> {
-    if self.known
-        && self.marker.checkout_state == "ready"
-        && let Ok(admin) = self.registration()
-    {
-        self.repo
-            .follow_moved_branch(&self.dir, &admin, &self.marker.branch)
-            .await?;
-    }
-    Ok(())
-}
-```
-
-Then call it in three places:
-
-| Place | Position | Call |
-| --- | --- | --- |
-| `Jobs::operate` in `worktrees.rs` | Just before `match operation` that starts with `"add" \| "prepare" \| "restore"` | `if !matches!(operation, "remove" \| "restore") { tree.follow_branch().await?; }` |
-| `Tree::remove_with` in `worktrees.rs` | After the `kept unfinished checkout` check, before `let head = self.verify().await?` | `self.follow_branch().await?;` |
-| `Checkouts::place` in `worktrees/turn.rs` | After `tree.verify()` for a registered task worktree | `tree.follow_branch().await?;` |
-
-The second call also covers `Jobs::close_worktree`. The third has no test here. Each place already holds the link and path locks.
+The runner checks a registered task before placement, inspection, local commits and removal. Link and checkout locks stay held through this decision.
 
 ## Limitations
 

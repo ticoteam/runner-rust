@@ -15,6 +15,7 @@ use std::{error::Error, fmt, sync::Mutex};
 use uuid::Uuid;
 
 mod acp;
+pub(crate) use acp::Pairing;
 mod legacy;
 
 fn text(v: &Value) -> &str {

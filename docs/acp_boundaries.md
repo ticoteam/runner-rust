@@ -37,8 +37,7 @@ managed runner now does the same:
 
 - `bindings.thread` holds the logical thread, a new UUID on the first turn.
   The hub sees it in the start receipt, events and source continuations.
-- `acp_conversations` maps that thread to the provider conversation. Both
-  are saved in the transaction that settles the accepted completion.
+- `acp_conversations` maps that thread to the provider conversation. Work or a successful result saves the pair under the current slot, nonce and owner. The cursor and prompt receipts still wait for hub acceptance.
 - The adapter still receives and returns only the provider conversation.
   Its frames, unmanaged use and strict replay do not change.
 - A replacement changes the conversation and keeps the thread.
@@ -114,8 +113,7 @@ handed to the coordinator as one patch:
 The two refusal cases also need the seed and load behavior in
 [synthetic.rs](../src/synthetic.rs). No Git hook was added or needed.
 
-These tests read no SQLite `INTEGER` column. The new table and every new
-query use text only.
+The pairing columns are text. The restart test also checks whether a completion proposal exists.
 
 ## Decisions
 
@@ -130,8 +128,7 @@ query use text only.
 
 ## Differences and limits
 
-- The pin saves the conversation during the turn, once it is proved. This
-  runner saves it when the hub accepts the completion.
+- The new `replacement_work_is_durable_before_the_completion_cursor` case exercises a replacement with partial output, a successful result without a text update and a refusal before work. It reads the synthetic database while the provider or hub is blocked. After stopping the process it checks replay bytes, key, prompt counts and the next session load. Hosted verification pending.
 - After a broken conversation, the next session is reported as `new` with
   `resume_failed`. The pin resumes its logical thread and replays history.
 - A pinned installation keeps the conversation in a private file which this

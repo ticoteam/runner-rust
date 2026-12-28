@@ -43,14 +43,9 @@ The first 9 rows cover pinned tests. The unit test is in `steps.rs` and all othe
 | `interrupted_move_finishes_without_repeating_text` | none |
 | `publication_refuses_other_work_and_other_destinations` | none |
 
-## Integration
+## Managed integration
 
-1. **Export, required to compile the tests.** Add `pub use checkout::{MIGRATION_SUBJECT, Migration, migrate, publish};` to `src/host_readiness.rs`.
-2. **Turn.** Call `migrate(root, &directory, config["stateless"] == true)` at the end of `Checkouts::place` in `src/jobs/worktrees/turn.rs`, while its guards are held and before the `Checkout` is returned. Limit it to `Managed::Base` and `Managed::Session`. Skip personal claims, memory passes and registered project worktrees. Treat an error as a checkout warning, not a failed turn. This also runs before `PromptState::checkout_instructions` reads the file.
-3. **Managed base publication.** After a new commit in `Managed::Base`, call `repo.publish_memory().await`. Do not call `publish` there, because the origin of a managed base is the shared mirror and not the source. If this fails, retry it on later turns while HEAD has `MIGRATION_SUBJECT` and is absent from origin/main. Until then the existing memory publication refuses to send later commits.
-4. **Session publication.** No new call is needed. `finish_session` already sends the branch's commits at the end of the turn.
-5. **Template refresh.** `Template::plan` in `src/catalog.rs` compares the AGENTS.md digest with its stamp. The managed section makes an unedited file look edited. Compare without that section and put it back when a newer template is written.
-6. **Existing tests.** Turn, memory, catalog and burst fixtures that start with AGENT.md and expect it to remain will need new expectations after step 2.
+The private base or session checkout is eligible before a turn, excluding personal, shared, registered project and memory-pass placements. The base uses the guarded memory publisher and retries a sole pending migration commit. Session work goes through its ordinary finish path. Catalog refresh recognizes the exact generated suffix and preserves edits that it cannot reproduce.
 
 ## Limits
 

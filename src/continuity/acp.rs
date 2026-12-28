@@ -4,7 +4,7 @@
 //!
 //! A binding saved before this table existed has no row here. Its thread is
 //! then also the provider's id, and it stays the logical name from then on.
-use super::{Plan, Proposal};
+use super::{Plan, Proposal, Store, database, valid_thread};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
@@ -66,7 +66,50 @@ pub(super) fn sweep(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The provider can advance independently of the hub completion cursor.
+/// The nonce prevents a delayed frame from reviving a cleared binding.
+pub(crate) struct Pairing {
+    slot: String,
+    nonce: String,
+    logical: String,
+    saved: Option<String>,
+}
+
+impl Pairing {
+    pub(crate) fn observe(&mut self, store: &Store, owner: &str, conversation: &str) -> Result<()> {
+        if self.saved.as_deref() == Some(conversation) {
+            return Ok(());
+        }
+        anyhow::ensure!(valid_thread(conversation), "invalid ACP conversation");
+        let mut db = database(store)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE bindings SET thread=?1 WHERE slot=?2 AND nonce=?3 AND owner=?4
+             AND proposal IS NULL AND (thread IS NULL OR thread=?1)",
+            params![self.logical, self.slot, self.nonce, owner],
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "INSERT OR REPLACE INTO acp_conversations(thread,conversation) VALUES(?1,?2)",
+                params![self.logical, conversation],
+            )?;
+        }
+        tx.commit()?;
+        self.saved = Some(conversation.to_owned());
+        Ok(())
+    }
+}
+
 impl Plan {
+    pub(crate) fn pairing(&self) -> Option<Pairing> {
+        Some(Pairing {
+            logical: self.logical.clone()?,
+            slot: self.slot.clone()?,
+            nonce: self.key.clone(),
+            saved: self.previous.thread.clone(),
+        })
+    }
+
     /// Name the logical thread before a managed Antigravity process starts.
     /// Other providers keep using their own session id.
     pub(crate) fn assign_thread(&mut self) {
@@ -130,6 +173,21 @@ mod tests {
             .prepare("SELECT thread,conversation FROM acp_conversations")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn a_delayed_confirmation_cannot_replace_a_new_owners_pairing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        let original = finish(&store, "first", "one", "completed")?;
+        let (lost, _) = open(&store, &turn("lost"), false)?;
+        let mut delayed = lost.pairing().unwrap();
+        settle(&store, "lost", false)?;
+        let (next, _) = open(&store, &turn("next"), false)?;
+        next.pairing().unwrap().observe(&store, "next", "two")?;
+        delayed.observe(&store, "lost", "stale")?;
+        assert_eq!(rows(&store)?, [(original, Some("two".to_owned()))]);
+        Ok(())
     }
 
     #[test]

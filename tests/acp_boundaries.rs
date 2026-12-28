@@ -410,6 +410,7 @@ fn a_stopped_prompt_commits_its_conversation_only_with_a_result() {
 #[derive(Default)]
 struct Record {
     queue: VecDeque<Value>,
+    hold: bool,
     started: Vec<Value>,
     deltas: Vec<String>,
     completed: Vec<Value>,
@@ -419,13 +420,32 @@ struct Record {
 struct Hub {
     record: Mutex<Record>,
     partial: Notify,
+    offered: Notify,
+    release: Notify,
+    completions: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 async fn handle(
     State(hub): State<Arc<Hub>>,
     Path(path): Path<String>,
-    Json(body): Json<Value>,
+    headers: axum::http::HeaderMap,
+    raw: axum::body::Bytes,
 ) -> Json<Value> {
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    if path == "attempts/turn-1/complete" && hub.record.lock().unwrap().hold {
+        let key = headers["idempotency-key"].to_str().unwrap().to_owned();
+        let first = {
+            let mut bytes = hub.completions.lock().unwrap();
+            bytes.push((key, raw.to_vec()));
+            bytes.len() == 1
+        };
+        if first {
+            hub.offered.notify_one();
+            hub.release.notified().await;
+            // The first request was abandoned when its process died.
+            return Json(json!({"accepted":false}));
+        }
+    }
     let mut record = hub.record.lock().unwrap();
     let parts: Vec<_> = path.split('/').collect();
     Json(match parts.as_slice() {
@@ -501,6 +521,8 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
         .route("/api/v2/runners/me/events", get(|| async { "" }))
         .with_state(hub.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let pairing = case.starts_with("acp-pair-");
+    hub.record.lock().unwrap().hold = pairing;
     let mut sessions = Vec::new();
     for (index, body) in bodies.iter().enumerate() {
         let id = format!("turn-{index}");
@@ -510,26 +532,76 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
                 "reasoning_effort":"medium","synthetic_case":case},
             "message":{"id":id,"from_actor":"human:test","body":body},
             "conversation":{"id":"room"}}));
-        let mut runner = Command::new(env!("CARGO_BIN_EXE_tico-runner"))
-            .env_clear()
-            .env("TMPDIR", std::env::temp_dir())
-            .current_dir(root.path())
-            .kill_on_drop(true)
-            .arg("--config")
-            .arg(&config)
-            .args(["run", "--once"])
-            .spawn()?;
-        if case == "acp-held-limit" && *body != SEED {
+        let spawn = || {
+            Command::new(env!("CARGO_BIN_EXE_tico-runner"))
+                .env_clear()
+                .env("TMPDIR", std::env::temp_dir())
+                .current_dir(root.path())
+                .kill_on_drop(true)
+                .arg("--config")
+                .arg(&config)
+                .args(["run", "--once"])
+                .spawn()
+        };
+        let mut runner = spawn()?;
+        if matches!(case, "acp-held-limit" | "acp-pair-work") && index == 1 {
             // Refuse only after the partial text has reached the hub.
             timeout(Duration::from_secs(15), hub.partial.notified()).await?;
+            if pairing {
+                check_pairing(root.path(), &hub, "new-provider", false)?;
+            }
             for dir in fs::read_dir(root.path().join("runner-state/work"))? {
                 let dir = dir?;
                 ensure!(dir.file_type()?.is_dir());
                 fs::write(dir.path().join(".finish-synthetic-turn"), b"")?;
             }
         }
+        if pairing && index == 1 {
+            timeout(Duration::from_secs(15), hub.offered.notified()).await?;
+            let conversation = if case == "acp-pair-refusal" {
+                "old-provider"
+            } else {
+                "new-provider"
+            };
+            check_pairing(root.path(), &hub, conversation, true)?;
+            runner.kill().await?;
+            hub.release.notify_one();
+            check_pairing(root.path(), &hub, conversation, true)?;
+            runner = spawn()?;
+        }
         let status = timeout(Duration::from_secs(20), runner.wait()).await??;
         ensure!(status.success(), "{case}");
+        if pairing && index == 1 {
+            let receipts = hub.completions.lock().unwrap();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[0].0, "complete:turn-1");
+            assert_eq!(receipts[0], receipts[1]);
+            let db = Connection::open(root.path().join("runner-state/continuity.sqlite"))?;
+            let cursor: String = db.query_row("SELECT cursor FROM bindings", [], |r| r.get(0))?;
+            assert_eq!(
+                cursor,
+                if case == "acp-pair-refusal" {
+                    "turn-0"
+                } else {
+                    "turn-1"
+                }
+            );
+        }
+        if pairing {
+            let mut prompts = 0;
+            for home in fs::read_dir(root.path().join("runner-state/work"))? {
+                for file in fs::read_dir(home?.path())? {
+                    if file?
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".acp-prompt-")
+                    {
+                        prompts += 1;
+                    }
+                }
+            }
+            assert_eq!(prompts, index + 1, "replayed a provider prompt");
+        }
         sessions.push(saved(root.path())?);
     }
     server.abort();
@@ -583,5 +655,67 @@ async fn a_managed_first_turn_refused_before_work_saves_no_conversation() -> Res
             .iter()
             .all(|(thread, conversation)| thread.is_none() && conversation.is_none())
     );
+    Ok(())
+}
+
+fn check_pairing(root: &std::path::Path, hub: &Hub, expected: &str, proposed: bool) -> Result<()> {
+    let first = hub.record.lock().unwrap().started[0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = Connection::open(root.join("runner-state/continuity.sqlite"))?;
+    let (owner, cursor, pending): (String, String, bool) = db.query_row(
+        "SELECT owner,cursor,proposal IS NOT NULL FROM bindings",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(owner, "turn-1");
+    assert_eq!(cursor, "turn-0");
+    assert_eq!(pending, proposed);
+    assert_eq!(saved(root)?, vec![(Some(first), Some(expected.into()))]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_work_is_durable_before_the_completion_cursor() -> Result<()> {
+    for case in ["acp-pair-work", "acp-pair-success", "acp-pair-refusal"] {
+        let refused = case == "acp-pair-refusal";
+        let mut bodies = vec![SEED, "Replace conversation"];
+        if !refused {
+            bodies.push("Read replacement");
+        }
+        let (record, sessions) = managed(case, &bodies).await?;
+        assert_eq!(record.started.len(), bodies.len());
+        assert_eq!(record.completed.len(), bodies.len());
+        assert_eq!(record.completed[0]["outcome"], "completed");
+        assert_eq!(
+            record.completed[1]["outcome"],
+            if refused { "failed" } else { "completed" }
+        );
+        if !refused {
+            assert_eq!(record.completed[2]["outcome"], "completed");
+        }
+        assert_eq!(
+            record
+                .deltas
+                .iter()
+                .filter(|s| s.as_str() == "Synthetic partial")
+                .count(),
+            usize::from(case == "acp-pair-work")
+        );
+        let logical = record.started[0].as_str().unwrap();
+        for (i, pairs) in sessions.iter().enumerate() {
+            assert_eq!(record.started[i], logical);
+            let provider = if i == 0 || refused {
+                "old-provider"
+            } else {
+                "new-provider"
+            };
+            assert_eq!(
+                pairs,
+                &vec![(Some(logical.to_owned()), Some(provider.to_owned()))]
+            );
+        }
+    }
     Ok(())
 }

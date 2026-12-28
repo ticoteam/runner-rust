@@ -368,6 +368,14 @@ impl Worker {
         store: &Store,
         id: &str,
     ) -> Result<()> {
+        // Once work is visible the next process must be able to resume it,
+        // even if this process never receives a completion receipt.
+        if let Some(pairing) = &mut report.pairing
+            && self.adapter.confirmed()
+            && let Some(provider) = self.adapter.thread_id()
+        {
+            pairing.observe(store, id, provider)?;
+        }
         for effect in fragments::joined(effects) {
             match effect {
                 Effect::Write(frame) => self.send(&frame).await?,
@@ -512,6 +520,7 @@ fn starts_top_level_tool(event: &Value) -> bool {
 #[derive(Default)]
 struct Report {
     logical_thread: Option<String>,
+    pairing: Option<continuity::Pairing>,
     first_session: Option<continuity::FirstSession>,
     handoff: Option<handoff::Handoff>,
     meter: crate::meter::Meter,
@@ -1663,6 +1672,7 @@ impl Engine {
             }
             report = Report {
                 logical_thread: plan.thread(None).map(str::to_owned),
+                pairing: plan.pairing(),
                 first_session: if call.is_none() && !plan.keeps_thread() {
                     plan.first_session()
                 } else {

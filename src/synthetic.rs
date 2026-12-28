@@ -920,6 +920,31 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(json!({"type":"result","subtype":"success","result":""}))?;
             }
             ("antigravity" | "agy", "session/new" | "session/resume" | "session/load") => {
+                if case.starts_with("acp-pair-") {
+                    match (method, p["sessionId"].as_str()) {
+                        ("session/load", Some("old-provider")) => {
+                            resume_calls += 1;
+                            resumed = true;
+                            send(json!({"id":id,"error":{"code":-32603,"message":"Unavailable"}}))?;
+                            continue;
+                        }
+                        ("session/load", Some("new-provider")) => {
+                            resumed = true;
+                            thread = "new-provider".into();
+                        }
+                        ("session/new", None) => {
+                            thread = if resumed {
+                                "new-provider"
+                            } else {
+                                "old-provider"
+                            }
+                            .into()
+                        }
+                        _ => anyhow::bail!("unexpected synthetic ACP load"),
+                    }
+                    send(answer(json!({"sessionId":thread,"configOptions":[]})))?;
+                    continue;
+                }
                 if let Some(old) = p["sessionId"].as_str() {
                     resumed = true;
                     if case == "acp-refuse-replacement" {
@@ -968,6 +993,47 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 );
                 waiting_for_cancel = false;
                 approval_cancelled = true;
+            }
+            ("antigravity" | "agy", "session/prompt") if case.starts_with("acp-pair-") => {
+                let body = p["prompt"][0]["text"].as_str().unwrap_or_default();
+                anyhow::ensure!(p["sessionId"] == thread);
+                let home = std::env::current_dir()?;
+                anyhow::ensure!(
+                    home.parent()
+                        .is_some_and(|dir| dir.ends_with("runner-state/work"))
+                        && home
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .is_some_and(|v| Uuid::parse_str(v).is_ok())
+                );
+                std::fs::File::create_new(home.join(format!(".acp-prompt-{}", Uuid::new_v4())))?;
+                if body.trim_end().ends_with("Seed ACP fixture") {
+                    anyhow::ensure!(!resumed && thread == "old-provider");
+                } else if body.contains("Read replacement") {
+                    anyhow::ensure!(resumed && thread == "new-provider" && resume_calls == 0);
+                } else {
+                    anyhow::ensure!(resumed && thread == "new-provider" && resume_calls == 1);
+                    if case == "acp-pair-refusal" {
+                        send(json!({"id":id,"error":{"code":-32603,"message":"Unavailable"}}))?;
+                        continue;
+                    }
+                    if case == "acp-pair-work" {
+                        send(
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,
+                            "update":{"sessionUpdate":"agent_message_chunk","messageId":"a",
+                            "content":{"type":"text","text":"Synthetic partial"}}}}),
+                        )?;
+                        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                        while !std::path::Path::new(".finish-synthetic-turn").is_file() {
+                            anyhow::ensure!(
+                                std::time::Instant::now() < until,
+                                "fixture marker absent"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                    }
+                }
+                send(answer(json!({"stopReason":"end_turn"})))?;
             }
             ("antigravity" | "agy", "session/prompt")
                 if matches!(case, "acp-limited" | "acp-held-limit") =>

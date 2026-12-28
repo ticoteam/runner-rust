@@ -2726,6 +2726,9 @@ supplement("gittests", "tests/task_lifecycle", "heartbeat_reports_checkout_phase
 supplement("hosts/claude", "tests/runner", "managed_claude_sets_launch_flags_from_the_selected_logins_probe",
        "thinking_summaries_are_asked_for_with_the_flag_print_mode_reads")
 
+supplement("hosts/antigravity", "tests/acp_boundaries", "replacement_work_is_durable_before_the_completion_cursor",
+       "a_conversation_agy_did_not_resume_is_replaced_and_the_turn_runs_once")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

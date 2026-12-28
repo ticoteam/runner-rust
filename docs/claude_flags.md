@@ -60,18 +60,13 @@ These tests have no direct pinned counterpart:
 | `a_file_replaced_during_its_probe_never_keeps_the_old_version` | Replacement during a reading |
 | `a_failed_probe_keeps_the_record_and_a_failed_launch_reading_is_not_repeated` | Failed readings and output on stderr |
 
-## Integration
+## Managed integration
 
-1. Create one cache with `Adapter::claude_versions(search_path)`. To name its type in a struct, add `pub use claude::flags as claude_flags;` to `src/providers.rs`.
-2. Have readiness call `probe(command, reading)` for each fresh reading.
-3. Before each Claude launch, call `launch(command, read)`. Put the result in `settings["synthetic_integrations"]["claude_version"]` before the kept-process comparison, so a changed version is part of it.
-4. Copy the attempt's bot name to `settings["bot"]`. Without it no title is sent.
-5. Add the case mappings to `scripts/coverage.py`.
+The managed driver takes the selected login’s version from synthetic model discovery, passes the bot name and checks the version before process reuse. A missing probe preserves replay behavior. File stamp caching has direct tests. The development driver launches a fixed synthetic child and never searches for an installed Claude executable.
 
 ## Limits
 
 - No Claude process ran, so the minimum releases are facts from the pin and were not checked against real releases.
-- Until the driver supplies a version and bot name, managed launches keep the fixture behavior.
 - The pin also gates native goals at 2.1.212. That code is outside this assignment and remains ungated here.
 - The pin does not ask the hub for follow-ups when steering is off. Here the driver may fetch one, have it refused and carry it to the next turn.
 - Two launches that miss the cache together each take a reading, as in the pin.
