@@ -18,6 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
+use uuid::Uuid;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Part<'a> {
@@ -69,7 +70,7 @@ pub fn behind(installed: &str, target: &str) -> bool {
 
 const RETRIES: [u64; 5] = [120, 300, 900, 1800, 3600];
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 struct Status {
     target: String,
@@ -90,6 +91,17 @@ struct Status {
 }
 
 impl Status {
+    fn save(&mut self, path: &std::path::Path) {
+        const WARNING: &str = " (retry time was not saved)";
+        if self.unsaved && self.error.ends_with(WARNING) {
+            self.error.truncate(self.error.len() - WARNING.len());
+        }
+        self.unsaved = state::write(path, self).is_err();
+        if self.unsaved {
+            self.error.push_str(WARNING);
+        }
+    }
+
     fn wait(&self, now: f64, born: f64, active: bool, evidence: &Value) -> bool {
         let age = now - self.at;
         if self.state == "updating" {
@@ -161,11 +173,22 @@ fn launcher(settings: &Value) -> &str {
     settings["launcher"].as_str().unwrap_or("synthetic")
 }
 
-/// One owner serializes polls, stream hints and the synthetic POST. The
-/// lifecycle gate remains the point that admits an idle launch exactly once.
+/// An observation is valid only for the policy instance that requested it.
+pub struct Check {
+    owner: Uuid,
+    revision: u64,
+    target: String,
+    reply: Reply,
+}
+
+/// One owner applies observations. Status requests can overlap a launch,
+/// but the lifecycle gate admits only one POST when the runner goes idle.
 pub struct Policy {
     gate: Follower,
+    owner: Uuid,
     revision: u64,
+    replacement: Option<(String, Reply)>,
+    accepted: bool,
     sidecar: Option<Sidecar>,
     main_busy: bool,
     release: String,
@@ -208,9 +231,12 @@ impl Policy {
             status.state = "updating".into();
             status.error = reason;
         }
-        Ok(Self {
+        let mut policy = Self {
             gate: Follower::default(),
+            owner: Uuid::new_v4(),
             revision: 0,
+            replacement: None,
+            accepted: false,
             sidecar,
             main_busy: false,
             release: release.into(),
@@ -223,7 +249,14 @@ impl Policy {
             pending: None,
             path: root.join("update-status.json"),
             status,
-        })
+        };
+        if policy.sidecar.is_none()
+            && (policy.settings["updater_running"] == true
+                || matches!(policy.read_status(), Ok(Some(status)) if status.updater_running))
+        {
+            policy.status.state = "updating".into();
+        }
+        Ok(policy)
     }
 
     fn now(&self) -> f64 {
@@ -259,8 +292,9 @@ impl Policy {
         };
         match saved {
             Ok(Some(status)) if status.target == next.target => *next = status,
-            Err(_) if self.status.target == next.target && self.status.unsaved => {
+            Ok(None) | Err(_) if self.status.target == next.target && self.status.unsaved => {
                 *next = self.status.clone();
+                next.save(&self.path);
             }
             _ => (),
         }
@@ -269,10 +303,7 @@ impl Policy {
                 next.pause(now, reason, false);
                 // A directory in the status slot may prevent replacement.
                 // Keep the in-memory cooldown and leave admission open.
-                next.unsaved = state::write(&self.path, next).is_err();
-                if next.unsaved {
-                    next.error.push_str(" (retry time was not saved)");
-                }
+                next.save(&self.path);
             }
             return Ok(false);
         }
@@ -284,7 +315,7 @@ impl Policy {
                 error: "the update stopped without an outcome".into(),
                 ..Status::default()
             };
-            state::write(&self.path, next)?;
+            next.save(&self.path);
         }
         Ok(!next.wait(now, self.born, self.active, &self.settings))
     }
@@ -317,12 +348,35 @@ impl Policy {
     }
 
     pub async fn observe(&mut self, hub: &Hub, target: &str) -> Result<()> {
+        let check = self.check(hub, target).await;
+        self.finish_check(check)
+    }
+
+    /// Capture the decision revision before waiting for the loopback sidecar.
+    pub fn check(&self, hub: &Hub, target: &str) -> impl Future<Output = Check> + use<> {
+        let owner = self.owner;
         let revision = self.revision;
-        let reply = match &self.sidecar {
-            Some(docker) => docker.status(hub).await,
-            None => Reply::Missing,
-        };
-        self.decide(revision, target, reply)
+        let enabled = self.sidecar.as_ref().is_some_and(|s| s.enabled);
+        let hub = hub.clone();
+        let target = target.to_owned();
+        async move {
+            let reply = if enabled {
+                Sidecar::status(&hub).await
+            } else {
+                Reply::Missing
+            };
+            Check {
+                owner,
+                revision,
+                target,
+                reply,
+            }
+        }
+    }
+
+    pub fn finish_check(&mut self, check: Check) -> Result<()> {
+        ensure!(check.owner == self.owner, "foreign synthetic update check");
+        self.decide(check.revision, &check.target, check.reply)
     }
 
     /// A synchronous hint supplies no sidecar evidence.
@@ -336,7 +390,9 @@ impl Policy {
     }
 
     fn decide(&mut self, revision: u64, target: &str, reply: Reply) -> Result<()> {
-        let stale = revision != self.revision || self.gate.state == Update::Updating;
+        let target = if target.len() <= 100 { target } else { "" };
+        let committed = self.gate.state == Update::Updating;
+        let stale = revision != self.revision || committed || self.accepted;
         let hold = self
             .sidecar
             .as_mut()
@@ -345,20 +401,25 @@ impl Policy {
             reply.outcome(target, &self.release, self.settings["disk_free"].as_u64())
         });
         if stale {
+            if committed && revision == self.revision {
+                // Keep the POST bound to its original target. If it fails,
+                // reconsider the latest replacement before admitting work.
+                let pulling = matches!(outcome, Some(("updating", _)));
+                self.replacement =
+                    (target != self.status.target || pulling).then(|| (target.into(), reply));
+                self.revision += 1;
+            }
             // A launch, timeout or newer observation wins. Evidence of an
             // active updater is the one reason to tighten admission anyway.
             if self.status.state != "updating"
                 && (hold.is_some() || matches!(outcome, Some(("updating", _))))
             {
-                self.status.state = "updating".into();
-                self.status.error = hold.unwrap_or_default();
-                self.revision += 1;
+                self.hold_claims(hold.unwrap_or_default());
             }
             return Ok(());
         }
         self.revision += 1;
         self.known = true;
-        let target = if target.len() <= 100 { target } else { "" };
         let now = self.now();
         let mut next = Status {
             target: target.into(),
@@ -392,14 +453,22 @@ impl Policy {
                 }
             }
         }
-        if due {
+        if due && self.status.target == target {
             self.pending.get_or_insert_with(Instant::now);
         } else {
-            self.pending = None;
+            self.pending = due.then(Instant::now);
         }
         self.gate.decide(self.gate.observe(), due);
         self.status = next;
         Ok(())
+    }
+
+    fn hold_claims(&mut self, reason: String) {
+        self.pending = None;
+        self.gate.decide(self.gate.observe(), false);
+        self.status.state = "updating".into();
+        self.status.error = reason;
+        self.revision += 1;
     }
 
     pub fn draining(&self) -> bool {
@@ -422,6 +491,22 @@ impl Policy {
         if !busy && self.main_busy && self.pending.is_some() {
             return Ok(false);
         }
+        if !busy && self.pending.is_some() {
+            // The updater may have acquired the synthetic lock or saved
+            // a restart hold while the last turn was finishing.
+            if let Some(sidecar) = &mut self.sidecar {
+                if let Some(reason) = sidecar.hold(&Reply::Offline, true) {
+                    self.hold_claims(reason);
+                    return Ok(false);
+                }
+            } else {
+                let target = self.status.target.clone();
+                self.decide(self.revision, &target, Reply::Missing)?;
+                if self.status.state == "updating" {
+                    return Ok(false);
+                }
+            }
+        }
         if busy && let Some(start) = self.pending {
             let elapsed = start.elapsed().as_secs();
             let modern = self.features["runner_drain"] == true;
@@ -438,6 +523,7 @@ impl Policy {
         let allowed = self.gate.allow_claim(busy);
         if self.gate.state == Update::Updating {
             self.revision += 1;
+            self.pending = None;
             self.status.state = "updating".into();
         }
         Ok(allowed)
@@ -448,7 +534,7 @@ impl Policy {
             return Ok(!self.draining());
         }
         self.status.pause(self.now(), "work still running", true);
-        state::write(&self.path, &self.status)?;
+        self.status.save(&self.path);
         self.gate.defer(self.gate.observe());
         self.pending = None;
         self.revision += 1;
@@ -459,7 +545,11 @@ impl Policy {
         if self.gate.state != Update::Updating {
             return Ok(false);
         }
-        self.pending = None;
+        let before = if self.sidecar.is_none() {
+            self.read_status().ok().flatten()
+        } else {
+            None
+        };
         let message = json!({"release":self.status.target});
         let reply = hub.post("synthetic/update", &message, "").await;
         let code = reply
@@ -471,7 +561,9 @@ impl Policy {
             || (self.sidecar.is_some() && code == Some(409));
         self.gate.finished(accepted);
         self.revision += 1;
+        let replacement = self.replacement.take();
         if accepted {
+            self.accepted = true;
             self.status.state = "updating".into();
             return Ok(true);
         }
@@ -508,7 +600,32 @@ impl Policy {
         } else {
             self.status.pause(now, reason, false);
         }
-        state::write(&self.path, &self.status)?;
+        // A later status written by the simulator owns the file. In
+        // particular, a failed POST is not proof the updater did not start.
+        if self.sidecar.is_none()
+            && let Ok(Some(saved)) = self.read_status()
+            && (saved.updater_running || before.as_ref() != Some(&saved))
+        {
+            if saved.updater_running || saved.state == "updating" {
+                self.hold_claims(String::new());
+            } else if saved.target == self.status.target {
+                self.status = saved;
+            }
+        } else {
+            self.status.save(&self.path);
+        }
+        if let Some(sidecar) = &mut self.sidecar
+            && let Some(reason) = sidecar.hold(&Reply::Offline, true)
+        {
+            // A queued answer can predate the restart evidence. Only a
+            // fresh check may acknowledge a hold after the POST failed.
+            if let Some((target, _)) = replacement {
+                self.status.target = target;
+            }
+            self.hold_claims(reason);
+        } else if let Some((target, reply)) = replacement {
+            self.decide(self.revision, &target, reply)?;
+        }
         Ok(false)
     }
 

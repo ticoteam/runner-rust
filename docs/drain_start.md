@@ -72,3 +72,7 @@ No nested agents, local checks, builds or live services were used. First
 compile, hosted validation and retries belong to the coordinated run log.
 Separate model and wait time, cache reads and writes, uncached input,
 output and cost are unknown.
+
+## Hosted results on 2026-12-28
+
+[0598cbc x64](https://github.com/ticoteam/runner-rust/actions/runs/52340546517) passed both schedules. The initial-place peer returned 5.383 ms after the restart and the accepted primary completed 19.415 ms after its decision. The renewed-place peer returned in 5.972 ms and the refused primary completed 5.244 ms after its decision. The second decision was outstanding for 1,013.728 ms. See the [two raw samples in microseconds](results/start-drain-52340546517.json). An unrelated Claude replay failed the overall run. These are individual observations from the synthetic hub.

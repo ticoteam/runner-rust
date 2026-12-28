@@ -50,6 +50,7 @@ struct View {
     answer: Option<Owners>,
     held: Option<BTreeSet<PathBuf>>,
     last: Option<Instant>,
+    low: bool,
 }
 
 struct Candidate {
@@ -192,6 +193,35 @@ impl Live {
         Ok(bytes)
     }
 
+    async fn sweep(
+        &self,
+        root: &Path,
+        low: bool,
+        enough: &impl Fn() -> bool,
+    ) -> Result<Vec<usize>> {
+        let mut counts = Vec::new();
+        loop {
+            let scan = self.clone();
+            let path = root.to_owned();
+            let items = tokio::task::spawn_blocking(move || scan.collect(&path)).await??;
+            let removed = self.batch(root, items, enough).await;
+            let count = removed.len();
+            counts.push(count);
+            self.looked(count);
+            if count < LIMIT || !low || enough() {
+                return Ok(counts);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn looked(&self, count: usize) {
+        let mut view = self.0.lock().unwrap();
+        if count < LIMIT && view.answer.is_some() && view.held.is_some() {
+            view.last = Some(Instant::now());
+        }
+    }
+
     async fn batch(
         &self,
         root: &Path,
@@ -266,6 +296,7 @@ impl SessionSweep {
     }
     pub(crate) fn schedule(&mut self, jobs: &Jobs, held: Option<BTreeSet<PathBuf>>, low: bool) {
         self.live.held(held);
+        self.live.0.lock().unwrap().low = low;
         while self.running.try_join_next().is_some() {}
         if !self.running.is_empty() || !self.live.0.lock().unwrap().due() {
             return;
@@ -273,26 +304,10 @@ impl SessionSweep {
         let root = jobs.root.clone();
         let live = self.live.clone();
         self.running.spawn(async move {
-            loop {
-                let scan = live.clone();
-                let path = root.clone();
-                let Ok(Ok(items)) = tokio::task::spawn_blocking(move || scan.collect(&path)).await
-                else {
-                    break;
-                };
-                let count = live.batch(&root, items, &|| false).await.len();
-                if count < LIMIT {
-                    let mut view = live.0.lock().unwrap();
-                    if view.answer.is_some() && view.held.is_some() {
-                        view.last = Some(Instant::now());
-                    }
-                    break;
-                }
-                if !low {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            // Count only fresh capacity readings. Archived Git data can
+            // consume most of the logical bytes in a removed directory.
+            let enough = || low && !live.0.lock().unwrap().low;
+            let _ = live.sweep(&root, low, &enough).await;
         });
     }
     pub(crate) async fn finish(&mut self) {

@@ -1,0 +1,20 @@
+[
+  {
+    "decision_to_primary_complete_us": 19415,
+    "notice_to_restart_us": 3283,
+    "peer_place": "initial",
+    "place_to_peer_complete_us": 14165,
+    "primary_status": 200,
+    "restart_to_peer_complete_us": 5383,
+    "started_to_decision_us": 8708
+  },
+  {
+    "decision_to_primary_complete_us": 5244,
+    "notice_to_restart_us": 3745,
+    "peer_place": "renewed",
+    "place_to_peer_complete_us": 9741,
+    "primary_status": 409,
+    "restart_to_peer_complete_us": 5972,
+    "started_to_decision_us": 1013728
+  }
+]

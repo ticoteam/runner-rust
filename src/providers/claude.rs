@@ -487,13 +487,11 @@ impl Adapter {
             state.echo_by = None;
         }
         if main
-            && matches!(
-                string(&frame["type"]),
-                "assistant" | "stream_event" | "result"
-            )
+            && matches!(string(&frame["type"]), "assistant" | "stream_event")
+            && state.summary_by.take().is_some()
         {
-            state.awaiting_summary = false;
-            state.summary_by = None;
+            // Model work has resumed. Never apply a prior result mid-reply.
+            state.answered = None;
         }
         if main && frame["type"] == "user" && state.replay(frame) {
             return;
@@ -686,8 +684,11 @@ impl Adapter {
         let task = string(&frame["task_id"]);
         match string(&frame["subtype"]) {
             "init" if main => {
-                self.turn.claude.awaiting_summary = false;
-                self.turn.claude.summary_by = None;
+                if self.turn.claude.awaiting_summary {
+                    self.turn.claude.answered = None;
+                    self.turn.claude.awaiting_summary = false;
+                    self.turn.claude.summary_by = None;
+                }
                 if let Some(sid) = frame["session_id"].as_str().filter(|sid| !sid.is_empty()) {
                     self.thread = Some(sid.to_owned());
                     self.confirmed = true;
@@ -702,16 +703,6 @@ impl Adapter {
                     .filter(|task| task["ambient"] != true && task["awaited"] != true)
                     .map(|task| string(&task["task_id"]).to_owned())
                     .collect();
-                // Give an already queued summary a chance to arrive. A
-                // notification does not promise that another init will follow.
-                let state = &mut self.turn.claude;
-                if !state.background.is_empty() {
-                    state.summary_by = None;
-                } else if state.awaiting_summary && state.answered.is_some() {
-                    state
-                        .summary_by
-                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(500));
-                }
                 self.claude_finish_ready();
             }
             "task_started" => {
@@ -957,11 +948,20 @@ impl Adapter {
 
     fn claude_finish_ready(&mut self) {
         let state = &mut self.turn.claude;
-        if state.background.is_empty()
-            && !state.awaiting_summary
-            && self.turn.interrupt.is_none()
-            && let Some(answer) = state.answered.take()
-        {
+        // Either the first result or the last empty snapshot can arrive
+        // first. Only start waiting for a possible second init once both
+        // have arrived. Some CLI sessions stay silent after a notification.
+        if !state.background.is_empty() || self.turn.interrupt.is_some() {
+            state.summary_by = None;
+            return;
+        }
+        if state.awaiting_summary && state.answered.is_some() {
+            state
+                .summary_by
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(500));
+            return;
+        }
+        if let Some(answer) = state.answered.take() {
             if let Some(text) = answer.text {
                 self.turn.reply = text;
             }
@@ -1095,6 +1095,35 @@ mod tests {
         assert!(row(&effects, "diagnostic")["end_reason"].is_string());
         assert_eq!(row(&effects, "turn_failed")["limit"], false);
         assert_eq!(a.claude_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notification_before_the_first_result_can_end_quietly_or_start_a_summary() {
+        for follow in [false, true] {
+            let mut a = Adapter::new("claude", json!({})).unwrap();
+            a.begin("question");
+            a.receive(json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"one"}]}));
+            a.receive(json!({"type":"system","subtype":"task_notification","task_id":"one","status":"completed"}));
+            a.receive(json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+            assert!(a.claude_deadline().is_none());
+            a.receive(json!({"type":"assistant","message":{"content":[]}}));
+            a.receive(json!({"type":"result","result":"first"}));
+            assert!(a.active());
+            let at = a.claude_deadline().unwrap();
+            assert_eq!(at, Instant::now() + Duration::from_millis(500));
+            let events = if follow {
+                a.receive(json!({"type":"system","subtype":"init","session_id":"continued"}));
+                sleep_until(at).await;
+                assert!(a.claude_summary_ready().is_none());
+                assert!(a.active());
+                a.receive(json!({"type":"result","result":"second"}))
+            } else {
+                sleep_until(at).await;
+                a.claude_summary_ready().unwrap()
+            };
+            assert_eq!(row(&events, "turn_completed")["kind"], "turn_completed");
+            assert!(!a.active());
+        }
     }
 
     #[tokio::test(start_paused = true)]

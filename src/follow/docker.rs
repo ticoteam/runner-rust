@@ -105,10 +105,7 @@ pub(super) struct Sidecar {
 }
 
 impl Sidecar {
-    pub async fn status(&self, hub: &Hub) -> Reply {
-        if !self.enabled {
-            return Reply::Missing;
-        }
+    pub async fn status(hub: &Hub) -> Reply {
         match hub.get("synthetic/update/status").await {
             Ok(body) => Reply::Status(body),
             Err(error) => match error.downcast_ref::<Refusal>() {

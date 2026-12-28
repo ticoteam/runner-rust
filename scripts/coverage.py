@@ -1585,6 +1585,24 @@ relate("gittests", "src/jobs/worktrees/memory/publication/tests",
        "memory_notes_keep_both_appends_but_state_conflicts_stay_local",
        "memory_notes_both_checkouts_added_to_keep_both_sides_and_push")
 
+for case, checks in {
+    "a_check_that_ends_after_the_update_started_leaves_it_running":
+        ["delayed_idle_cannot_reopen_an_accepted_launch"],
+    "a_docker_restart_seen_by_a_stale_check_still_holds_claims":
+        ["late_restart_survives_a_lost_reply_and_policy_restart",
+         "queued_terminal_cannot_clear_a_later_restart_on_refusal"],
+    "a_drain_timeout_never_clears_a_newer_pending_update":
+        ["replacement_has_its_own_drain_and_stale_checks_cannot_restart_it",
+         "refusal_preserves_latest_replacement_and_original_cooldown"],
+    "a_live_updater_holds_even_with_stale_status_or_a_new_target_and_a_dead_one_can_retry":
+        ["failed_post_cannot_erase_a_live_replacement_status",
+         "idle_rechecks_saved_holds_before_posting"],
+    "unfinished_drains_release_claims_on_the_short_schedule_and_reset_after_a_new_release":
+        ["unwritable_deferral_retains_the_retry_deadline_until_repaired"],
+}.items():
+    for check in checks:
+        supplement("follow", "tests/follow_races", check, case)
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

@@ -41,34 +41,54 @@ async fn fresh_answers_and_live_holds_protect_sessions_across_batches() -> Resul
     let temp = tempfile::tempdir()?;
     let jobs = Jobs::new(temp.path())?;
     let gone = project(&jobs, "gone").await?;
+    // Two fixture repositories per departed bot respect the normal
+    // 30-session admission cap while exercising 32 and 31 eligible trees.
+    let extra = project(&jobs, "extra").await?;
+    let qa = project(&jobs, "qa").await?;
+    let more = project(&jobs, "more").await?;
     let back = project(&jobs, "back").await?;
     let here = project(&jobs, "here").await?;
     let draft = checkout(&jobs, &gone, "gone", "draft", 800).await?;
     let unpushed = git(&draft, &["rev-parse", "HEAD"]).await?;
-    let mut controls = Vec::new();
-    for n in 0..11 {
-        controls.push(checkout(&jobs, &gone, "gone", &format!("clean{n}"), 1000 + n).await?);
+    let mut first = vec![draft.clone()];
+    let mut second = Vec::new();
+    for n in 0..31 {
+        let id = format!("clean{n}");
+        let source = if n < 16 { &gone } else { &extra };
+        first.push(checkout(&jobs, source, "gone", &id, 1000 + n).await?);
+        let source = if n < 16 { &qa } else { &more };
+        second.push(checkout(&jobs, source, "qa", &id, 2000 + n).await?);
     }
-    let recent = checkout(&jobs, &gone, "gone", "recent", 0).await?;
+    let recent = checkout(&jobs, &qa, "qa", "recent", 0).await?;
     let returning = checkout(&jobs, &back, "back", "open", 400).await?;
     let current = checkout(&jobs, &here, "here", "paused", 300).await?;
+    let active = checkout(&jobs, &here, "here", "open", 301).await?;
     let held = checkout(&jobs, &gone, "gone", "held", 600).await?;
     let sweep = SessionSweep::default();
     let live = &sweep.live;
+    let due = || live.0.lock().unwrap().due();
     live.held(Some(BTreeSet::new()));
-    assert!(live.collect(&jobs.root)?.is_empty());
+    assert!(!due() && live.collect(&jobs.root)?.is_empty());
     let both = json!([{"bot":"here"},{"bot":"back"}]);
     sweep.answer(&both);
     live.held(None);
-    assert!(live.collect(&jobs.root)?.is_empty());
+    assert!(!due() && live.collect(&jobs.root)?.is_empty());
     let holds = BTreeSet::from([held.strip_prefix(&gone.workspace)?.join("notes")]);
     live.held(Some(holds.clone()));
+    assert!(due());
+    assert_eq!(live.collect(&jobs.root)?.len(), 63);
+    let low = live
+        .sweep(&jobs.root, true, &|| !first[31].exists())
+        .await?;
+    assert_eq!(low, [10, 10, 10, 2]);
+    assert!(!due() && first.iter().all(|p| !p.exists()));
+    assert!(second.iter().all(|p| p.exists()));
     let old = live.collect(&jobs.root)?;
-    assert_eq!(old.len(), 12);
+    assert_eq!(old.len(), 31);
     sweep.wake();
-    live.held(Some(holds.clone()));
+    live.held(Some(holds));
     assert!(live.batch(&jobs.root, old, &|| false).await.is_empty());
-    assert!(live.collect(&jobs.root)?.is_empty());
+    assert!(!due() && live.collect(&jobs.root)?.is_empty());
     sweep.answer(&json!([{"bot":"here"},{"bot":"other","config":{"repo":"demo/back"}}]));
     assert!(
         live.collect(&jobs.root)?
@@ -76,30 +96,26 @@ async fn fresh_answers_and_live_holds_protect_sessions_across_batches() -> Resul
             .all(|item| item.bot != "back")
     );
     sweep.answer(&json!([{"bot":"here"}]));
+    assert!(due());
     let pending = live.collect(&jobs.root)?;
-    assert_eq!(pending.len(), 13);
+    assert_eq!(pending.len(), 32);
     assert_eq!(pending[0].tree.dir, returning);
     // Rediscovery would mask the race. Use the original candidate vector.
     sweep.answer(&both);
-    let first = live.batch(&jobs.root, pending, &|| false).await;
-    assert_eq!(first.len(), 10);
-    assert!(first.iter().all(|size| *size > 0));
-    assert!(!draft.exists() && !controls[8].exists() && controls[9].exists());
-    let remaining = live.collect(&jobs.root)?;
-    assert_eq!(remaining.len(), 2);
-    let second = live
-        .batch(&jobs.root, remaining, &|| !controls[9].exists())
-        .await;
-    assert_eq!(second.len(), 1);
-    assert!(controls[10].exists());
-    let last = live
-        .batch(&jobs.root, live.collect(&jobs.root)?, &|| false)
-        .await;
-    assert_eq!(last.len(), 1);
-    for path in [&recent, &returning, &current, &held] {
+    let removed = live.batch(&jobs.root, pending, &|| false).await;
+    assert_eq!(removed.len(), 10);
+    assert!(removed.iter().all(|size| *size > 0));
+    live.looked(removed.len());
+    assert!(!second[9].exists() && second[10].exists());
+    let mut counts = vec![removed.len()];
+    while due() {
+        counts.extend(live.sweep(&jobs.root, false, &|| false).await?);
+    }
+    assert_eq!(counts, [10, 10, 10, 1]);
+    for path in [&recent, &returning, &active, &current, &held] {
         assert!(path.join("notes").is_file());
     }
-    assert!(controls.iter().all(|path| !path.exists()));
+    assert!(second.iter().all(|path| !path.exists()));
     assert_eq!(
         git(&gone.base, &["rev-parse", "tico-session/draft"]).await?,
         unpushed
