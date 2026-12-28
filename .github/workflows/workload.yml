@@ -53,6 +53,7 @@ jobs:
           failed=0
           for turns in 1 10 30; do
             python3 scripts/turns.py python-paced "$turns" || failed=1
+            python3 scripts/turns.py python-controls "$turns" || failed=1
           done
           exit "$failed"
       - name: Keep numeric fragment samples

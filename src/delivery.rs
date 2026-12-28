@@ -451,7 +451,7 @@ impl Pump {
                 let ages: Vec<_> = queue
                     .iter()
                     .take_while(|p| p.row.seq <= range.last)
-                    .filter(|p| p.row.kind == "delta")
+                    .filter(|p| matches!(p.row.kind.as_str(), "delta" | "tool"))
                     .map(|p| {
                         (
                             p.row.seq,

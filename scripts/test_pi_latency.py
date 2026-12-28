@@ -46,6 +46,32 @@ class FirstOutput(unittest.TestCase):
                 self.assertEqual([entry[4] for entry in raw[:width]],
                                  [500_000 + i * 1000 for i in reversed(range(width))])
 
+    def test_tool_controls_at_exact_fragment_boundaries(self):
+        sample, trace = Sample(controls=True), io.BytesIO()
+        events = []
+        for start in range(0, 2000, 400):
+            if start:
+                for phase in ("start", "end"):
+                    events.append({"kind": "tool", "payload": {
+                        "phase": "tool_execution_" + phase, "tool": f"fixture_{start}_1000000"}})
+            text = "".join(f"{i}:0:1000000|" for i in range(start, start + 400))
+            events.append({"kind": "delta", "payload": {"text": text}})
+        for seq, event in enumerate(events, 1):
+            event["seq"] = seq
+        ages = [[event["seq"], 200_000] for event in events]
+        trace.write(b"PACE " + json.dumps([0, 1_700_000, ages]).encode() + b"\n")
+        sample.accept("job0", {"events": events}, 2_000_000)
+        row = {"round": 1, "turns": 1}
+        with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
+            sample.finish(trace, row)
+            controls = json.loads(Path("samples/pi-tools-1-1.controls.json").read_text())
+            self.assertEqual(len(controls["samples"]), 8)
+        self.assertEqual(row["tool_ms"], [1.0] * 4)
+        self.assertEqual(row["tool_from_commit_ms"], [0.5] * 4)
+        for wrong in (events[1:], [events[0], events[2]], [events[0], events[1], events[1]]):
+            with self.assertRaises(AssertionError):
+                Sample(controls=True).accept("job0", {"events": wrong}, 2_000_000)
+
     def test_rejects_oversize_rows_bad_order_and_impossible_times(self):
         with self.assertRaises(AssertionError):
             replay(2000)

@@ -83,12 +83,22 @@ def main():
             continue
         answer = "Synthetic reply"
         if "fixture-paced-2000" in frame["message"]:
+            import re
             import time
+            controls = re.search(r"fixture-paced-2000-tools-(\d{1,2})\b", frame["message"])
+            if controls:
+                slot = int(controls[1])
+                assert slot < 30
+                time.sleep(slot * 0.007)
             base = time.monotonic_ns()
             for n in range(2000):
                 wait = base + n * 10_000_000 - time.monotonic_ns()
                 if wait > 0:
                     time.sleep(wait / 1e9)
+                if controls and n in (400, 800, 1200, 1600):
+                    for phase in ("start", "end"):
+                        send(type="tool_execution_" + phase,
+                             toolCallId=f"pair-{n}", toolName=f"fixture_{n}_{time.time_ns()}")
                 late = time.monotonic_ns() - base - n * 10_000_000
                 marker = f"{n}:{late}:{time.time_ns()}|"
                 send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": marker})

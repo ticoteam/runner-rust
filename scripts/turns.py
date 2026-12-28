@@ -1,4 +1,4 @@
-"""A separate elapsed full-process workload. No paced text or simulated time."""
+"""Elapsed full-process controls, barriers, and paced Python Pi workloads."""
 import json
 import os
 from pathlib import Path
@@ -45,7 +45,8 @@ class Turns(Hub):
         self.deferred = set()
         self.completions = set()
         self.events = {}
-        self.sample = Sample() if row["mix"] == "python-paced" else None
+        self.controls = row["mix"] == "python-controls"
+        self.sample = Sample(controls=self.controls) if self.controls or row["mix"] == "python-paced" else None
         self.owner = None
         self.prompted = set()
         self.acked = set()
@@ -107,6 +108,7 @@ class Turns(Hub):
                     "config": {"runtime": runtime, "model": "fixture",
                                "synthetic_case": "measure-prompt" if self.record["mix"] == "pi-held" else "ok"},
                     "message": {"id": key, "from_actor": "human:test", "body": (
+                        f"fixture-paced-2000-tools-{i}" if self.controls else
                         "fixture-paced-2000" if self.sample else
                         "hold-for-pi-measurement" if self.record["mix"] == "python-held" else "reply")},
                     "start_reservation_seconds": 30,
@@ -139,6 +141,11 @@ class Turns(Hub):
                 return {"lease_seconds": 60}
             elif op == "events":
                 assert key in self.starts
+                if self.controls:
+                    # One serialized synthetic hub service time per request.
+                    # Timestamp after the delay, before acknowledging the batch.
+                    time.sleep(0.003 + 0.000015 * len(body["events"]))
+                    received = time.time_ns()
                 if self.sample:
                     self.sample.accept(key, body, received)
                 for event in body["events"]:
@@ -253,7 +260,7 @@ if __name__ == "__main__":
         raise SystemExit("Run with assertions on the standard x64 hosted workflow")
     if len(sys.argv) == 3:
         mix, size = sys.argv[1:]
-        assert mix in ("mixed", "pi", "pi-held", "python", "python-held", "python-paced") and size in ("1", "10", "30")
+        assert mix in ("mixed", "pi", "pi-held", "python", "python-held", "python-paced", "python-controls") and size in ("1", "10", "30")
         raise SystemExit(0 if measure(int(size), mix) else 1)
     # Matched comparison. Alternate first provider by load and round.
     failed = False
