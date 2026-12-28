@@ -1,12 +1,13 @@
 //! Process-boundary contract checks. The pinned fixture checkout is data.
 //! No fixture code is executed. Failures identify the first differing field,
 //! never the contents of a prompt, provider reply or stdin frame.
+#![cfg(unix)]
 use runner_rust::providers::{Adapter, Effect, shell_fields};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -139,7 +140,13 @@ impl Trace {
 // A tiny fake reads stdin when the trace calls for a write and emits provider
 // stdout one line at a time. Each invocation sees one spawn-to-exit interval.
 const CLI: &str = r#"
-import json, sys
+import json, signal, sys, time
+signal.alarm(20)
+term = False
+def received(*args):
+    global term
+    term = True
+signal.signal(signal.SIGTERM, received)
 with open(sys.argv[1], encoding='utf-8') as source:
     for line in source:
         rec = json.loads(line)
@@ -150,7 +157,12 @@ with open(sys.argv[1], encoding='utf-8') as source:
         elif rec['dir'] == 'close':
             if sys.stdin.readline():
                 sys.exit(101)
+        elif rec['dir'] == 'signal':
+            print('ready', flush=True)
+            while not term:
+                time.sleep(0.005)
         elif rec['dir'] == 'exit':
+            sys.stderr.write(rec.get('stderr', ''))
             sys.exit(rec['code'] % 256)
 "#;
 
@@ -199,7 +211,7 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take();
@@ -241,10 +253,17 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
                         row["signal"] == "TERM"
                             && matches!(stop.pop_front(), Some(Effect::Terminate))
                     );
+                    let mut ready = String::new();
+                    stdout.read_line(&mut ready).unwrap();
+                    assert!(ready == "ready\n", "missing synthetic signal boundary");
+                    // SAFETY: the direct fake child has not yet been waited on.
+                    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },0);
                     vec![]
                 }
                 "exit" => {
                     let code = row["code"].as_i64().unwrap() as i32;
+                    let mut stderr = String::new();
+                    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
                     let status = child.wait().unwrap();
                     assert_eq!(
                         status.code(),
@@ -252,14 +271,14 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
                         "{name} fake process exit"
                     );
                     exited = true;
-                    adapter.exit(code, row["stderr"].as_str().unwrap_or(""))
+                    adapter.exit(code, &stderr)
                 }
                 _ => panic!("unexpected replay boundary"),
             };
             trace.append(runtime, &raw, effects, &mut adapter);
         }
         assert!(
-            exited && trace.actions.is_empty() && trace.writes.is_empty(),
+            exited && trace.actions.is_empty() && trace.writes.is_empty() && stop.is_empty(),
             "{name} unfinished replay"
         );
         assert!(!adapter.active(), "{name} did not terminate");

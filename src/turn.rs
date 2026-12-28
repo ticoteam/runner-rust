@@ -1,0 +1,540 @@
+use crate::{
+    accounts::{Accounts, Lease},
+    delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
+    hub::{Ack, Hub, Place, Refusal, Renewal, segment},
+    integrations::Integrations,
+    lifecycle::{Keeper, Phase},
+    providers::{Adapter, Effect, choices, history},
+    state::{self, Store},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
+    sync::{Notify, watch},
+    time::{Instant, sleep, sleep_until},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Control {
+    Run,
+    Interrupt,
+    Lost,
+}
+
+struct Worker {
+    child: Child,
+    output: Lines<BufReader<ChildStdout>>,
+    adapter: Adapter,
+}
+impl Worker {
+    fn launch(root: &Path, settings: &Value, relay: &crate::integrations::Lease) -> Result<Self> {
+        let runtime = settings["runtime"].as_str().context("runtime missing")?;
+        let adapter = Adapter::new(runtime, settings.clone())?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args([
+            "__synthetic",
+            runtime,
+            settings["synthetic_case"].as_str().unwrap_or("ok"),
+        ])
+        .args(adapter.args())
+        .env_clear()
+        .envs(relay.environment())
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let output = BufReader::new(child.stdout.take().context("missing pipe")?).lines();
+        Ok(Self {
+            child,
+            output,
+            adapter,
+        })
+    }
+
+    async fn apply(
+        &mut self,
+        effects: Vec<Effect>,
+        stream: &Stream,
+        report: &mut Report,
+    ) -> Result<()> {
+        for effect in effects {
+            match effect {
+                Effect::Write(frame) => {
+                    let input = self.child.stdin.as_mut().context("closed child input")?;
+                    input.write_all(format!("{frame}\n").as_bytes()).await?;
+                }
+                Effect::Close => {
+                    self.child.stdin.take();
+                }
+                Effect::Terminate => {
+                    let _ = self.child.kill().await;
+                }
+                Effect::Event(mut event) => {
+                    if let Some(account) = &report.account {
+                        account.record(&event);
+                    }
+                    let kind = event
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("kind"))
+                        .context("invalid event")?;
+                    let kind = kind.as_str().context("expected event name")?;
+                    match kind {
+                        "turn_completed" => {
+                            report.outcome = if event["status"] == "interrupted" {
+                                "interrupted"
+                            } else {
+                                "completed"
+                            };
+                            continue;
+                        }
+                        "turn_failed" => {
+                            report.outcome = "failed";
+                            report.limit = event["limit"] == true;
+                            report.error = event["error"].clone();
+                            continue;
+                        }
+                        "thread_confirmed" => continue,
+                        "message" => {
+                            if let Some(text) = event["text"].as_str() {
+                                report.text = text.into();
+                            }
+                        }
+                        "delta" if event["delta_kind"] != "thought" => {
+                            if event["delta_kind"].is_null() {
+                                event["delta_kind"] = json!("text");
+                            }
+                            report
+                                .partial
+                                .push_str(event["text"].as_str().unwrap_or_default());
+                        }
+                        "tool" => report.used_tool = true,
+                        "steer_refused" => report.refused = true,
+                        _ => (),
+                    }
+                    stream.append(kind, event).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    account: Option<Lease>,
+    outcome: &'static str,
+    text: String,
+    partial: String,
+    error: Value,
+    limit: bool,
+    used_tool: bool,
+    refused: bool,
+}
+impl Report {
+    fn completion(self, session: &str) -> Value {
+        let mut body = json!({"outcome":self.outcome,"text":if self.text.is_empty(){self.partial}else{self.text},
+            "session":{"kind":session,"why":if session=="new"{"first"}else{"continuity"}}});
+        if self.error.is_string() {
+            body["error"] = self.error;
+        }
+        body
+    }
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    pub hub: Hub,
+    pub store: Store,
+    pub accounts: Accounts,
+    pub integrations: Integrations,
+    delivery: Delivery,
+    keeper: Arc<Mutex<Keeper<Worker>>>,
+}
+impl Engine {
+    pub fn new(config: &state::Config) -> Result<Self> {
+        let hub = Hub::new(&config.url)?;
+        let store = config.store()?;
+        let integrations = Integrations::new(hub.clone(), &store.0)?;
+        integrations.set_screen(config.screen);
+        Ok(Self {
+            hub,
+            store,
+            accounts: Accounts::new(config)?,
+            integrations,
+            delivery: Delivery::default(),
+            keeper: Arc::default(),
+        })
+    }
+    pub fn reap(&self, end: &[String]) {
+        self.keeper
+            .lock()
+            .unwrap()
+            .reap(Duration::from_secs(300), |w| {
+                !w.adapter
+                    .thread_id()
+                    .is_some_and(|id| end.iter().any(|v| v == id))
+            });
+    }
+    fn publisher(
+        &self,
+    ) -> impl Fn(Upload) -> std::pin::Pin<Box<dyn Future<Output = Result<Receipt>> + Send>>
+    + Send
+    + Sync
+    + use<> {
+        let hub = self.hub.clone();
+        move |u| {
+            let hub = hub.clone();
+            Box::pin(async move {
+                let path = format!("attempts/{}/events", segment(&u.attempt)?);
+                match hub.post(&path, &json!({"events":u.events}), &u.key).await {
+                    Ok(answer) => Ok(Receipt::Ack(serde_json::from_value::<Ack>(answer)?.ack_seq)),
+                    Err(e) => match e.downcast_ref::<Refusal>() {
+                        Some(r) if r.status == 413 => Ok(Receipt::TooLarge),
+                        Some(r) if r.status == 422 && r.detail.contains("planned_drain") => {
+                            Ok(Receipt::LegacyDrain)
+                        }
+                        Some(r) if r.lost() => Ok(Receipt::Lost),
+                        _ => Err(e),
+                    },
+                }
+            })
+        }
+    }
+    async fn complete(&self, id: &str, body: &Value) -> Result<()> {
+        match self
+            .hub
+            .post(
+                &format!("attempts/{id}/complete"),
+                body,
+                &format!("complete:{id}"),
+            )
+            .await
+        {
+            Ok(_) => (),
+            Err(e) if e.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => (),
+            Err(e) => return Err(e),
+        }
+        self.store.finish(id)
+    }
+    pub async fn recover(&self) -> Result<()> {
+        self.delivery
+            .recover(&self.store.0, self.publisher())
+            .await?;
+        for entry in std::fs::read_dir(self.store.0.join("pending"))? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let id = segment(
+                path.file_stem()
+                    .and_then(|n| n.to_str())
+                    .context("bad pending id")?,
+            )?;
+            let mut body: Value = state::read(&path)?;
+            match self.delivery.start(&self.store.0, id, self.publisher()) {
+                Ok(stream) => body["last_seq"] = json!(stream.finish().await?),
+                Err(err) if err.is::<LeaseLost>() => {
+                    self.store.finish(id)?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            self.complete(id, &body).await?;
+        }
+        Ok(())
+    }
+    pub async fn run(
+        &self,
+        attempt: Value,
+        control: watch::Sender<Control>,
+        wake: Arc<Notify>,
+        places: bool,
+    ) -> Result<()> {
+        let id = segment(attempt["id"].as_str().context("missing attempt id")?)?;
+        if self.store.done(id)?.exists() {
+            return Ok(());
+        }
+        let lease = attempt["lease_seconds"].as_f64().unwrap_or(60.);
+        let start = Instant::now();
+        let body =
+            json!({"outcome":"interrupted","text":"","error":"runner restarted during turn"});
+        state::write(&self.store.pending(id)?, &body)?;
+        let mut lost = control.subscribe();
+        let renew = tokio::spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
+        let result = tokio::select! {
+            biased;
+            _=lost.wait_for(|v|*v==Control::Lost)=>Err(LeaseLost.into()),
+            result=self.execute(id,&attempt,control.subscribe(),wake,places)=>result,
+        };
+        renew.abort();
+        if result.as_ref().err().is_some_and(|e| {
+            e.is::<LeaseLost>() || e.downcast_ref::<Refusal>().is_some_and(Refusal::lost)
+        }) {
+            self.store.finish(id)?;
+            return Ok(());
+        }
+        self.store.flight("runner.turn",json!({"attempt":id,"bot":attempt["bot"],"runtime":attempt["config"]["runtime"],
+            "total_ms":start.elapsed().as_millis(),"outcome":if result.is_ok(){"reported"}else{"pending"}}))?;
+        result
+    }
+
+    async fn execute(
+        &self,
+        id: &str,
+        attempt: &Value,
+        mut control: watch::Receiver<Control>,
+        wake: Arc<Notify>,
+        places: bool,
+    ) -> Result<()> {
+        if places && attempt["start_reserved"] != true {
+            loop {
+                let answer: Place = serde_json::from_value(
+                    self.hub
+                        .post(&format!("attempts/{id}/start-place"), &json!({}), "")
+                        .await?,
+                )?;
+                if answer.stop == Some(true) || *control.borrow() != Control::Run {
+                    return self
+                        .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
+                        .await;
+                }
+                if answer.reserved {
+                    break;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        }
+        let stream = self.delivery.start(&self.store.0, id, self.publisher())?;
+        let mut options = choices(&attempt["config"]).into_iter().peekable();
+        let mut report = Report {
+            outcome: "failed",
+            error: json!("no available provider"),
+            ..Default::default()
+        };
+        let mut session = "new";
+        let fresh = attempt["fresh_session"] == true;
+        let mut first = true;
+        while let Some(mut settings) = options.next() {
+            let Ok(account) = self.accounts.choose(attempt, &settings) else {
+                continue;
+            };
+            settings["profile"] = json!(account.profile);
+            settings["source"] = json!(account.source);
+            settings["subscription"] = json!(account.subscription);
+            let relay = self.integrations.start_turn(id, &settings).await?;
+            let keep = !fresh && relay.environment().is_empty();
+            let key = state::session(attempt, &settings);
+            let path = self.store.0.join("threads").join(format!("{key}.json"));
+            let folder = self.store.0.join("work").join(&key);
+            ensure!(!folder.is_symlink());
+            std::fs::create_dir_all(&folder)?;
+            if !fresh && path.exists() {
+                settings["thread_id"] = state::read(&path)?;
+                session = "resumed";
+            } else {
+                session = "new";
+            }
+            let mut warm = if keep {
+                self.keeper.lock().unwrap().take(&key)
+            } else {
+                None
+            };
+            let mut worker = if let Some(w) = warm.as_mut()
+                && w.child.try_wait()?.is_none()
+            {
+                session = "kept";
+                warm.take().unwrap()
+            } else {
+                Worker::launch(&folder, &settings, &relay)?
+            };
+            if first {
+                let started = json!({"thread_id":worker.adapter.thread_id()});
+                self.hub
+                    .post(
+                        &format!("attempts/{id}/started"),
+                        &started,
+                        &format!("started:{id}"),
+                    )
+                    .await?;
+                stream.append("status", json!({"waiting":""})).await?;
+            }
+            let prompt = attempt["message"]["body"]
+                .as_str()
+                .or_else(|| attempt["prompt"].as_str())
+                .unwrap_or("");
+            let prompt = if first && session != "new" {
+                prompt.to_owned()
+            } else {
+                format!("{}{}", history(attempt, 8192), prompt)
+            };
+            report = Report {
+                account: Some(account),
+                ..Default::default()
+            };
+            self.drive(
+                &mut worker,
+                &stream,
+                &mut control,
+                &wake,
+                (id, &prompt),
+                &mut report,
+            )
+            .await?;
+            if let Some(bot) = attempt["bot"].as_str()
+                && settings["files"]["publish"].is_array()
+            {
+                self.integrations
+                    .publish_turn(bot, id, &folder, &settings)
+                    .await?;
+            }
+            report.account.take();
+            if !fresh
+                && worker.adapter.confirmed()
+                && let Some(thread) = worker.adapter.thread_id()
+            {
+                state::write(&path, &thread)?;
+            }
+            if keep
+                && report.outcome == "completed"
+                && !worker.adapter.active()
+                && worker.child.try_wait()?.is_none()
+            {
+                let parked = self.keeper.lock().unwrap().park(
+                    &key,
+                    worker,
+                    Phase::Ended,
+                    *control.borrow() == Control::Lost,
+                );
+                if let Ok(ticket) = parked {
+                    self.keeper
+                        .lock()
+                        .unwrap()
+                        .resolve(ticket, *control.borrow() == Control::Lost);
+                }
+            }
+            if !report.limit || report.used_tool || options.peek().is_none() {
+                break;
+            }
+            stream
+                .append(
+                    "diagnostic",
+                    json!({"text":"Trying the next available provider."}),
+                )
+                .await?;
+            first = false;
+        }
+        let mut body = report.completion(session);
+        let pending = self.store.pending(id)?;
+        state::write(&pending, &body)?;
+        body["last_seq"] = json!(stream.finish().await?);
+        state::write(&pending, &body)?;
+        self.complete(id, &body).await
+    }
+
+    async fn drive(
+        &self,
+        worker: &mut Worker,
+        stream: &Stream,
+        control: &mut watch::Receiver<Control>,
+        wake: &Notify,
+        request: (&str, &str),
+        report: &mut Report,
+    ) -> Result<()> {
+        let (id, prompt) = request;
+        let mut sent = HashSet::new();
+        let mut effects = worker.adapter.begin(prompt);
+        let mut poll = Instant::now() + Duration::from_secs(1);
+        let mut grace = None;
+        loop {
+            worker.apply(effects, stream, report).await?;
+            if !worker.adapter.active() {
+                break;
+            }
+            if *control.borrow() != Control::Run && grace.is_none() {
+                grace = Some(Instant::now() + Duration::from_secs(2));
+                effects = worker.adapter.interrupt();
+                continue;
+            }
+            effects = tokio::select! {
+                line=worker.output.next_line()=>match line? {
+                    Some(line)=>worker.adapter.line(&line),
+                    None=>{let code=worker.child.wait().await?.code().unwrap_or(-1); worker.adapter.exit(code,"")}
+                },
+                _=control.changed(),if grace.is_none()=>Vec::new(),
+                _=async{if let Some(t)=grace{sleep_until(t).await}},if grace.is_some()=>{
+                    let _=worker.child.kill().await;
+                    worker.adapter.exit(-1,"")
+                }
+                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if grace.is_none()=>{
+                    poll=Instant::now()+Duration::from_secs(1);
+                    if let Ok(body)=self.hub.post(&format!("attempts/{id}/inputs"),&json!({}),"").await{
+                        for message in body["messages"].as_array().into_iter().flatten(){
+                            let mid=segment(message["id"].as_str().context("missing input id")?)?;
+                            if sent.contains(mid){continue;}
+                            let apply=worker.adapter.steer(message["body"].as_str().unwrap_or_default());
+                            if apply.is_empty(){break;}
+                            worker.apply(apply,stream,report).await?;
+                            sent.insert(mid.to_owned());
+                            self.hub.post(&format!("attempts/{id}/inputs/{mid}/ack"),&json!({}),&format!("input-ack:{id}:{mid}")).await?;
+                        }
+                    }
+                    Vec::new()
+                },
+            }
+        }
+        if grace.is_some() {
+            report.outcome = "interrupted";
+        }
+        Ok(())
+    }
+}
+
+async fn renew(hub: Hub, id: String, control: watch::Sender<Control>, lease: f64) {
+    let mut remaining = lease.clamp(0.05, 86400.);
+    let mut deadline = Instant::now() + Duration::from_secs_f64(remaining);
+    loop {
+        sleep(Duration::from_secs_f64(
+            (remaining - 10.).max(remaining / 2.).min(30.),
+        ))
+        .await;
+        let result = tokio::time::timeout_at(
+            deadline,
+            hub.post(&format!("attempts/{id}/renew"), &json!({}), ""),
+        )
+        .await;
+        match result {
+            Ok(Ok(body)) => {
+                if let Ok(answer) = serde_json::from_value::<Renewal>(body) {
+                    remaining = answer.lease_seconds.unwrap_or(60.).clamp(0.05, 86400.);
+                    deadline = Instant::now() + Duration::from_secs_f64(remaining);
+                    if answer.stop == Some(true) {
+                        control.send_replace(Control::Interrupt);
+                    }
+                    continue;
+                }
+            }
+            Ok(Err(error)) if error.downcast_ref::<Refusal>().is_some_and(Refusal::retry) => (),
+            _ => break,
+        }
+        remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        if remaining < 0.05 {
+            break;
+        }
+    }
+    control.send_replace(Control::Lost);
+}

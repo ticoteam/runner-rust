@@ -186,6 +186,7 @@ pub fn session(attempt: &Value, config: &Value) -> String {
         config["runtime"],
         config["model"],
         config["profile"],
+        config["source"],config["subscription"],attempt["subscriptions"],config["reasoning_effort"],config["synthetic_case"],
         attempt["principal"]
     ]);
     format!("{:x}", Sha256::digest(scope.to_string()))

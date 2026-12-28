@@ -313,7 +313,7 @@ impl Adapter {
     /// Called once the driver's interrupt grace expires, or during teardown.
     pub fn shutdown(&mut self) -> Vec<Effect> {
         self.out.push(Effect::Close);
-        if self.runtime != Runtime::Claude || self.active() {
+        if self.runtime != Runtime::Claude || self.turn.interrupt.is_some() && self.active() {
             self.out.push(Effect::Terminate);
         }
         self.drain()

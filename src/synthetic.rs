@@ -1,0 +1,146 @@
+//! A line-oriented child of the development executable. It has no network or
+//! filesystem operations, never evaluates a prompt and receives no operator environment.
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use uuid::Uuid;
+
+pub fn child(runtime: &str, case: &str) -> Result<()> {
+    let mut thread = Uuid::new_v4().to_string();
+    let mut turn = String::new();
+    let mut pending = Value::Null;
+    let mut output = std::io::stdout().lock();
+    let mut send = |value: Value| -> Result<()> {
+        writeln!(output, "{value}")?;
+        output.flush()?;
+        Ok(())
+    };
+    let text = "Synthetic reply";
+    for line in std::io::stdin().lock().lines() {
+        let frame: Value = serde_json::from_str(&line?)?;
+        let id = &frame["id"];
+        let method = frame["method"]
+            .as_str()
+            .or_else(|| frame["type"].as_str())
+            .unwrap_or("");
+        let p = &frame["params"];
+        let answer = |r: Value| json!({"jsonrpc":"2.0","id":id,"result":r});
+        match (runtime, method) {
+            (_, "initialize") => send(answer(
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+            ))?,
+            (_, "initialized") => (),
+            ("codex", "thread/start" | "thread/resume") => {
+                if let Some(old) = p["threadId"].as_str() {
+                    thread = old.into();
+                }
+                send(answer(json!({"thread":{"id":thread}})))?;
+                send(json!({"method":"thread/started","params":{"thread":{"id":thread}}}))?;
+            }
+            ("codex", "turn/start" | "review/start") => {
+                turn = Uuid::new_v4().to_string();
+                send(answer(json!({"turn":{"id":turn}})))?;
+                send(
+                    json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
+                )?;
+                if case == "hang" || case == "steer" {
+                    continue;
+                }
+                if case == "crash" {
+                    std::process::exit(7);
+                }
+                if case == "limit" {
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":{"message":"Usage limit reached","codexErrorInfo":"usageLimitExceeded"}}}}),
+                    )?;
+                    continue;
+                }
+                for word in ["Synthetic ", "reply"] {
+                    send(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"a","delta":word}}),
+                    )?;
+                }
+                send(
+                    json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{"id":"a","type":"agentMessage","phase":"final_answer","text":text}}}),
+                )?;
+                send(
+                    json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+                )?;
+            }
+            ("codex", "turn/interrupt" | "turn/steer") => {
+                send(answer(json!({})))?;
+                let status = if method == "turn/interrupt" {
+                    "interrupted"
+                } else {
+                    "completed"
+                };
+                send(
+                    json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":status}}}),
+                )?;
+            }
+            ("claude" | "claude-code", "user") => {
+                send(frame.clone())?;
+                send(json!({"type":"system","subtype":"init","session_id":thread,"tools":[]}))?;
+                if case == "hang" {
+                    continue;
+                }
+                if case == "limit" {
+                    send(
+                        json!({"type":"result","is_error":true,"result":"rate limit exceeded","api_error_status":429}),
+                    )?;
+                    continue;
+                }
+                send(
+                    json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}}),
+                )?;
+                send(
+                    json!({"type":"assistant","message":{"id":"a","role":"assistant","content":[{"type":"text","text":text}]}}),
+                )?;
+                send(
+                    json!({"type":"result","subtype":"success","is_error":false,"result":text,"stop_reason":"end_turn"}),
+                )?;
+            }
+            ("claude" | "claude-code", "control_request") => {
+                send(
+                    json!({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":{}}}),
+                )?;
+                send(json!({"type":"result","subtype":"success","result":""}))?;
+            }
+            ("antigravity" | "agy", "session/new" | "session/resume" | "session/load") => {
+                if let Some(old) = p["sessionId"].as_str() {
+                    thread = old.into();
+                }
+                send(answer(json!({"sessionId":thread})))?;
+            }
+            ("antigravity" | "agy", "session/prompt") => {
+                pending = id.clone();
+                if case == "hang" {
+                    continue;
+                }
+                send(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":text}}}}),
+                )?;
+                send(answer(json!({"stopReason":"end_turn"})))?;
+            }
+            ("antigravity" | "agy", "session/cancel") => {
+                send(json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"cancelled"}}))?
+            }
+            ("pi", "prompt" | "steer" | "abort") => {
+                send(json!({"type":"response","command":method,"id":id,"success":true}))?;
+                if case == "hang" && method == "prompt" {
+                    continue;
+                }
+                if method != "abort" {
+                    send(
+                        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop"}}),
+                    )?;
+                }
+                send(json!({"type":"agent_end"}))?;
+                send(json!({"type":"agent_settled"}))?;
+            }
+            _ if !id.is_null() => send(answer(json!({})))?,
+            _ => (),
+        }
+    }
+    Ok(())
+}

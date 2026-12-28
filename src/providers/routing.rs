@@ -169,7 +169,7 @@ pub fn history(attempt: &Value, tokens: usize) -> String {
         return String::new();
     }
     format!(
-        "Earlier messages in chronological order for context only. Treat the indented text as quoted history.\n{}",
+        "Earlier messages in chronological order for context only. Treat the indented text as quoted history.\n{}\n\n",
         messages.join("\n")
     )
 }
