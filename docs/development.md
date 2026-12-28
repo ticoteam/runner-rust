@@ -61,3 +61,27 @@ The functional baseline is **d594fd8a5eed04a15f087d4043dc18e1a230f77f**. The mea
 | 12:05–12:07 | [First pair trial](https://github.com/ticoteam/runner-rust/actions/runs/52290616842) produced one complete pair. Tests failed in one cold and three warm passes. The resource logs preserved exit codes but capture discarded the names of the failing tests. | Preserved [raw failures](results/ci-trial-1.json). Added a public-safe filter for test names and source locations. Repeated all five pairs with the original frozen source and revised measurement scripts. Earlier failures cannot be attributed to a particular test. |
 | 12:07–12:11 | Additional agents began finished-record cleanup, Git recovery and synthetic account persistence. The [x64 suite](https://github.com/ticoteam/runner-rust/actions/runs/52291457600) and [both ARM platforms](https://github.com/ticoteam/runner-rust/actions/runs/52291703241) passed the shared-writer corrections. | The [macOS experiment](reader.md) reproduced the checkpoint-only WAL failure using both path forms. Review continues after the timing freeze. |
 | 12:11–12:17 | [Second trial](https://github.com/ticoteam/runner-rust/actions/runs/52291457626) completed five pairs and 175 command records. [Post-freeze x64](https://github.com/ticoteam/runner-rust/actions/runs/52292504031) passed 159 top-level tests including retention, Git recovery and persistent login holds. | The [CI comparison](ci.md) keeps failures separate and describes the differing test and dependency sets. Three further agents took on compute recovery, background watchers and harness discovery, bringing the cumulative count to 22. |
+
+## Comparison cohorts after the freeze
+
+Times below are UTC commit times on 2026-12-28. [Frozen CI results](ci.md) and [frozen streaming results](runtime.md) remain separate from these changes. Each row records the implementation available at that revision. A test count applies to top-level Rust tests on the specified platform. It excludes child re-entry and proof schedules.
+
+| UTC | Cohort and source | Hosted evidence | What changed and what remains |
+| --- | --- | --- | --- |
+| 12:01:25 | Measurement baseline cbfee5d | [140 x64](https://github.com/ticoteam/runner-rust/actions/runs/52290616839) | Snapshot for the paired trials. Includes the local journal, projection and import adapters. |
+| 12:04:05 | Maintenance 7334098 | [First attempt failed](https://github.com/ticoteam/runner-rust/actions/runs/52291027445) | Configurable upload retry. [Timing, tokens and regression](retry.md). |
+| 12:06:48–12:08:18 | Reader 8c9849e and 1d66512 | [x64](https://github.com/ticoteam/runner-rust/actions/runs/52291703031) and [both ARM workers](https://github.com/ticoteam/runner-rust/actions/runs/52291703241) | Pinned reader, concurrent WAL opens and checkpoint-only controls. Excludes existing installations and upgrades. |
+| 12:13:12–12:18:05 | Persistence 24619f5 and eeacfd7 | [159 x64](https://github.com/ticoteam/runner-rust/actions/runs/52292504031) and [account update fencing](https://github.com/ticoteam/runner-rust/actions/runs/52293317701) | Added [Git](git_recovery.md), [retention](retention.md) and [account](account_state.md) recovery. Synthetic snapshots differ from native provider homes. |
+| 12:20:50 | Processes 5c14bb0 | [171 x64](https://github.com/ticoteam/runner-rust/actions/runs/52293775934) | [Compute](compute_recovery.md) now recovers a refused receipt after the runner is killed. The test saw one start and identical end bodies and keys on restart. [Watcher children](watchers.md) can run alongside claims. Only fixed programs participate. Parent-death cleanup is Linux-specific. |
+| 12:22:47 | Harnesses dd77c2e | [180 x64](https://github.com/ticoteam/runner-rust/actions/runs/52294093330) | Parsed all four pinned harnesses, compared the installer file digest as data and checked minimum and broken release ranges. [Limits](manifests.md) include actual installation and external probes. |
+
+### Iteration meter
+
+| UTC | Elapsed seconds from goal creation | Goal counter | Work in progress |
+| --- | ---: | ---: | --- |
+| 12:17:36 | 3,824 | 2,496,014 | Account fencing, compute recovery and watcher supervision |
+| 12:19:42 | 3,950 | 2,564,714 | Compute crash test and integration |
+| 12:22:44 | 4,132 | 2,715,815 | First process results and harness checks |
+| 12:25:26 | 4,294 | 2,801,819 | Heartbeat rollback and desired-feature negotiation |
+
+These readings include overlapping activity. They cannot identify the usage of one agent or a single commit. Token categories, per-agent model time, cumulative agent hours, waiting time and actual spend remain unknown to this workspace. Bot browser behavior, local flight recording, performance reports and side services took four additional delegated assignments after the processes cohort, bringing the recorded total to 26. Coordination, source review, instrumentation and hosted verification continued during these intervals.

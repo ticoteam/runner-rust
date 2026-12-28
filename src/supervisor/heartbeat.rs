@@ -1,0 +1,381 @@
+//! Rollbacks belong to a single runner and expire on its monotonic clock.
+use crate::hub::{Heartbeat, Refusal};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::Instant;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Capability(String),
+    Root(&'static str),
+    Readiness(&'static str),
+    Profile(&'static str),
+}
+const ROOT: &[&str] = &[
+    "worktrees",
+    "profiles",
+    "repositories",
+    "restart",
+    "device_id",
+    "kept_sessions",
+    "compute_running",
+    "mail_agent_instructions",
+];
+const READINESS: &[&str] = &[
+    "isolated",
+    "screen",
+    "compute",
+    "worktree_recovery",
+    "worktree_waits",
+    "worktrees",
+    "browser",
+    "relationship_lanes",
+    "session_worktrees",
+    "disk_cleanup",
+];
+const PROFILE: &[&str] = &["account", "five_hour", "weekly", "model_weekly"];
+
+fn runtimes(row: &mut Value) -> impl Iterator<Item = &mut Value> {
+    row["runtimes"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|m| m.values_mut())
+}
+
+fn remove(row: &mut Value, field: &str) -> bool {
+    row.as_object_mut()
+        .is_some_and(|m| m.remove(field).is_some())
+}
+
+impl Part {
+    fn omit(&self, body: &mut Value) -> bool {
+        match self {
+            Self::Capability(name) => {
+                let Some(caps) = body["capabilities"].as_array_mut() else {
+                    return false;
+                };
+                let before = caps.len();
+                caps.retain(|c| c != name.as_str());
+                caps.len() != before
+            }
+            Self::Root(field) => remove(body, field),
+            Self::Readiness(field) => remove(&mut body["readiness"], field),
+            Self::Profile(field) => {
+                let mut changed = false;
+                for row in body
+                    .get_mut("profiles")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(runtimes)
+                {
+                    changed |= remove(row, field);
+                }
+                changed
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Negotiation {
+    omit_until: BTreeMap<Part, Instant>,
+    accounts: bool,
+    source: bool,
+    models: bool,
+}
+
+fn filter(body: &mut Value, fields: &[&str]) -> bool {
+    let mut changed = false;
+    for row in runtimes(&mut body["readiness"]) {
+        for field in fields {
+            changed |= remove(row, field);
+        }
+    }
+    for field in PROFILE {
+        if fields.contains(field) && *field != "weekly" {
+            changed |= Part::Profile(field).omit(body);
+        }
+    }
+    changed
+}
+
+impl Negotiation {
+    pub(super) fn accepted(&mut self, answer: &Heartbeat) {
+        self.accounts = answer.subscription_accounts == Some(true);
+        self.source = answer.runtime_credential_source == Some(true);
+        self.models = answer.subscription_usage_models == Some(true);
+    }
+
+    pub(super) fn prepare(&mut self, body: &mut Value) {
+        let now = Instant::now();
+        self.omit_until.retain(|part, end| {
+            if now >= *end {
+                return false;
+            }
+            part.omit(body);
+            true
+        });
+        if !self.accounts {
+            filter(body, &["account", "five_hour", "weekly"]);
+        }
+        if !self.source {
+            filter(body, &["credential_source"]);
+        }
+        if !self.models {
+            filter(body, &["model_weekly"]);
+        }
+    }
+
+    fn hold(&mut self, body: &mut Value, part: Part) -> bool {
+        if !part.omit(body) {
+            return false;
+        }
+        self.omit_until
+            .insert(part, Instant::now() + Duration::from_secs(600));
+        true
+    }
+
+    pub(super) fn adapt(&mut self, body: &mut Value, refusal: &Refusal) -> bool {
+        if refusal.status == 413 {
+            for field in ["agent_instructions", "mail_agent_instructions"] {
+                if let Some(files) = body
+                    .get_mut(field)
+                    .and_then(Value::as_object_mut)
+                    .filter(|m| !m.is_empty())
+                {
+                    let n = if field == "agent_instructions" {
+                        files.len() / 2
+                    } else {
+                        0
+                    };
+                    *files = std::mem::take(files).into_iter().take(n).collect();
+                    return true;
+                }
+            }
+            return false;
+        }
+        if refusal.status != 422 {
+            return false;
+        }
+        // Resolve every positional rejection against the original array before
+        // removing anything. Later positions would otherwise move underneath us.
+        let mut parts = Vec::new();
+        let mut capacity = false;
+        for item in refusal.detail.split(';').map(str::trim) {
+            let path = item.split([':', ' ']).next().unwrap_or_default();
+            let path = path.strip_prefix("body.").unwrap_or(path);
+            let mut keys = path.split(['.', '[', ']']).filter(|s| !s.is_empty());
+            let Some(first) = keys.next() else { continue };
+            match first {
+                "capacity" => capacity = true,
+                "capabilities" => {
+                    let caps = &body["capabilities"];
+                    let name = if let Some(index) = keys.next() {
+                        index.parse::<usize>().ok().and_then(|i| caps.get(i))
+                    } else {
+                        caps.as_array().and_then(|v| v.last())
+                    };
+                    if let Some(name) = name.and_then(Value::as_str) {
+                        parts.push(Part::Capability(name.into()));
+                    }
+                }
+                "profiles" if path != "profiles" => {
+                    if let Some(field) = keys.find(|k| PROFILE.contains(k))
+                        && let Some(&name) = PROFILE.iter().find(|&&p| p == field)
+                    {
+                        parts.push(Part::Profile(name));
+                    }
+                }
+                "readiness" => {
+                    if let Some(field) = keys.next()
+                        && let Some(&name) = READINESS.iter().find(|&&p| p == field)
+                    {
+                        parts.push(Part::Readiness(name));
+                    }
+                }
+                _ => {
+                    if let Some(&field) = ROOT.iter().find(|&&p| p == first) {
+                        parts.push(Part::Root(field));
+                    }
+                    if let Some(&field) = READINESS.iter().find(|&&p| p == first) {
+                        parts.push(Part::Readiness(field));
+                    }
+                    if body["capabilities"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|c| c == first))
+                    {
+                        parts.push(Part::Capability(first.into()));
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for part in parts {
+            changed |= self.hold(body, part);
+        }
+        if capacity && body["capacity"].as_u64().unwrap_or(0) > 32 {
+            body["capacity"] = json!(32);
+            changed = true;
+        }
+        if changed {
+            return true;
+        }
+        if refusal.detail.contains("model_weekly") && filter(body, &["model_weekly"]) {
+            self.models = false;
+            return true;
+        }
+        if refusal.detail.to_ascii_lowercase().contains("extra") && !refusal.detail.contains('.') {
+            for &field in ROOT {
+                if self.hold(body, Part::Root(field)) {
+                    return true;
+                }
+            }
+        }
+        if filter(body, &["credential_source"]) {
+            self.source = false;
+            return true;
+        }
+        if filter(body, &["account", "five_hour", "weekly"]) {
+            self.accounts = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// Separate the account registry's nested views into the two wire reports.
+pub(super) fn profiles(rows: &mut Value, names: impl Iterator<Item = String>) -> Value {
+    let mut result = Vec::new();
+    for name in names.take(100) {
+        let mut states = json!({});
+        for key in ["claude", "codex"] {
+            let detail = &rows[key]["profiles"][&name];
+            let signed = match detail["authenticated"].as_str() {
+                Some("ready") => Some(true),
+                Some("missing" | "failed" | "rejected") => Some(false),
+                _ => None,
+            };
+            let mut state = json!({"signed_in":signed});
+            if signed == Some(true) {
+                for field in PROFILE {
+                    if let Some(value) = detail.get(*field) {
+                        state[*field] = value.clone();
+                    }
+                }
+            }
+            states[key] = state;
+        }
+        result.push(json!({"name":name,"runtimes":states}));
+    }
+    for row in rows
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|m| m.values_mut())
+    {
+        remove(row, "profiles");
+    }
+    Value::Array(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(detail: &str) -> Refusal {
+        Refusal::parse(422, json!({"detail":detail}))
+    }
+    fn offer() -> Value {
+        json!({"capacity":80,"capabilities":["old","new","extra","recent"],
+            "profiles":[{"name":"lab","runtimes":{"claude":{"signed_in":true,"account":{"kind":"test"},"five_hour":{},"weekly":{}}}}],
+            "readiness":{"isolated":false,"compute":{},"runtimes":{"codex":{"credential_source":"computer","account":{},"five_hour":{},"weekly":{},"model_weekly":{}}}},
+            "agent_instructions":{"a":"A","b":"B","c":"C","d":"D"},"mail_agent_instructions":{"a":"A"}})
+    }
+    #[tokio::test(start_paused = true)]
+    async fn indexed_refusals_keep_the_other_features_until_reprobe() {
+        let mut negotiation = Negotiation::default();
+        let mut body = offer();
+        negotiation.prepare(&mut body);
+        assert!(negotiation.adapt(&mut body,&refused("body.capabilities.1: invalid; capabilities[3]: invalid; body.readiness.isolated: extra")));
+        assert_eq!(body["capabilities"], json!(["old", "extra"]));
+        assert!(body["readiness"].get("isolated").is_none());
+        assert!(body["readiness"].get("compute").is_some());
+        tokio::time::advance(Duration::from_secs(599)).await;
+        let mut second = offer();
+        negotiation.prepare(&mut second);
+        assert_eq!(body, second);
+        assert!(!negotiation.adapt(
+            &mut second,
+            &refused("body.readiness.bots.capabilities.0: invalid")
+        ));
+        assert!(!negotiation.adapt(
+            &mut second,
+            &refused("body.readiness.compute.capacity: too large")
+        ));
+        assert!(negotiation.adapt(&mut second, &refused("body.capacity: too large")));
+        assert_eq!(second["capacity"], 32);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut third = offer();
+        negotiation.prepare(&mut third);
+        assert_eq!(third["capabilities"], offer()["capabilities"]);
+        assert_eq!(third["readiness"]["isolated"], false);
+    }
+    #[test]
+    fn profile_account_and_source_fields_follow_the_last_answer() {
+        let mut negotiation = Negotiation::default();
+        let mut body = offer();
+        negotiation.prepare(&mut body);
+        assert_eq!(body["readiness"]["runtimes"]["codex"], json!({}));
+        assert_eq!(
+            body["profiles"][0]["runtimes"]["claude"],
+            json!({"signed_in":true,"weekly":{}})
+        );
+        negotiation.accepted(&Heartbeat {
+            subscription_accounts: Some(true),
+            runtime_credential_source: Some(true),
+            subscription_usage_models: Some(true),
+            ..Default::default()
+        });
+        let mut body = offer();
+        negotiation.prepare(&mut body);
+        assert_eq!(body, offer());
+        assert!(negotiation.adapt(
+            &mut body,
+            &refused("body.profiles.0.runtimes.claude.five_hour: extra")
+        ));
+        let row = &body["profiles"][0]["runtimes"]["claude"];
+        assert!(row.get("five_hour").is_none());
+        assert_eq!(row["signed_in"], true);
+        assert!(row["account"].is_object());
+        assert!(body["readiness"]["runtimes"]["codex"]["five_hour"].is_object());
+        negotiation.accepted(&Heartbeat::default());
+        let mut next = offer();
+        negotiation.prepare(&mut next);
+        assert_eq!(next["readiness"]["runtimes"]["codex"], json!({}));
+    }
+    #[test]
+    fn instructions_shrink_in_halves_then_drop_mail_then_fail() {
+        let mut negotiation = Negotiation::default();
+        let mut body = offer();
+        let refusal = Refusal::parse(413, Value::Null);
+        for count in [2, 1, 0] {
+            assert!(negotiation.adapt(&mut body, &refusal));
+            assert_eq!(body["agent_instructions"].as_object().unwrap().len(), count);
+            assert_eq!(body["mail_agent_instructions"]["a"], "A");
+        }
+        assert!(negotiation.adapt(&mut body, &refusal));
+        assert_eq!(body["mail_agent_instructions"], json!({}));
+        assert!(!negotiation.adapt(&mut body, &refusal));
+    }
+    #[test]
+    fn registry_projects_separate_profile_rows_without_leaking_nested_metadata() {
+        let mut rows = json!({"claude":{"profiles":{"a":{"authenticated":"ready","weekly":{"used_percent":8},"private":"discard"}}},
+            "codex":{"profiles":{"a":{"authenticated":"rejected","account":{"kind":"old"}}}}});
+        let report = profiles(&mut rows, std::iter::once("a".into()));
+        assert_eq!(rows, json!({"codex":{},"claude":{}}));
+        assert_eq!(
+            report,
+            json!([{"name":"a","runtimes":{"claude":{"signed_in":true,"weekly":{"used_percent":8}},"codex":{"signed_in":false}}}])
+        );
+    }
+}

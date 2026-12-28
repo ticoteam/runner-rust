@@ -183,6 +183,18 @@ pub(super) async fn setup(work: &Path, description: &str) -> Result<()> {
 }
 
 pub(super) async fn git_status(work: &Path, args: &[&str]) -> Result<(ExitStatus, String)> {
+    let began = std::time::Instant::now();
+    let result = git_output(work, args).await;
+    let (code, fault) = match &result {
+        Ok((status, _)) => (status.code(), None),
+        Err(err) if err.is::<tokio::time::error::Elapsed>() => (None, Some("timeout")),
+        Err(_) => (None, Some("io")),
+    };
+    crate::state::flight::git(work, args, began.elapsed().as_millis() as u64, code, fault);
+    result
+}
+
+async fn git_output(work: &Path, args: &[&str]) -> Result<(ExitStatus, String)> {
     let mut cmd = bare("git", work);
     cmd.env("HOME", work)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -219,9 +231,9 @@ pub(super) async fn git_status(work: &Path, args: &[&str]) -> Result<(ExitStatus
     .await;
     let status = match finished {
         Ok(result) => result?,
-        Err(_) => {
+        Err(elapsed) => {
             process.halt(Duration::from_secs(2)).await;
-            bail!("Git operation timed out")
+            return Err(anyhow::Error::from(elapsed).context("Git operation timed out"));
         }
     };
     let text = String::from_utf8(bytes)?;

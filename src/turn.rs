@@ -9,7 +9,7 @@ use crate::{
     lifecycle::{Keeper, Phase},
     providers::{Adapter, Effect, choices},
     shared,
-    state::{self, Store},
+    state::{self, Store, flight},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -46,6 +46,7 @@ struct Admission {
 
 struct Worker {
     last_attempt: String,
+    claude: bool,
     child: Child,
     output: Lines<BufReader<ChildStdout>>,
     adapter: Adapter,
@@ -74,10 +75,27 @@ impl Worker {
         let output = BufReader::new(child.stdout.take().context("missing pipe")?).lines();
         Ok(Self {
             last_attempt: String::new(),
+            claude: matches!(runtime, "claude" | "claude-code"),
             child,
             output,
             adapter,
         })
+    }
+
+    fn line(&mut self, store: &Store, id: &str, line: &str) -> Vec<Effect> {
+        if !self.claude {
+            return self.adapter.line(line);
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        if frame["type"] == "system" && frame["subtype"] == "init" {
+            flight::mark(store, id, "claude_init");
+        }
+        if frame["type"] == "result" && frame["parent_tool_use_id"].is_null() {
+            flight::mark(store, id, "claude_result");
+        }
+        self.adapter.receive(frame)
     }
 
     async fn apply(
@@ -85,6 +103,8 @@ impl Worker {
         effects: Vec<Effect>,
         stream: &Stream,
         report: &mut Report,
+        store: &Store,
+        id: &str,
     ) -> Result<()> {
         for effect in effects {
             match effect {
@@ -107,6 +127,24 @@ impl Worker {
                         .and_then(|obj| obj.remove("kind"))
                         .context("invalid event")?;
                     let kind = kind.as_str().context("expected event name")?;
+                    if matches!(kind, "message" | "delta") {
+                        if !report.output_seen {
+                            report.output_seen = true;
+                            flight::mark(store, id, "first_output");
+                        }
+                        if !report.text_seen
+                            && (kind == "message" || event["delta_kind"] != "thought")
+                            && event["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        {
+                            report.text_seen = true;
+                            flight::mark(store, id, "first_text");
+                        }
+                    }
+                    if kind == "tokens"
+                        && let Some(requests) = event["usage"]["requests"].as_array()
+                    {
+                        flight::model_calls(store, id, requests.len());
+                    }
                     match kind {
                         "turn_completed" => {
                             report.outcome = if event["status"] == "interrupted" {
@@ -153,6 +191,8 @@ impl Worker {
 
 #[derive(Default)]
 struct Report {
+    output_seen: bool,
+    text_seen: bool,
     account: Option<Lease>,
     outcome: &'static str,
     text: String,
@@ -184,6 +224,8 @@ impl Report {
 
 #[derive(Clone)]
 pub struct Engine {
+    pub diagnostics: crate::perf::Diagnostics,
+    pub snapshot_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub hub: Hub,
     pub store: Store,
     pub accounts: Accounts,
@@ -201,6 +243,8 @@ impl Engine {
         let slots = crate::admission::Slots::default();
         slots.set(config.capacity);
         Ok(Self {
+            diagnostics: Default::default(),
+            snapshot_enabled: Default::default(),
             slots,
             hub,
             store,
@@ -209,6 +253,13 @@ impl Engine {
             delivery: Delivery::with_retry_ms(config.upload_retry_ms),
             keeper: Arc::default(),
         })
+    }
+    fn snapshot(&self, body: Value) -> Value {
+        self.diagnostics.with_snapshot(
+            body,
+            self.snapshot_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
     pub fn reap(&self, end: &[String]) {
         self.keeper
@@ -223,13 +274,23 @@ impl Engine {
     + Sync
     + use<> {
         let hub = self.hub.clone();
+        let store = self.store.clone();
         move |u| {
             let hub = hub.clone();
+            let store = store.clone();
             Box::pin(async move {
                 let path = format!("attempts/{}/events", segment(&u.attempt)?);
                 match hub.post(&path, &json!({"events":u.events}), &u.key).await {
-                    Ok(answer) => Ok(serde_json::from_value::<Ack>(answer)
-                        .map_or(Receipt::Refused, |a| Receipt::Ack(a.ack_seq))),
+                    Ok(answer) => {
+                        if u.events
+                            .iter()
+                            .any(|row| matches!(row.kind.as_str(), "delta" | "message"))
+                        {
+                            flight::mark(&store, &u.attempt, "first_delta_posted");
+                        }
+                        Ok(serde_json::from_value::<Ack>(answer)
+                            .map_or(Receipt::Refused, |a| Receipt::Ack(a.ack_seq)))
+                    }
                     Err(e) => match e.downcast_ref::<Refusal>() {
                         Some(r) if r.status == 413 => Ok(Receipt::TooLarge),
                         Some(r) if r.status == 422 && r.detail.contains("planned_drain") => {
@@ -259,6 +320,7 @@ impl Engine {
             }
             Err(e) => return Err(e),
         }
+        flight::mark(&self.store, id, "complete_posted");
         continuity::settle(&self.store, id, true)?;
         shared::finish(&self.store, id)
     }
@@ -349,10 +411,10 @@ impl Engine {
             return Ok(());
         }
         let lease = attempt["lease_seconds"].as_f64().unwrap_or(60.);
-        let start = Instant::now();
         if !self.store.pending(id)?.try_exists()? {
             shared::claim(&self.store, id, &attempt)?;
         }
+        flight::mark(&self.store, id, "claimed");
         let mut lost = control.subscribe();
         let mut supervisors = tokio::task::JoinSet::new();
         supervisors.spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
@@ -378,6 +440,18 @@ impl Engine {
             result=self.execute(id,&attempt,control.clone(),wake,places,gate)=>result,
         };
         supervisors.shutdown().await;
+        flight::end(
+            &self.store,
+            id,
+            attempt["bot"].as_str().unwrap_or_default(),
+            attempt["config"]["runtime"].as_str().unwrap_or_default(),
+            if result.is_ok() {
+                "interrupted"
+            } else {
+                "failed"
+            },
+            result.is_ok(),
+        );
         if result.as_ref().err().is_some_and(|e| {
             e.is::<LeaseLost>() || e.downcast_ref::<Refusal>().is_some_and(Refusal::lost)
         }) {
@@ -386,8 +460,6 @@ impl Engine {
             shared::finish(&self.store, id)?;
             return Ok(());
         }
-        self.store.flight("runner.turn",json!({"attempt":id,"bot":attempt["bot"],"runtime":attempt["config"]["runtime"],
-            "total_ms":start.elapsed().as_millis(),"outcome":if result.is_ok(){"reported"}else{"pending"}}))?;
         result
     }
 
@@ -407,6 +479,7 @@ impl Engine {
             if !managed {
                 return Ok(Some(slot));
             }
+            flight::mark(&self.store, id, "start_asked");
             let grant: Place = serde_json::from_value(
                 self.hub
                     .post(&format!("attempts/{id}/start-place"), &json!({}), "")
@@ -433,6 +506,7 @@ impl Engine {
         admission: &mut Admission,
         control: &mut watch::Receiver<Control>,
     ) -> Result<bool> {
+        let body = self.snapshot(body.clone());
         for pass in 0..5 {
             if pass > 0 {
                 admission.slot.take();
@@ -461,10 +535,13 @@ impl Engine {
             };
             match self
                 .hub
-                .post(&format!("attempts/{id}/started"), body, &key)
+                .post(&format!("attempts/{id}/started"), &body, &key)
                 .await
             {
-                Ok(_) => return Ok(true),
+                Ok(_) => {
+                    flight::mark(&self.store, id, "acknowledged");
+                    return Ok(true);
+                }
                 Err(e) => match e.downcast_ref::<Refusal>().map(|r| r.code.as_str()) {
                     Some("start_wait") => {
                         admission.gate.refused();
@@ -482,7 +559,7 @@ impl Engine {
         if matches!(*control.borrow(), Control::Drain { .. }) {
             return self.hand_back(id).await;
         }
-        let mut body = json!({"outcome":"interrupted","text":"","last_seq":0});
+        let mut body = self.snapshot(json!({"outcome":"interrupted","text":"","last_seq":0}));
         if let Control::Stop(reason) = &*control.borrow() {
             body["error"] = json!(reason);
         }
@@ -495,7 +572,7 @@ impl Engine {
             return Ok(());
         }
         let pending = self.store.pending(id)?;
-        let body = json!({"outcome":"interrupted","text":"","yielded":true});
+        let body = self.snapshot(json!({"outcome":"interrupted","text":"","yielded":true}));
         state::write(&pending, &body)?;
         let stream = self.delivery.start(&self.store.0, id, self.publisher())?;
         stream
@@ -579,6 +656,7 @@ impl Engine {
             settings["source"] = json!(account.source);
             settings["subscription"] = json!(account.subscription);
             let relay = self.integrations.start_turn(id, &settings).await?;
+            flight::mark(&self.store, id, "prepared");
             let mut plan =
                 match continuity::Plan::open(&self.store, attempt, &mut settings, index > 0) {
                     Ok(value) => value,
@@ -600,17 +678,20 @@ impl Engine {
                     Err(err) => return Err(err),
                 };
             admission.resumable = plan.resumable();
+            flight::mark(&self.store, id, "placed");
             if !first && !admission.gate.begin(admission.resumable) {
                 report.outcome = "interrupted";
                 break;
             }
             let keep = plan.keep && relay.environment().is_empty();
             let key = plan.key.clone();
+            flight::mark(&self.store, id, "harness_started");
             if let Ok(Some(dir)) =
                 crate::services::prepare_skills(&self.store.0, &self.hub, attempt).await
             {
                 settings["skill_roots"] = json!([dir]);
             }
+            flight::mark(&self.store, id, "skills_ready");
             let folder = self.store.0.join("work").join(&key);
             ensure!(!folder.is_symlink());
             std::fs::create_dir_all(&folder)?;
@@ -628,6 +709,12 @@ impl Engine {
             } else {
                 Worker::launch(&folder, &settings, &relay)?
             };
+            if worker.claude && !reused {
+                flight::mark(&self.store, id, "claude_spawned");
+            }
+            flight::mark(&self.store, id, "harness_spawned");
+            flight::fact(&self.store, id, "warm", json!(reused));
+            flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
             if first {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
                 if !self
@@ -701,6 +788,7 @@ impl Engine {
                 .await?;
             first = false;
         }
+        flight::mark(&self.store, id, "model_done");
         let mut body = report.completion(session);
         let stopped = control.borrow().clone();
         if let Control::Drain { safe } = stopped
@@ -724,9 +812,17 @@ impl Engine {
         if let Some(source) = source_continuation {
             body["source_continuation"] = source;
         }
+        body = self.snapshot(body);
+        flight::fact(&self.store, id, "outcome", body["outcome"].clone());
+        flight::mark(&self.store, id, "finished");
+        if let Some(timings) = flight::timings(&self.store, id) {
+            body["timings"] = timings;
+        }
         let pending = self.store.pending(id)?;
         state::write(&pending, &body)?;
+        flight::mark(&self.store, id, "saved");
         body["last_seq"] = json!(stream.finish().await?);
+        flight::mark(&self.store, id, "flushed");
         state::write(&pending, &body)?;
         self.complete(id, &body).await?;
         if let Some((key, worker)) = parked {
@@ -762,7 +858,9 @@ impl Engine {
         let mut poll = Instant::now() + Duration::from_secs(1);
         let mut grace = None;
         loop {
-            worker.apply(effects, stream, report).await?;
+            worker
+                .apply(effects, stream, report, &self.store, id)
+                .await?;
             // A steer response is not proof of delivery. The matching main-thread
             // userMessage may arrive before that response or during interruption.
             let carried = carrying && worker.adapter.turn_id().is_some() && worker.adapter.active();
@@ -815,7 +913,7 @@ impl Engine {
             }
             effects = tokio::select! {
                 line=worker.output.next_line()=>match line? {
-                    Some(line)=>worker.adapter.line(&line),
+                    Some(line)=>worker.line(&self.store,id,&line),
                     None=>{let code=worker.child.wait().await?.code().unwrap_or(-1); worker.adapter.exit(code,"")}
                 },
                 _=control.changed(),if grace.is_none()=>Vec::new(),
@@ -833,7 +931,7 @@ impl Engine {
                             let text = message["body"].as_str().unwrap_or_default();
                             let apply=worker.adapter.steer_message(mid, text);
                             if apply.is_empty(){break;}
-                            worker.apply(apply,stream,report).await?;
+                            worker.apply(apply,stream,report,&self.store,id).await?;
                             sent.insert(mid.to_owned());
                             if worker.adapter.needs_input_record() {
                                 report.undelivered.push((mid.to_owned(), text.to_owned()));

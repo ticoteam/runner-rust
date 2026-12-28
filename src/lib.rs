@@ -8,6 +8,7 @@ pub mod integrations;
 pub mod jobs;
 pub mod lifecycle;
 pub mod manifest;
+pub mod perf;
 pub mod providers;
 mod retention;
 pub mod services;

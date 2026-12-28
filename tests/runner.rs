@@ -37,6 +37,11 @@ struct Data {
     lose_claim: bool,
     fail_completion: bool,
     release: bool,
+    desired: Value,
+    performance: bool,
+    start_bodies: Vec<Value>,
+    beats: Vec<Value>,
+    reject_indices: bool,
     paused: bool,
     serial: bool,
     burst: bool,
@@ -77,10 +82,17 @@ async fn route(
     let parts: Vec<_> = path.split('/').collect();
     let reply = match parts.as_slice() {
         ["runners", "heartbeat"] => {
+            hub.beats.push(body.clone());
+            if hub.reject_indices && hub.beats.len() == 1 {
+                return bad(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "body.capabilities.1: invalid; body.capabilities[3]: invalid; body.capacity: greater than maximum",
+                );
+            }
             if hub.legacy && body["readiness"]["isolated"].is_boolean() {
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
-            let mut reply = json!({"start_places":!hub.legacy});
+            let mut reply = json!({"start_places":!hub.legacy,"performance":hub.performance});
             if hub.burst {
                 reply["burst_lease"] =
                     json!({"confirmed_at_ms":1,"run_seconds":1,"draining":false});
@@ -133,6 +145,7 @@ async fn route(
         }
         ["attempts", id, "started"] => {
             hub.start_keys.push(k.clone());
+            hub.start_bodies.push(body.clone());
             if *id == "wait" && k == "started:wait" {
                 return bad(StatusCode::CONFLICT, "start_wait");
             }
@@ -222,6 +235,10 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr()?);
         let app = Router::new()
             .route("/api/v2/{*path}", post(route))
+            .route("/api/v2/runners/desired",get(|State(shared): State<Shared>, axum::extract::Query(params): axum::extract::Query<BTreeMap<String,String>>|async move{
+                assert_eq!(params["kind"], if cfg!(target_os="macos") {"mac"} else {"linux"});
+                Json(shared.lock().unwrap().desired.clone())
+            }))
             .route("/api/v2/runners/compute/worker",get(||async{
                 Json(json!({"id":"worker","assigned_at":"a1","command":"echo completed","memory_gb":1.0,"hours":1.0,"files_base64":""}))
             }).post(|State(shared):State<Shared>,headers:HeaderMap,Json(body):Json<Value>|async move{
@@ -712,5 +729,63 @@ async fn stopped_listing_reports_once_even_if_the_end_is_permanently_refused() -
     assert_eq!(h.job_receipts.len(), 1);
     assert_eq!(h.job_receipts[0]["state"], "stopped");
     assert_eq!(h.job_receipts[0]["assigned_at"], "a1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_retries_only_the_rejected_capabilities_and_capacity() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    config.capacity = 80;
+    config.save()?;
+    f.hub.lock().unwrap().reject_indices = true;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    let [first, second] = h.beats.as_slice() else {
+        anyhow::bail!("expected two posts")
+    };
+    let mut expected = first.clone();
+    expected["capacity"] = json!(32);
+    let names = expected["capabilities"].as_array_mut().unwrap();
+    names.remove(3);
+    names.remove(1);
+    assert_eq!(second, &expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn desired_release_drains_before_claim_even_when_stream_is_quiet() -> Result<()> {
+    let f = Fixture::new(vec![attempt("pending", "codex", "ok")]).await?;
+    f.hub.lock().unwrap().desired = json!({"version":"next"});
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.updates, 1);
+    assert!(h.claims.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn desired_and_heartbeat_gate_timing_and_snapshot_fields() -> Result<()> {
+    for (timings, load, enabled) in [
+        (false, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let f = Fixture::new(vec![attempt("opt", "codex", "ok")]).await?;
+        {
+            let mut h = f.hub.lock().unwrap();
+            h.desired =
+                json!({"version":"dev","features":{"run_timings":timings,"load_snapshot":load}});
+            h.performance = enabled;
+        }
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        let result = &h.saved["complete:opt"];
+        assert_eq!(result["timings"]["phases"].is_object(), timings);
+        for body in [&h.start_bodies[0], result] {
+            assert_eq!(body["load_snapshot"].is_object(), load && enabled);
+        }
+    }
     Ok(())
 }

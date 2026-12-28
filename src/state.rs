@@ -6,11 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::Write,
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+
+pub mod flight;
 
 pub fn temporary(dir: &Path) -> Result<PathBuf> {
     let root = dir.canonicalize()?;
@@ -60,7 +61,7 @@ pub struct Config {
     #[serde(skip)]
     pub path: PathBuf,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub share_operator: bool,
     #[serde(default)]
@@ -166,14 +167,8 @@ impl Store {
         }
         Ok(())
     }
-    pub fn flight(&self, kind: &str, mut row: Value) -> Result<()> {
-        let path = self.0.join("flight.ndjson");
-        ensure!(!path.is_symlink());
-        row["v"] = json!(1);
-        row["ts"] = json!(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
-        row["kind"] = json!(kind);
-        let mut out = OpenOptions::new().create(true).append(true).open(path)?;
-        out.write_all(format!("{row}\n").as_bytes())?;
+    pub fn flight(&self, kind: &str, row: Value) -> Result<()> {
+        flight::emit(self, kind, row);
         Ok(())
     }
 }

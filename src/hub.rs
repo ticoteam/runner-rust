@@ -101,6 +101,18 @@ impl Hub {
                 .json(body)
                 .header("Idempotency-Key", key),
         };
+        let req = if matches!(path, "runners/desired" | "runners/me/events") {
+            req.query(&[(
+                "kind",
+                if cfg!(target_os = "macos") {
+                    "mac"
+                } else {
+                    "linux"
+                },
+            )])
+        } else {
+            req
+        };
         Ok(req.bearer_auth("synthetic-runner").header(
             "Accept",
             if path == "runners/me/events" {
@@ -117,18 +129,7 @@ impl Hub {
                 .query(&[("after", cursor)])
                 .header("Last-Event-ID", cursor);
         }
-        Ok(req
-            .query(&[(
-                "kind",
-                if cfg!(target_os = "macos") {
-                    "mac"
-                } else {
-                    "linux"
-                },
-            )])
-            .send()
-            .await?
-            .error_for_status()?)
+        Ok(req.send().await?.error_for_status()?)
     }
     pub async fn get(&self, path: &str) -> Result<Value> {
         self.send(path, None).await

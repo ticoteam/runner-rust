@@ -6,7 +6,11 @@ use runner_rust::{
     accounts::Accounts,
     hub::{Hub, segment},
     jobs, services,
-    state::{Config, temporary},
+    state::{
+        Config,
+        flight::{MARKS, project},
+        temporary,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -156,32 +160,6 @@ pub async fn doctor(config: &Config, hub: &Hub) -> Result<(Value, bool)> {
     Ok((report, ready))
 }
 
-// Equal timestamps follow protocol order. Other numeric facts are
-// annotations and must not split a phase into multiple intervals.
-const MARKS: &[&str] = &[
-    "claimed",
-    "prepared",
-    "refreshed",
-    "placed",
-    "harness_started",
-    "skills_ready",
-    "acknowledged",
-    "claude_spawned",
-    "harness_spawned",
-    "claude_init",
-    "first_output",
-    "first_text",
-    "first_delta_posted",
-    "claude_result",
-    "model_done",
-    "scrubbed",
-    "finished",
-    "saved",
-    "flushed",
-    "complete_posted",
-    "done",
-];
-
 fn window(text: &str) -> Result<f64> {
     let text = text.trim();
     let (number, scale) = match text.as_bytes().last() {
@@ -201,7 +179,7 @@ fn window(text: &str) -> Result<f64> {
 }
 
 fn record(bytes: &[u8], cutoff: f64) -> Option<Value> {
-    let mut row: Value = serde_json::from_slice(bytes).ok()?;
+    let row: Value = serde_json::from_slice(bytes).ok()?;
     let ts = row["ts"].as_f64().or_else(|| {
         let date = DateTime::parse_from_rfc3339(row["ts"].as_str()?).ok()?;
         Some(date.timestamp_millis() as f64 / 1000.0)
@@ -220,35 +198,8 @@ fn record(bytes: &[u8], cutoff: f64) -> Option<Value> {
     {
         return None;
     }
-    // Do not forward arbitrary fields such as command arguments or event bodies.
-    row.as_object_mut()?
-        .retain(|field, value| match field.as_str() {
-            "kind" | "ts" => true,
-            "v" | "total_ms" | "tries" | "ms" | "status" | "rss_bytes" | "turns" | "dropped" => {
-                value.is_u64()
-            }
-            "ok" => value.is_boolean(),
-            "code" if value.is_i64() => true,
-            "attempt" | "bot" | "runtime" | "outcome" | "code" | "verb" | "repo" | "fault" => value
-                .as_str()
-                .is_some_and(|s| s.len() <= 160 && !s.chars().any(char::is_control)),
-            "phases" => {
-                if let Some(phases) = value.as_object_mut() {
-                    phases.retain(|key, ms| {
-                        ms.is_u64()
-                            && (MARKS.contains(&key.as_str())
-                                || matches!(
-                                    key.as_str(),
-                                    "fetch_skipped" | "fetched_first" | "start_asked"
-                                ))
-                    });
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        });
+    let kind = row["kind"].as_str()?.to_owned();
+    let mut row = project(&kind, row)?;
     row["ts"] = json!(ts);
     Some(row)
 }
@@ -265,6 +216,11 @@ pub fn flight(dir: &Path, since: &str, json: bool) -> Result<()> {
             ensure!(!path.is_symlink(), "invalid flight file");
             if path.try_exists()? {
                 let meta = path.metadata()?;
+                #[cfg(unix)]
+                ensure!(
+                    std::os::unix::fs::MetadataExt::nlink(&meta) == 1,
+                    "invalid flight file"
+                );
                 ensure!(
                     meta.is_file() && meta.len() <= 16 * 1024 * 1024,
                     "invalid flight file"
@@ -291,7 +247,9 @@ pub fn flight(dir: &Path, since: &str, json: bool) -> Result<()> {
         println!("Flight file flight.ndjson since {}", iso(cutoff));
         print_summary(&records);
     } else {
-        println!("No flight file in this fixture");
+        println!(
+            "No flight file in this fixture (the Rust runner writes flight.ndjson there while it runs)"
+        );
     }
     Ok(())
 }
@@ -436,12 +394,8 @@ fn print_summary(records: &[Value]) {
                 peak = peak.max(number(record, "rss_bytes"));
                 dropped = dropped.saturating_add(number(record, "dropped"));
             }
-            "runner.heartbeat" if record["ok"] == false || number(record, "ms") >= 1000 => {
-                beats.push(record)
-            }
-            "runner.git" if record["fault"].is_string() || number(record, "ms") >= 2000 => {
-                git.push(record)
-            }
+            "runner.heartbeat" => beats.push(record),
+            "runner.git" => git.push(record),
             _ => {}
         }
     }
@@ -451,7 +405,7 @@ fn print_summary(records: &[Value]) {
     print_turns(&turns);
     let failures = beats.iter().filter(|h| h["ok"] == false).count();
     println!(
-        "\nSlow or failed heartbeats: {} ({failures} failed, slow is 1.0s+)",
+        "\nSlow or failed heartbeats: {} ({failures} failed; slow is 1.0s+)",
         beats.len()
     );
     beats.sort_by_key(|h| Reverse(number(h, "ms")));
@@ -462,8 +416,8 @@ fn print_summary(records: &[Value]) {
             seconds(number(row, "ms")),
             number(row, "tries")
         );
-        if row["ok"] == false {
-            print!(" failed ({} {})", number(row, "status"), text(row, "code"));
+        if row["ok"] != true {
+            print!(" failed ({} {})", row["status"], text(row, "code"));
         }
         println!();
     }
@@ -471,17 +425,20 @@ fn print_summary(records: &[Value]) {
     git.sort_by_key(|row| Reverse(number(row, "ms")));
     for row in git.into_iter().take(10) {
         println!(
-            "  {} git {} {} {} {}",
+            "  {} git {} {} {}{}",
             clock(row),
             text(row, "verb"),
             text(row, "repo"),
             seconds(number(row, "ms")),
-            text(row, "fault")
+            row["fault"]
+                .as_str()
+                .map(|f| format!(" {f}"))
+                .unwrap_or_default()
         );
     }
     if let Some(row) = latest {
         println!(
-            "\nProcess: {} MB resident now, {} MB peak, {} turns open",
+            "\nProcess: {} MB resident now, {} MB peak; {} turns open",
             number(row, "rss_bytes") >> 20,
             peak >> 20,
             number(row, "turns")

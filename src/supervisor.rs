@@ -1,4 +1,5 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
+mod heartbeat;
 use crate::{
     delivery::notices::{self, Notice, Notices},
     drain::{Clock, Gate, Wake},
@@ -80,6 +81,8 @@ struct Supervisor {
     lanes: bool,
     closing: bool,
     report_shutdown: watch::Sender<bool>,
+    negotiation: heartbeat::Negotiation,
+    send_more: bool,
     assignments: Value,
     pending: Option<(String, Value, Instant)>,
 }
@@ -164,16 +167,53 @@ async fn compute(
 
 impl Supervisor {
     async fn maintain(&mut self) -> Result<()> {
+        let local = Config::open(&self.config.path)?;
+        ensure!(local.url == self.config.url, "hub changed during run");
+        if local.profiles != self.config.profiles
+            || local.default_profile != self.config.default_profile
+            || local.integrations["accounts"] != self.config.integrations["accounts"]
+        {
+            self.engine.accounts = crate::accounts::Accounts::open(&local)?;
+            self.config.profiles.clone_from(&local.profiles);
+            self.config
+                .default_profile
+                .clone_from(&local.default_profile);
+            self.config.integrations.clone_from(&local.integrations);
+        }
         let hub = &self.engine.hub;
+        if let Ok(answer) = hub.get("runners/desired").await {
+            let features = &answer["features"];
+            crate::state::flight::set_timings(&self.engine.store, features["run_timings"] == true);
+            self.engine.snapshot_enabled.store(
+                features["load_snapshot"] == true,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if let Some(version) = answer["version"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.len() <= 128 && *v != self.desired)
+            {
+                self.desired = version.to_owned();
+                let behind = version != "dev" && version != "0.5.4";
+                self.update.decide(self.update.observe(), behind);
+                if behind {
+                    self.clock.update(Instant::now());
+                } else {
+                    self.clock.cancel_update();
+                }
+            }
+        }
         if let Ok(rows) = hub.get("runners/assignments").await {
             self.assignments = rows;
         }
         let mut readiness = services::readiness(&self.assignments);
         readiness["runtimes"] = self.engine.accounts.readiness();
+        let profiles = heartbeat::profiles(
+            &mut readiness["runtimes"],
+            self.config.profiles.keys().cloned(),
+        );
         let work = self.jobs.report();
         readiness["compute"] = work["readiness"]["compute"].clone();
         let updates = self.services.tick(&self.assignments).await?;
-        let local = Config::open(&self.config.path)?;
         self.engine.integrations.set_screen(local.screen);
         if let Some(screen) = self.engine.integrations.screen_status() {
             readiness["screen"] = screen;
@@ -181,9 +221,13 @@ impl Supervisor {
         let mut body = json!({"version":"0.5.4","capacity":self.config.capacity,
             "platform":std::env::consts::OS,"readiness":readiness,
             "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
-            "profiles":self.config.profiles.keys().collect::<Vec<_>>(),"compute_running":work["compute_running"],
+            "profiles":profiles,"compute_running":work["compute_running"],
             "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
                 "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
+        self.negotiation.prepare(&mut body);
+        let offered = body["agent_instructions"]
+            .as_object()
+            .map_or(0, |m| m.len());
         let started = Instant::now();
         let mut tries = 0;
         let heartbeat: Heartbeat = loop {
@@ -194,61 +238,28 @@ impl Supervisor {
                     let Some(r) = e.downcast_ref::<Refusal>() else {
                         return Err(e);
                     };
-                    if r.status == 413
-                        && let Some(map) = body["agent_instructions"].as_object_mut()
-                        && !map.is_empty()
-                    {
-                        let keep = map.len() / 2;
-                        *map = std::mem::take(map).into_iter().take(keep).collect();
+                    if tries < 20 && self.negotiation.adapt(&mut body, r) {
                         continue;
                     }
-                    if r.status == 413
-                        && let Some(mail) = body["mail_agent_instructions"].as_object_mut()
-                        && !mail.is_empty()
-                    {
-                        mail.clear();
-                        continue;
-                    }
-                    if r.status == 422 {
-                        let mut stripped = false;
-                        for key in [
-                            "isolated",
-                            "screen",
-                            "compute",
-                            "worktree_recovery",
-                            "worktree_waits",
-                            "worktrees",
-                        ] {
-                            if r.detail.contains(key) {
-                                stripped |= body["readiness"]
-                                    .as_object_mut()
-                                    .unwrap()
-                                    .remove(key)
-                                    .is_some();
-                            }
-                        }
-                        for key in ["profiles", "compute_running", "mail_agent_instructions"] {
-                            if r.detail.contains(key) {
-                                stripped |= body.as_object_mut().unwrap().remove(key).is_some();
-                            }
-                        }
-                        let caps = body["capabilities"].as_array_mut().unwrap();
-                        let old = caps.len();
-                        caps.retain(|v| !r.detail.contains(v.as_str().unwrap()));
-                        if stripped || caps.len() < old {
-                            continue;
-                        }
-                    }
+                    self.engine.store.flight("runner.heartbeat",json!({"ok":false,"tries":tries,"ms":started.elapsed().as_millis(),"status":r.status,"code":r.code}))?;
                     return Err(e);
                 }
             }
         };
+        self.negotiation.accepted(&heartbeat);
+        let sent = body["agent_instructions"]
+            .as_object()
+            .map_or(0, |m| m.len());
+        self.send_more = sent > 0 && (sent < offered || updates["more"] == true);
         self.services
             .acknowledge_instructions(&body["agent_instructions"])?;
         self.engine.store.flight(
             "runner.heartbeat",
             json!({"ok":true,"tries":tries,"ms":started.elapsed().as_millis()}),
         )?;
+        self.engine
+            .diagnostics
+            .set_enabled(heartbeat.performance == Some(true));
         self.engine.integrations.heartbeat(&heartbeat);
         self.engine
             .reap(heartbeat.end_kept.as_deref().unwrap_or_default());
@@ -434,6 +445,12 @@ impl Supervisor {
         let (tx, mut hints) = mpsc::channel(128);
         let mut listeners = JoinSet::new();
         listeners.spawn(listen(self.engine.hub.clone(), tx));
+        listeners.spawn(
+            self.engine
+                .diagnostics
+                .clone()
+                .run(self.engine.hub.clone(), self.report_shutdown.subscribe()),
+        );
         tokio::pin!(shutdown);
         let mut heartbeat = Instant::now();
         let mut next = heartbeat;
@@ -442,6 +459,7 @@ impl Supervisor {
         let mut failure = None;
         loop {
             let now = Instant::now();
+            self.engine.diagnostics.set_active(self.active.len());
             self.closing |= self.clock.burst_closed(now);
             let mut deadline: Option<Instant> = None;
             for active in self.active.values() {
@@ -526,7 +544,8 @@ impl Supervisor {
                         if once || !e.downcast_ref::<Refusal>().is_some_and(Refusal::retry){return Err(e)}
                         heartbeat=Instant::now()+Duration::from_secs(2);
                         next=heartbeat;
-                    }else{heartbeat=Instant::now()+Duration::from_secs(15);}
+                    }else if self.send_more {heartbeat=Instant::now();}
+                    else{heartbeat=Instant::now()+Duration::from_secs(15);}
                 },
                 _=sleep_until(next),if ask=>{
                     if self.claim().await?{
@@ -540,7 +559,10 @@ impl Supervisor {
                 },
                 Some(hint)=hints.recv()=>{
                     self.engine.integrations.notice(&hint).await?;
-                    if hint.channels.contains(&"claim"){next=Instant::now();idle=false;}
+                    if hint.channels.contains(&"claim"){
+                        crate::state::flight::mark(&self.engine.store, "-", "heard");
+                        next=Instant::now();idle=false;
+                    }
                     if hint.channels.iter().any(|c|*c!="claim"){heartbeat=Instant::now();}
                     if let Some(release)=hint.data["release"].as_str().filter(|s|!s.is_empty() && *s!="dev" && *s!=self.desired){
                         self.desired=release.into();
@@ -558,6 +580,7 @@ impl Supervisor {
 pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
     let engine = Engine::new(&config)?;
     let _lock = engine.store.acquire()?;
+    let _flight = crate::state::flight::start(&engine.store);
     // Keep WAL sidecars open for the supervisor lifetime. Short-lived
     // per-turn connections can otherwise race with the last close.
     let _database = crate::shared::open(&engine.store.0)?;
@@ -588,6 +611,8 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         lanes: true,
         closing: false,
         report_shutdown: watch::Sender::new(false),
+        negotiation: heartbeat::Negotiation::default(),
+        send_more: false,
         assignments: json!([]),
         pending: None,
     };
