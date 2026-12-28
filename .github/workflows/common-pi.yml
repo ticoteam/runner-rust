@@ -1,0 +1,33 @@
+name: Matched Pi streaming pilot
+on:
+  push:
+    branches: [comparison/common-pi]
+    paths: ['common-pi/**', '.github/workflows/common-pi.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    if: github.repository == 'ticoteam/runner-rust' && github.ref == 'refs/heads/comparison/common-pi' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: rust
+          ref: 6fde18e3248a281c0f1354bd563060f1ac20ae2c
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/runner-blood
+          path: blood
+          ref: 3f236cd0658cab8f583eb495e5956f61cf9e78f1
+          persist-credentials: false
+      - name: Prepare Blood runner
+        run: bash common-pi/build.sh blood
+      - name: Prepare Rust runner
+        run: bash common-pi/build.sh rust
+      - name: Run both release executables against the same hub and Pi scripts
+        run: bash common-pi/run.sh blood rust

@@ -1,0 +1,331 @@
+"""Same Linux host, HTTP receiver, start barrier and provider stimulus for each runner."""
+from collections import Counter
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread, Event, Lock
+from time import monotonic_ns as ns
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import traceback
+
+assert __debug__ and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+assert sys.platform == "linux" and platform.machine() == "x86_64"
+here = Path(__file__).resolve().parent
+peer = here / "pi.py"
+lang, size, turn, binary, source = sys.argv[1:]
+size = int(size)
+assert size in (1, 10, 30)
+binary, source = Path(binary).resolve(), Path(source).resolve()
+ids = [f"pi{i:02d}" for i in range(size)]
+expected = {k: "".join(f"{k}/{i:04d}." for i in range(2000)) for k in ids}
+now = lambda: ns() / 1e6
+
+
+def percentile(values, p=95):
+    return round(sorted(values)[math.ceil(len(values)*p/100)-1], 3)
+
+
+def traffic(h, path, data, seen):
+    if path == "runners/heartbeat":
+        return dict(turns_at_once=size, start_places=True)
+    if path == "jobs/claim":
+        if h.sent == size:
+            return dict(attempt=None)
+        aid = ids[h.sent]
+        h.sent += 1
+        return dict(attempt=dict(id=aid, bot="bench"+aid, lane="main",
+            message=dict(id=aid, body=f"pipe-study {aid} port={h.server_port}",
+                         conversation_id=aid, from_actor="human:test"),
+            config=dict(runtime="pi", harness="pi", model="fixture"),
+            conversation=dict(id=aid), start_reserved=True,
+            start_reservation_seconds=180, lease_seconds=120))
+    prefix, aid, op = path.split("/")
+    assert prefix == "attempts" and aid in ids
+    if op == "start-place":
+        return dict(reserved=True)
+    if op == "started":
+        assert aid not in h.started
+        h.started.add(aid)
+        return dict(started=True)
+    if op == "renew":
+        return dict(lease_seconds=120)
+    if op in ("inputs", "goal"):
+        return dict(messages=[], stop=False)
+    if op == "events":
+        assert aid in h.started and aid not in h.completed
+        h.uploads += 1
+        for row in data["events"]:
+            h.seq[aid] += 1
+            assert row["seq"] == h.seq[aid], "event order"
+            h.kinds[row["kind"]] += 1
+            if row["kind"] == "delta":
+                h.parts[aid].append((row["payload"]["text"], seen))
+        return dict(ack_seq=h.seq[aid], historical=False)
+    assert op == "complete" and aid not in h.completed
+    assert data["last_seq"] == h.seq[aid] and data["outcome"] == "completed", "turn outcome"
+    assert data["text"] == expected[aid], "final text"
+    h.completed[aid] = seen
+    return dict(accepted=True)
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 256
+    daemon_threads = True
+
+
+class HTTP(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+    timeout = 120
+
+    def log_message(self, *unused):
+        pass
+
+    def reply(self, obj):
+        buf = json.dumps(obj, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(buf)))
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(buf)
+
+    def do_GET(self):
+        route = self.path.split("?")[0]
+        if route.endswith("/me/events"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                while not self.server.end.is_set():
+                    self.wfile.write(b": idle\n\n")
+                    self.server.end.wait(3)
+            except OSError:
+                pass
+            return
+        obj = {}
+        if route.endswith("/desired"):
+            obj = dict(version="0.5.4", features={})
+        elif route.endswith("/assignments"):
+            obj = []
+        elif route.endswith("/skills"):
+            obj = dict(skills=[])
+        self.reply(obj)
+
+    def do_POST(self):
+        h = self.server
+        try:
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen = ns()
+            if self.path == "/fixture/ready":
+                with h.guard:
+                    aid = data["aid"]
+                    assert aid in ids and aid not in h.pids
+                    h.pids[aid] = data["pid"]
+                    if len(h.pids) == size:
+                        h.ready_at = seen
+                        h.ready.set()
+                assert h.release.wait(75)
+                self.reply(dict(start=h.start))
+                return
+            if self.path == "/fixture/emitted":
+                with h.guard:
+                    aid = data["aid"]
+                    assert aid in h.pids and aid not in h.emitted and len(data["stamps"]) == 2000
+                    h.emitted[aid] = data
+                self.reply({})
+                return
+            assert self.path.startswith("/api/v2/")
+            path = self.path.split("?")[0].removeprefix("/api/v2/")
+            with h.guard:
+                h.routes[path.split("/")[-1]] += 1
+                reply = traffic(h, path, data, seen)
+            self.reply(reply)
+            if path.endswith("/complete") and len(h.completed) == size:
+                h.done.set()
+        except Exception as exc:
+            if not h.error:
+                h.error = type(exc).__name__
+                print("Hub error", self.path.split("?")[0], h.error, flush=True)
+                traceback.print_tb(exc.__traceback__, limit=4)
+            h.ready.set()
+            h.done.set()
+            self.close_connection = True
+
+
+@contextmanager
+def hub():
+    with Server(("127.0.0.1", 0), HTTP) as h:
+        h.end, h.ready, h.release, h.done = (Event() for _ in range(4))
+        h.guard, h.started = Lock(), set()
+        h.seq, h.kinds, h.routes = Counter(), Counter(), Counter()
+        h.sent = h.uploads = 0
+        h.error, h.pids, h.emitted, h.completed = "", {}, {}, {}
+        h.parts = {aid: [] for aid in ids}
+        thread = Thread(target=h.serve_forever, args=(.02,))
+        thread.start()
+        try:
+            yield h
+        finally:
+            h.release.set()
+            h.end.set()
+            h.shutdown()
+            thread.join()
+
+
+def tree(pid):
+    parents = {}
+    for entry in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            parents[int(entry.parent.name)] = int(entry.read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    members = {pid}
+    while True:
+        more = {child for child, parent in parents.items() if parent in members} - members
+        if not more:
+            return members
+        members |= more
+
+
+def memory(group):
+    by_process = []
+    for pid in group:
+        readings = Path(f"/proc/{pid}/smaps_rollup").read_text()
+        values = {k:int(v) for k,v in re.findall(r"^(Rss|Pss):\s+(\d+) kB$", readings, re.M)}
+        by_process.append([values["Rss"],values["Pss"]])
+    return dict(count=len(group), rss_kib=sum(x[0] for x in by_process),
+                pss_kib=sum(x[1] for x in by_process))
+
+
+def command(root, url):
+    cfg = dict(url=url, capacity=size)
+    env = dict(HOME=str(root), PATH="/usr/bin:/bin", TMPDIR="/tmp")
+    cwd = root
+    if lang == "rust":
+        assert peer.read_bytes() == (source/"tests/fixtures/pi_rpc.py").read_bytes()
+        cfg.update(synthetic=True, integrations=dict(python_pi_fixture=True))
+        cmd = [binary, "--config", root/"runner.json", "run", "--once"]
+    elif lang == "blood":
+        cfg.update(runner_id="test", token="synthetic", fixture_supervised=True,
+                   turns_at_once=size, idle_exit_ms=400)
+        (root/".synthetic").touch()
+        shutil.copyfile(peer, root/"fake-provider")
+        (root/"fake-provider").chmod(0o700)
+        cmd = [binary, "run"]
+    else:
+        assert lang == "rattle"
+        cfg.update(runner_id="overlap", token="synthetic", projects_dir="bots", start_places=True)
+        (root/"fake").mkdir()
+        shutil.copyfile(peer, root/"fake/pi.py")
+        cmd = [sys.executable, "supervisor.py", "--root", root, "--binary", binary, "run"]
+        cwd = source
+    (root/"runner.json").write_text(json.dumps(cfg))
+    return cmd, cwd, env
+
+
+def check(h):
+    assert h.sent == len(h.started) == len(h.completed) == len(h.emitted) == size
+    emitted, scheduled, lateness, first, first_due, last, tails = [], [], [], [], [], [], []
+    for aid in ids:
+        received = h.parts[aid]
+        assert "".join(x for x,_ in received) == expected[aid], "delta stream mismatch"
+        sends = h.emitted[aid]["stamps"]
+        # Assign each original fragment the first instant its entire text arrived.
+        width = len(expected[aid])//2000
+        times = []
+        offset = 0
+        for text, at in received:
+            offset += len(text)
+            times.extend([at]*(offset//width - len(times)))
+        assert len(times)==len(sends)==2000
+        for i,(sent,got) in enumerate(zip(sends,times)):
+            due = h.start + 10_000_000*i
+            assert got >= sent >= due
+            emitted.append((got-sent)/1e6)
+            scheduled.append((got-due)/1e6)
+            lateness.append((sent-due)/1e6)
+        first.append((times[0]-sends[0])/1e6)
+        first_due.append((times[0]-h.start)/1e6)
+        last.append((times[-1]-sends[-1])/1e6)
+        tails.append((h.completed[aid]-sends[-1])/1e6)
+    return dict(verified=True, fragments=len(emitted), event_types=dict(h.kinds),
+                uploads=h.uploads, requests=dict(h.routes), first_p95_ms=percentile(first),
+                first_due_p95_ms=percentile(first_due), final_delta_p95_ms=percentile(last),
+                tail_to_complete_p95_ms=percentile(tails), due_p95_ms=percentile(scheduled),
+                emit_lateness_p95_ms=percentile(lateness), delivery_p50_ms=percentile(emitted,50),
+                delivery_p95_ms=percentile(emitted), delivery_p99_ms=percentile(emitted,99),
+                delivery_max_ms=round(max(emitted),3))
+
+
+def trial(root,h):
+    cmd,cwd,env=command(root,f"http://127.0.0.1:{h.server_port}")
+    result=dict(language=lang,turns=size,order=int(turn),job=os.environ["GITHUB_RUN_ID"],
+                revision=revision,
+                peer_sha256=hashlib.sha256(peer.read_bytes()).hexdigest(),binary_bytes=binary.stat().st_size,
+                cpu_model=next(x.split(":")[1].strip() for x in Path("/proc/cpuinfo").read_text().splitlines()
+                               if x.startswith("model name")))
+    begin = ns()
+    cpu = time_cpu()
+    p = subprocess.Popen(cmd,cwd=cwd,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,start_new_session=True)
+    try:
+        while not h.ready.wait(.05):
+            assert p.poll() is None and ns()-begin<60e9, "barrier timeout or early exit"
+        assert not h.error and len(h.started)==size
+        providers = set(h.pids.values())
+        scan = ns()
+        group = tree(p.pid)
+        assert len(providers) == size and providers < group
+        result.update(ready_ms=(h.ready_at-begin)/1e6, runner=memory(group-providers),
+                      peers=memory(providers), driver=memory({os.getpid()}))
+        assert group==tree(p.pid)
+        result["scan_ms"]=(ns()-scan)/1e6
+        h.start = ns() + 250_000_000
+        h.release.set()
+        assert h.done.wait(95) and not h.error, "completion timeout or hub error"
+        finish=max(h.completed.values())
+        if lang=="rattle":
+            p.terminate()
+        assert p.wait(timeout=20)==0, "runner exit"
+        end=ns()
+        assert not h.error
+        stats=resource.getrusage(resource.RUSAGE_CHILDREN)
+        result.update(driver_cpu_s=time_cpu()-cpu,
+                      tree_cpu_s=stats.ru_utime+stats.ru_stime-base_cpu,
+                      tree_max_process_rss_kib=stats.ru_maxrss,
+                      peer_cpu_before_end_s=sum(x["cpu_s"] for x in h.emitted.values()),
+                      from_release_s=(finish-h.start)/1e9,wall_s=(end-begin)/1e9)
+        result.update(check(h))
+        return result
+    except BaseException:
+        print("Failure",lang,size,"exit",p.poll(),"sent",h.sent,"started",len(h.started),
+              "peers",len(h.pids),"emitted",len(h.emitted),"completed",len(h.completed),
+              "routes",dict(h.routes),"kinds",dict(h.kinds),flush=True)
+        if p.poll() is None:
+            os.killpg(p.pid,signal.SIGKILL)
+            p.wait()
+        raise
+
+
+def time_cpu():
+    r=resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime+r.ru_stime
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as path, hub() as server:
+    # Obtain the build identity before taking per-trial child usage.
+    revision=subprocess.check_output(["git","rev-parse","HEAD"],cwd=source,text=True).strip()
+    stats=resource.getrusage(resource.RUSAGE_CHILDREN)
+    base_cpu=stats.ru_utime+stats.ru_stime
+    row=trial(Path(path),server)
+    print("MATCHED_PI",json.dumps(row,sort_keys=True),flush=True)
