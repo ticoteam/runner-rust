@@ -12,8 +12,8 @@ The [pinned command](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2
 
 | Test | Schedule and additional checks | Result |
 | --- | --- | --- |
-| `startup_completion_survives_two_unavailable_responses` | Seed an unacknowledged event and pending reply. Both failures precede the first heartbeat. The saved reply moves to done without starting a provider. | Awaiting hosted verification |
-| `heartbeat_retries_deferred_completion_while_another_turn_is_active` | Give two synthetic Pi turns distinct lanes and one slot. Hold the second completion and signal a capacity change over the event stream. The first result must replay while the second is outstanding. Each turn starts once, the second posts once and both SQLite rows end synced. | Awaiting hosted verification |
+| `startup_completion_survives_two_unavailable_responses` | Seed an unacknowledged event and pending reply. Both failures precede the first heartbeat. The saved reply moves to done without starting a provider. | Passed |
+| `heartbeat_retries_deferred_completion_while_another_turn_is_active` | Give two synthetic Pi turns distinct lanes and one slot. Hold the second completion and signal a capacity change over the event stream. The first result must replay while the second is outstanding. Each turn starts once, the second posts once and both SQLite rows end synced. | Passed |
 
 The existing [one-shot restart case](../tests/runner.rs) covers a separate process boundary. Here, holding the second receipt until the first replay makes overlap observable without relying on a sleep. The tests compare raw bytes within the rewrite. They do not compare timestamps or payloads across implementations.
 
@@ -22,3 +22,5 @@ The existing [one-shot restart case](../tests/runner.rs) covers a separate proce
 The startup fixture seeds a native journal directly. It does not simulate a process kill, an imported database or an active lease. The schedules leave prolonged outages, a failed maintenance request, quiet maintenance without a posted heartbeat, competing deferred results, permanent refusal during replay and replay interrupted by shutdown untested here. They measure neither retry latency nor throughput.
 
 One delegated contributor began reference review at 14:50 UTC on 2026-12-28. Tests and notes reached review at 14:53 UTC. The coordinator owns the implementation and hosted verification, including first compile, run links, retries and outcomes. No local build, test, lint or formatter ran. Model time, token counts, cache use and cost are unknown.
+
+At fff8bce the [hosted x64 suite](https://github.com/ticoteam/runner-rust/actions/runs/52321809416) passed, including these cases. [Linux and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52321809249) passed their platform suites. Linux-only cases do not run on macOS.

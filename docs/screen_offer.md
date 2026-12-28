@@ -18,12 +18,14 @@ The fixture sends the RFB 3.8 banner and uses a fixed handshake with one binary 
 
 ## Evidence and gaps
 
-Reference [screen lifecycle and tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/screen.rs). Independent implementation work began 2026-12-28 14:56 UTC. The first source and loopback tests were ready by 15:02 UTC. This assignment used one delegated agent and no further agents. First compile, passing tests, formatting and lint await the coordinated GitHub-hosted run. Agent usage and cost are unknown.
+Reference [screen lifecycle and tests](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/screen.rs). Independent implementation work began 2026-12-28 14:56 UTC. The first source and loopback tests were ready by 15:02 UTC. This assignment used one delegated agent and no further agents. Hosted evidence follows below. Agent usage and cost are unknown.
 
 | Check | Scope | Status at handoff |
 | --- | --- | --- |
-| [Managed supervisor](../tests/screen_offer.rs) | Explicit fixture and desired gates, platform response, initial failed session poll, SSE wake, ten-second fallback, duplicate IDs, inactive displays, binary test pixel, removal, re-open, disable and readiness refusal | Awaiting hosted run |
-| [Turn display unit test](../src/integrations/screen.rs) | Named displays, optional details, read-only policy, release and number reuse without stale grants | Awaiting hosted run |
-| [Existing direct relay](../tests/integrations.rs) | Separate synthetic control and view policy, display isolation and local lock | Regression run pending |
+| [Managed supervisor](../tests/screen_offer.rs) | Explicit fixture and desired gates, platform response, initial failed session poll, SSE wake, ten-second fallback, duplicate IDs, inactive displays, binary test pixel, removal, re-open, disable and readiness refusal | Passed |
+| [Turn display unit test](../src/integrations/screen.rs) | Named displays, optional details, read-only policy, release and number reuse without stale grants | Passed |
+| [Existing direct relay](../tests/integrations.rs) | Separate synthetic control and view policy, display isolation and local lock | Passed |
 
 The pin independently checks the local lock every five seconds and hub support every 300 seconds, retaining support through transient errors. Here both follow supervisor maintenance. The 20-second interval uses relay hint negotiation. The local fixture treats successful lists as authoritative, while the pin opens pending sessions and relies on stream closure. The 20-second path, timeout and capacity limits, reassignment during a poll, repeated failures and resource pressure need dedicated evidence. No cloud defaults, environment overrides in the supervisor, native X server locks, window manager, process recovery, Unix display sockets, input injection, real frame capture, arbitrary RFB streams, TLS, live authentication or real browser compatibility were exercised.
+
+At fff8bce the [hosted x64 suite](https://github.com/ticoteam/runner-rust/actions/runs/52321809416) passed, including these cases. [Linux and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52321809249) passed their platform suites. Linux-only cases do not run on macOS.

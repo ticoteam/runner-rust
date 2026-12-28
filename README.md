@@ -6,6 +6,8 @@ Do not install, enroll, deploy or point this program at an existing Tico directo
 
 The [CLI checks](docs/cli_parity.md) cover registration and diagnostics. The turn fixtures exercise [resident voice sessions](docs/voice_turns.md), [metering](docs/meter.md), [parked children](docs/kept_sessions.md) and [simulated updates](docs/follow.md).
 
+See the [heartbeat capability ledger](docs/capabilities.md) for offer order, rollback and managed behavior. The [late-edit checks](docs/late_checkout.md) distinguish a disposable linked Git checkout from [simulated disk cleanup](docs/disk_cleanup.md).
+
 ## Follow a turn
 
 1. [The supervisor](src/supervisor.rs) advertises readiness, listens for events, negotiates server capabilities, and retries an unanswered claim with its original key and body. The [admission controller](src/admission.rs) separates reserved work from local execution capacity.
@@ -27,7 +29,7 @@ Use [AGENTS.md](AGENTS.md) and the [comparison protocol](COMPARISON.md). All com
 - [Platform checks](.github/workflows/platform.yml) repeat the suite on macOS and Linux ARM when the platform marker changes.
 - [CI timing](docs/measurement.md) explains the five cold and warm build pairs. [Streaming](.github/workflows/workload.yml) measures elapsed, accelerated and simulated loads separately. Only the benchmark exposes the fixed pacer.
 
-See the [build measurements](docs/ci.md), [frozen runtime results](docs/runtime.md), [later process measurements](docs/runtime_iteration.md), [paired Python and native Pi memory measurements](docs/barrier.md) and [maintenance experiment](docs/retry.md). The measurement freeze precedes changes to [account persistence](docs/account_state.md), [record retention](docs/retention.md) and [Git recovery](docs/git_recovery.md).
+See the [build measurements](docs/ci.md), [frozen runtime results](docs/runtime.md), [later process measurements](docs/runtime_iteration.md), [negotiation cohort](docs/runtime_negotiation.md), [paired Python and native Pi memory measurements](docs/barrier.md) and [maintenance experiment](docs/retry.md). The measurement freeze precedes changes to [account persistence](docs/account_state.md), [record retention](docs/retention.md) and [Git recovery](docs/git_recovery.md).
 
 Check the [engineering log](docs/development.md) for revisions, outcomes, timing and known limitations. The [assertion crosswalk](docs/crosswalk.md) explains how to read the generated inventory. Counts of linked declarations are evidence of overlap. They cannot establish equivalence.
 

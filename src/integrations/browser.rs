@@ -1,5 +1,8 @@
-//! Turn-local browser simulation. URLs identify fixtures, never request destinations.
+//! Browser simulation. URLs identify fixtures, never request destinations.
+mod managed;
 mod outline;
+
+pub(super) use managed::Managed;
 
 use super::Integrations;
 use anyhow::{Context, Result, bail, ensure};

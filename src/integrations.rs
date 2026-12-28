@@ -32,6 +32,7 @@ struct Shared {
 struct State {
     hints: hints::Hints,
     screen: screen::Screen,
+    managed_browser: browser::Managed,
     voice: BTreeMap<(String, String), Weak<Notify>>,
     browser: Option<bool>,
     model: Option<bool>,

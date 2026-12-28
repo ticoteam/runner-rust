@@ -14,7 +14,7 @@ use crate::{
     placement::{self, Lane},
     services::{self, Services},
     state::Config,
-    turn::{Control, Engine, PendingCompletion},
+    turn::{Control, Engine, PendingCompletion, SavedResult},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -450,10 +450,19 @@ impl Supervisor {
         if let Some(report) = screen {
             readiness["screen"] = report;
         }
+        let browser = self
+            .engine
+            .integrations
+            .managed_browser(&local.integrations["browser_fixture"]);
+        let offers_browser = browser["chrome"] == true;
+        if features["readiness_browser"] == true {
+            readiness["browser"] = browser;
+        }
         let offers = offers::Enabled {
             logins: logins_enabled,
             claude: self.plans.is_some(),
             screen: offers_screen,
+            browser: offers_browser,
             plain: self.report_compute && self.jobs.offers_plain(),
             computer,
             inbox: self.inbox.is_some(),
@@ -616,6 +625,9 @@ impl Supervisor {
         self.engine
             .integrations
             .screen_accepted(&body["capabilities"]);
+        self.engine
+            .integrations
+            .browser_accepted(&body["capabilities"]);
         let sent = body["agent_instructions"]
             .as_object()
             .map_or(0, |m| m.len());
@@ -703,6 +715,9 @@ impl Supervisor {
         if self.active.values().any(|active| active.id == id)
             || crate::shared::finished(&self.engine.store, id)?
             || self.engine.store.pending(id)?.try_exists()?
+            // Imported attempts have a delivery journal without native
+            // pending/done files. Never grant a duplicate claim its log.
+            || self.engine.store.0.join("delivery").join(format!("{id}.jsonl")).try_exists()?
         {
             return Ok(false);
         }
@@ -850,7 +865,7 @@ impl Supervisor {
                     let finished = self.active.remove(&lane).context("missing active lane")?;
                     if let Err(error) = result {
                         if !once && error.is::<PendingCompletion>() {
-                            deferred.push(finished.id);
+                            deferred.push(SavedResult::Native(finished.id));
                         } else {
                             failure.get_or_insert(error);
                             self.closing = true;
@@ -898,9 +913,9 @@ impl Supervisor {
                         // Retry once per successful pass, even if a live stream
                         // suppressed an unchanged heartbeat. A pending journal
                         // prevents duplicate admission for this id.
-                        for id in std::mem::take(&mut deferred) {
-                            match self.engine.retry_output(&id).await {
-                                Err(error) if error.is::<PendingCompletion>() => deferred.push(id),
+                        for item in std::mem::take(&mut deferred) {
+                            match self.engine.retry_output(&item).await {
+                                Err(error) if error.is::<PendingCompletion>() => deferred.push(item),
                                 result => result?,
                             }
                         }

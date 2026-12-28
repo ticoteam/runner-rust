@@ -100,7 +100,9 @@ impl Hub {
     ) -> Result<reqwest::RequestBuilder> {
         let url = self.endpoint(path)?;
         let req = match post {
-            None if path == "runners/me/events" => self.events_client.get(url),
+            None if matches!(path, "runners/me/events" | "runner-browser-commands") => {
+                self.events_client.get(url)
+            }
             None => self.client.get(url),
             Some((body, key)) => self
                 .client
@@ -175,7 +177,21 @@ impl Hub {
         Self::response(self.request(path, post)?).await
     }
     pub(crate) async fn response(request: reqwest::RequestBuilder) -> Result<Value> {
-        let req = request.timeout(Duration::from_secs(10));
+        Self::bounded_response(request, Duration::from_secs(10)).await
+    }
+
+    pub(crate) async fn browser_commands(&self) -> Result<Value> {
+        let request = self
+            .request("runner-browser-commands", None)?
+            .query(&[("wait", 25)]);
+        Self::bounded_response(request, Duration::from_secs(40)).await
+    }
+
+    async fn bounded_response(
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let req = request.timeout(timeout);
         let Ok(mut response) = req.send().await else {
             return Err(Refusal::parse(0, json!({})).into());
         };

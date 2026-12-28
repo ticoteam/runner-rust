@@ -146,6 +146,12 @@ pub fn import_fixture(root: impl AsRef<Path>) -> Result<Vec<Completion>> {
         if retired(root, &completion.attempt)? {
             continue;
         }
+        let store = crate::state::Store(root.to_owned());
+        ensure!(
+            !store.pending(&completion.attempt)?.try_exists()?
+                && !store.done(&completion.attempt)?.try_exists()?,
+            "native attempt already exists"
+        );
         let bytes = serde_json::to_vec(&(ack, &rows, &completion.body))?;
         let fingerprint = format!("{:x}", Sha256::digest(bytes));
         let (journal, replay) = Journal::open(root, &completion.attempt)?;
@@ -171,10 +177,9 @@ pub fn import_fixture(root: impl AsRef<Path>) -> Result<Vec<Completion>> {
 }
 
 fn retired(root: &Path, attempt: &str) -> Result<bool> {
-    Ok(root
-        .join("delivery")
-        .join(format!("{attempt}.lost"))
-        .try_exists()?)
+    let folder = root.join("delivery");
+    Ok(folder.join(format!("{attempt}.lost")).try_exists()?
+        || folder.join(format!("{attempt}.refused")).try_exists()?)
 }
 
 /// Call only after the synthetic hub has accepted the saved completion.

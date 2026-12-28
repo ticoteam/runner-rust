@@ -1102,6 +1102,91 @@ supplement("runner", "tests/runner", computer_offer,
 relate("execute/tests", "tests/runner", "allocation_is_reported_at_the_provider_boundary",
        "lazy_claude_spawn_failure_after_start_acknowledgement_runs_the_fallback")
 
+# See docs/assertions_new.md for the observed outcomes and fixture boundaries.
+relate("env", "tests/attempt_grant",
+       "missing_mismatched_stale_or_disabled_grants_never_start paid_admission_runs_only_the_bound_provider",
+       "attempt_credential_requires_the_claims_payer")
+supplement("env", "src/turn/grant", "only_subscription_identity_reaches_the_account_selector",
+           "attempt_credential_requires_the_claims_payer")
+relate("execute/tests", "tests/attempt_grant", "payer_wait_retires_the_claim_even_across_restart",
+       "a_paid_turn_returned_at_started_posts_no_completion")
+relate("execute/tests", "tests/attempt_grant", "burst_refusal_yields_the_unstarted_turn_and_closes_claims",
+       "burst_start_fence_yields_before_the_runner_hears_the_drain")
+lazy_spawn = "spawn_failure_after_admission_preserves_the_grant_for_pi"
+supplement("execute/tests", "tests/runner", lazy_spawn,
+           "lazy_claude_spawn_failure_after_start_acknowledgement_runs_the_fallback")
+relate("execute/tests", "tests/runner", lazy_spawn,
+       "a_claude_turn_granted_at_its_claim_asks_for_no_start_place_before_started")
+warm_call = "only_a_completed_primer_survives_and_close_retires_the_call"
+supplement("execute/tests", "tests/voice_resume", warm_call,
+           "codex_voice_streams_interrupts_and_resumes_the_call")
+supplement("execute/voice", "tests/voice_resume", warm_call,
+           "a_call_primer_takes_the_run_header_before_its_warm_up_line")
+supplement("execute/tests", "tests/voice_resume", "missing_rollout_requires_a_new_hub_primer",
+           "voice_restarts_for_context_and_a_stalled_interrupt_and_meters_the_whole_call")
+plan_homes = "managed_connect_and_turn_use_separate_plan_homes"
+relate("login_tests", "tests/antigravity_plan", f"{plan_homes} invalid_checks_never_publish_or_release_a_plan",
+       "an_antigravity_connect_signs_in_on_the_side_and_counts_only_what_agy_accepts")
+relate("model_subscriptions", "tests/antigravity_plan", plan_homes,
+       "an_antigravity_plan_gets_a_private_home_per_turn_with_the_bots_conversations_and_nothing_else",
+       "antigravity_turn_home_stages_unified_and_legacy_slots_and_cleans_up")
+
+login_pages = "live_pages_apply_immediately_and_first_page_jobs_survive_later_errors"
+login_journal = "journal_survives_restart_and_only_ack_advances_revision"
+login_rotation = "a_refresh_rewrites_the_turns_at_once_and_their_revision_only_when_the_server_answers"
+login_limit = "fifty_claude_plans_and_a_chatgpt_plan_fit_the_servers_limit"
+relate("claude_login", "tests/claude_login", login_pages, login_limit,
+       "a_first_answers_token_is_kept_when_a_later_poll_fails")
+supplement("claude_login", "tests/claude_login", login_journal, login_limit)
+relate("claude_login", "tests/claude_login", login_journal, "a_kept_refresh_is_whole_and_private")
+relate("claude_login", "tests/claude_login",
+       f"{login_journal} refused_rotation_requests_resync_without_downgrading_admission", login_rotation)
+relate("claude_login", "tests/claude_login", "interrupted_rotation_and_failed_fixtures_preserve_order_on_recovery",
+       "a_refresh_counts_only_when_both_tokens_rotated",
+       "a_workspace_left_by_a_crash_is_kept_and_sent_never_lost")
+relate("claude_login", "tests/claude_login", "usage_projects_local_windows_and_catalogs_with_request_gates",
+       "usage_reads_the_week_the_five_hours_and_each_models_week",
+       "a_claude_plans_models_are_asked_of_claude_code_with_the_plans_token",
+       "a_plan_usage_read_lists_the_plans_codex_models_after_the_catalog_refresh")
+shared_poll = "shared_poll_rotates_before_admission_and_wakes_inbox_once"
+supplement("claude_login", "tests/managed_login", shared_poll, login_rotation, login_limit)
+for check in (shared_poll, "inbox_alone_ignores_rotations_without_boolean_opt_in"):
+    supplement("inbox_rewrites", "tests/managed_login", check,
+               "claude_logins_poll_triggers_non_blocking_only_on_boolean_true")
+
+plain_probe = "plain_requires_both_slice_and_docker_exclusion"
+for check in (plain_probe, "managed_offer_needs_the_hub_signal_and_local_proof",
+              "managed_docker_offer_and_memory_gate_reach_job_start"):
+    supplement("jobs", "tests/compute_offer", check,
+               "plain_job_v2_probes_v1_fallback_and_compose_cleanup_residue_gate")
+relate("turn_limits", "tests/compute_offer", f"{plain_probe} lost_scope_fails_before_output_and_replays_the_failure",
+       "v2_job_verifies_parent_slice_and_fails_closed")
+supplement("lanes", "tests/compute_offer", "unknown_list_retries_without_v2_and_keeps_v1",
+           "a_new_runner_checks_in_with_every_supported_server_and_keeps_what_it_knows")
+for check in ("startup_completion_survives_two_unavailable_responses",
+              "heartbeat_retries_deferred_completion_while_another_turn_is_active"):
+    supplement("state", "tests/settlement_recovery", check,
+               "the_outbox_numbers_acks_and_finishes_like_the_python_store",
+               "recovery_keeps_a_result_saved_after_the_listing")
+
+relate("screen", "tests/screen_offer", "managed_screen_requires_consent_and_closes_on_disable",
+       "the_capability_is_offered_only_when_on_and_usable",
+       "poll_interval_uses_backstop_only_while_stream_is_live_and_recent")
+leased_display = "turn_displays_are_leased_named_and_view_only"
+relate("screen", "src/integrations/screen", leased_display,
+       "turn_display_flag_and_session_display_parsing_behave_safely",
+       "readiness_includes_active_turn_displays_only_when_hub_supports_them")
+supplement("screen", "src/integrations/screen", leased_display,
+           "concurrent_turns_receive_distinct_displays_and_clean_up_on_drop")
+supplement("disk_clean", "tests/disk_cleanup", "published_checkout_keeps_equal_length_late_edit_after_mtime_restore",
+           "orphan_data_reclaims_clean_nested_git_and_keeps_dirty_stashed_or_ignored")
+relate("worktrees", "src/jobs/worktrees/late", "clean_eligible_checkout_and_registration_are_removed",
+       "a_merged_tree_holding_only_files_the_checks_write_is_removed")
+relate("worktrees", "src/jobs/worktrees/late", "closed_task_keeps_equal_length_late_edit_with_restored_mtime",
+       "an_unstaged_edit_to_a_path_the_merge_changed_is_kept")
+supplement("gittests", "src/jobs/worktrees/late", "release_keeps_late_edit_hidden_from_git_status",
+           "a_low_disk_takes_an_open_tasks_idle_worktree_only_when_nothing_in_it_is_unsaved")
+
 
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
@@ -1220,8 +1305,9 @@ def main():
           f"[assertion limits]({base}/docs/crosswalk.md), "
           f"[additional assertion limits]({base}/docs/iteration_crosswalk.md), "
           f"[current assertion limits]({base}/docs/current_crosswalk.md), "
-          f"[later assertion limits]({base}/docs/late_crosswalk.md) and "
-          f"[session and capability limits]({base}/docs/capability_crosswalk.md).\n")
+          f"[later assertion limits]({base}/docs/late_crosswalk.md), "
+          f"[session and capability limits]({base}/docs/capability_crosswalk.md) and "
+          f"[admission and recovery limits]({base}/docs/assertions_new.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:

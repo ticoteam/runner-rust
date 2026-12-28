@@ -83,3 +83,5 @@ One contributor started around 14:55 UTC on 2026-12-28. Code and tests were
 handed to the coordinator at approximately 14:59 UTC. No local builds,
 tests, formatting, lint, benchmarks or nested agents. Hosted outcomes,
 model time, token and cache breakdown, waits and cost were unknown at handoff.
+
+At fff8bce the [hosted x64 suite](https://github.com/ticoteam/runner-rust/actions/runs/52321809416) passed, including these cases. [Linux and macOS ARM](https://github.com/ticoteam/runner-rust/actions/runs/52321809249) passed their platform suites. Linux-only cases do not run on macOS.

@@ -18,7 +18,7 @@ At ad14952 the offer table added two base names and three gated offers. It sends
 
 [Current offer changes](../src/supervisor/offers.rs) add voice recovery and three gated names. This puts the proposed set at 22 default, up to 33 including Linux and opt-in fixtures. Five base entries and three conditional names remain withheld. These additions passed [522 x64 checks at 8d5be66](https://github.com/ticoteam/runner-rust/actions/runs/52319948773).
 
-Opt-in plan relay and compute fixtures bring the maximum to 35 on Linux. The relay carries a synthetic revision. Compute requires both a server feature and a local resource fixture. The opt-in Linux screen fixture adds one conditional name for a maximum of 36. Four base names and the browser conditional remain withheld.
+Opt-in plan relay and compute fixtures bring the maximum to 35 on Linux. The relay carries a synthetic revision. Compute requires both a server feature and a local resource fixture. The opt-in Linux screen fixture adds one conditional name for a maximum of 36. These cases passed [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52321809416) at fff8bce. The next browser fixture adds the final conditional name, bringing the opt-in maximum to 37. Four base names for network exits remain withheld.
 
 ## Offers and evidence
 
@@ -72,7 +72,7 @@ position in the actual posted array.
 | 34 | 6 | `antigravity_acp_v1` | Gate on Antigravity plans and profile logins | [Managed ACP check](../tests/antigravity_plan.rs) uses the selected synthetic slot and a private child before reporting success. |
 | 35 | 3 | `compute_jobs_v1` | Gate on Linux | [Paused claims][paused] and [compute recovery][jobs] cover assigned jobs. Only [bounded fixture commands](jobs.md) run. |
 | 36 | 38 | `screen_v1` | Gate on Linux, local display fixture and server | [Synthetic display](screen_offer.md) exchanges a fixed pixel on an accepted WebSocket. Real screen capture, control and general RFB clients remain unsupported. |
-| 37 | 23 | `browser_v1` | Omit | The pin requires a browser able to show a window. [Synthetic browser actions](../tests/browser.rs) use fixture elements. |
+| 37 | 23 | `browser_v1` | Gate on browser_fixture | [Managed synthetic browser](browser_ready.md) polls commands and reports session state for two fixed pages. No native Chrome window or external navigation is enabled. |
 | 38 | 20 | `plan_usage_v1` | Send | [Weekly reports](../tests/subscription_lifecycle.rs#L417) exercise Claude plan usage and retry from a saved reading. Live usage queries remain outside scope. |
 | 39 | 37 | `computer_logins_v1` | Gate on config and every live candidate | [Computer profile selection](../tests/runner.rs) after the server handshake. Also checks duplicate and archived assignments and an incompatible second bot. |
 | 40 | 2 | `compute_jobs_v2` | Gate on Linux, server and fixture | [Managed compute cases](../tests/compute_offer.rs) use simulated resource readings and Docker access. Jobs reserve a share of the work budget. OS isolation and a Docker daemon remain unproved. |

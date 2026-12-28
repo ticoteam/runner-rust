@@ -6,7 +6,7 @@ mod handoff;
 mod leases;
 mod process;
 mod settlement;
-pub(crate) use settlement::PendingCompletion;
+pub(crate) use settlement::{PendingCompletion, SavedResult};
 mod voice;
 use crate::{
     accounts::{Accounts, Lease, antigravity},
@@ -606,7 +606,7 @@ impl Engine {
         self.recover_startup(false).await.map(drop)
     }
 
-    pub(crate) async fn recover_startup(&self, continuous: bool) -> Result<Vec<String>> {
+    pub(crate) async fn recover_startup(&self, continuous: bool) -> Result<Vec<SavedResult>> {
         let mut deferred = Vec::new();
         crate::isolation::recover(&self.store)?;
         shared::restore(&self.store)?;
@@ -615,27 +615,7 @@ impl Engine {
         self.delivery
             .recover(&self.store.0, self.publisher())
             .await?;
-        for saved in legacy {
-            let id = &saved.attempt;
-            match self.delivery.start(&self.store.0, id, self.publisher()) {
-                Err(e) if e.is::<LeaseLost>() => continue,
-                opened => {
-                    opened?.finish().await?;
-                }
-            }
-            if let Err(error) = self
-                .hub
-                .post(&format!("attempts/{id}/complete"), &saved.body, &saved.key)
-                .await
-            {
-                if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
-                    self.delivery.retire(&self.store.0, id)?;
-                    continue;
-                }
-                return Err(error);
-            }
-            crate::delivery::compat::complete(&self.store.0, id)?;
-        }
+        let mut pending: Vec<_> = legacy.into_iter().map(SavedResult::Imported).collect();
         for entry in std::fs::read_dir(self.store.0.join("pending"))? {
             let path = entry?.path();
             if path.extension().is_none_or(|x| x != "json") {
@@ -646,8 +626,11 @@ impl Engine {
                     .and_then(|n| n.to_str())
                     .context("bad pending id")?,
             )?;
-            match self.retry_output(id).await {
-                Err(e) if continuous && e.is::<PendingCompletion>() => deferred.push(id.to_owned()),
+            pending.push(SavedResult::Native(id.to_owned()));
+        }
+        for item in pending {
+            match self.retry_output(&item).await {
+                Err(e) if continuous && e.is::<PendingCompletion>() => deferred.push(item),
                 result => result?,
             }
         }
@@ -656,7 +639,11 @@ impl Engine {
 
     // Unlike startup recovery, this path can run alongside active turns.
     // It never restores workspace state or opens a neighboring journal.
-    pub(crate) async fn retry_output(&self, id: &str) -> Result<()> {
+    pub(crate) async fn retry_output(&self, item: &SavedResult) -> Result<()> {
+        let id = match item {
+            SavedResult::Imported(saved) => return self.retry_import(saved).await,
+            SavedResult::Native(id) => id.as_str(),
+        };
         match self.recover_pending(id, false).await {
             Err(error) if error.is::<LeaseLost>() => {
                 self.delivery.retire(&self.store.0, id)?;
