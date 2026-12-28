@@ -1,0 +1,95 @@
+name: Original Rust runner baseline
+on:
+  push:
+    branches: [comparison/reference]
+    paths: [.github/workflows/original.yml]
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.ref == 'refs/heads/comparison/reference'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASELINE: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - name: Check out pinned public reference
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /runner-rs/
+            /backend/browser_commands.py
+            /backend/tests/fixtures/gateway_enroll_contract.json
+            /runner_support/tests/fixtures/update-status-cases.json
+            /templates/catalog/assistant/AGENTS.md
+            /contracts/
+            /docker/versions.env
+      - name: Identify worker and toolchain
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          nproc
+          grep MemTotal /proc/meminfo
+          rustc -Vv
+          cargo -V
+          uname -sm
+          df -h --output=avail /
+      - name: Dependencies, clean build and warm build
+        id: compile
+        working-directory: runner-rs
+        run: |
+          set -euo pipefail
+          measure() {
+            local phase=$1
+            shift
+            /usr/bin/time -f "$phase elapsed=%e user=%U sys=%S maxrss_kib=%M" -a -o "$RUNNER_TEMP/times" "$@"
+          }
+          test ! -e target
+          measure fetch cargo fetch --locked
+          measure debug cargo build --frozen --quiet
+          measure debug_warm cargo build --frozen --quiet
+          measure release cargo build --frozen --quiet --release
+          measure release_warm cargo build --frozen --quiet --release
+          stat -c 'release_bytes=%s' target/release/tico-runner >> "$RUNNER_TEMP/times"
+          measure version target/release/tico-runner --version
+          measure compile_tests cargo test --release --frozen --quiet --no-run
+          cat "$RUNNER_TEMP/times"
+      - name: Replay both providers and verify all ten lifecycle traces
+        working-directory: runner-rs
+        run: |
+          set -euo pipefail
+          export FV_TRACE_DIR="$RUNNER_TEMP/traces"
+          mkdir -p "$FV_TRACE_DIR"
+          cargo test --release --frozen --quiet --bin tico-runner -- hosts::replay::every_ fv_trace_ --test-threads=1 | tee "$RUNNER_TEMP/trace-tests"
+          grep -q 'test result: ok. 12 passed;' "$RUNNER_TEMP/trace-tests"
+          test "$(find "$FV_TRACE_DIR" -name '*.jsonl' | wc -l)" -eq 10
+      - name: Run the original upload benchmark with the synthetic hub
+        working-directory: runner-rs
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        env:
+          TICO_BENCH_DELTAS: '2000'
+          TICO_BENCH_TURNS: '1,10,30'
+          TICO_BENCH_RUNS: '5'
+        run: |
+          set -euo pipefail
+          /usr/bin/time -f 'benchmark elapsed=%e user=%U sys=%S maxrss_kib=%M' -a -o "$RUNNER_TEMP/times" \
+            cargo test --release --frozen --quiet --bin tico-runner upload_pace::streamed::upload_bench -- --exact --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/results"
+          grep -q 'test result: ok. 1 passed;' "$RUNNER_TEMP/results"
+          test "$(grep -c '^adaptive ' "$RUNNER_TEMP/results")" -eq 18
+      - name: Summarize available results
+        if: always()
+        run: |
+          {
+            echo "Original runner $BASELINE on $RUNNER_OS-$RUNNER_ARCH"
+            echo '~~~~'
+            if test -s "$RUNNER_TEMP/times"; then cat "$RUNNER_TEMP/times"; fi
+            if test -s "$RUNNER_TEMP/results"; then cat "$RUNNER_TEMP/results"; fi
+            echo '~~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
