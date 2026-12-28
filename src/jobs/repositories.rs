@@ -44,7 +44,7 @@ pub fn address(value: &str) -> Result<String> {
     )?;
     let scp = Regex::new(r"^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9.-]+:[A-Za-z0-9_./-]+$")?;
     ensure!(
-        url.is_match(value) || scp.is_match(value),
+        url.is_match(value) || (!value.contains("://") && scp.is_match(value)),
         "invalid Git address"
     );
     Ok(value.to_owned())

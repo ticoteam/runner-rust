@@ -64,7 +64,17 @@ pub(super) fn directory(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(super) fn lock(root: &Path, resource: &str) -> Result<File> {
+pub(super) struct ResourceLock(File);
+
+impl Drop for ResourceLock {
+    fn drop(&mut self) {
+        // Another task may be between fork and exec, still holding a copy
+        // of the descriptor. Release explicitly at the end of this scope.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(root: &Path, resource: &str) -> Result<ResourceLock> {
     let dir = directory(root, "locks")?;
     let name = format!("{}.lock", super::digest(resource));
     let mut opts = OpenOptions::new();
@@ -77,7 +87,7 @@ pub(super) fn lock(root: &Path, resource: &str) -> Result<File> {
     let file = opts.open(inside(&dir, &name)?)?;
     file.try_lock()
         .map_err(|_| anyhow::anyhow!("resource busy"))?;
-    Ok(file)
+    Ok(ResourceLock(file))
 }
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
