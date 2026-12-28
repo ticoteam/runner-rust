@@ -1,11 +1,12 @@
 //! Writing a task's first checkout. An engine writes one at a time, and one
-//! that runs out of time is taken away before its turn is refused.
+//! that times out with unrecognized contents is left for explicit recovery.
 use super::{Repository, Tree, digest, git, session, text};
-use crate::jobs::process::git_status;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{fmt, fs, io::ErrorKind, time::Duration};
-use tokio::time::{sleep, timeout};
+#[cfg(all(test, unix))]
+use tokio::time::sleep;
+use tokio::time::timeout;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -88,6 +89,9 @@ pub(in crate::jobs::worktrees) async fn bounded(tree: &mut Tree, input: &Value) 
         // The copy was written and checked. Only the short tail is left.
         return tree.run_setup(&Value::Null).await;
     }
+    // Do not let a future open treat a partial copy as a stale creation
+    // lock. Only the successful cleanup below makes it retryable again.
+    tree.transition("needs_recovery")?;
     let left = discard(tree, made.then_some(branch.as_str()))
         .await
         .err()
@@ -95,33 +99,73 @@ pub(in crate::jobs::worktrees) async fn bounded(tree: &mut Tree, input: &Value) 
     Err(TimedOut { left }.into())
 }
 
+fn untouched(dir: &std::path::Path, admin: &std::path::Path, branch: &str) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        ensure!(
+            entry.file_name() == ".git" && entry.file_type()?.is_file(),
+            "partial checkout contains work"
+        );
+    }
+    for entry in fs::read_dir(admin)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        match name.to_str() {
+            Some("logs" | "refs") if entry.file_type()?.is_dir() => (),
+            Some("HEAD" | "gitdir" | "commondir" | "locked" | "ORIG_HEAD" | "index.lock")
+                if entry.file_type()?.is_file() =>
+            {
+                ()
+            }
+            _ => anyhow::bail!("unexpected Git state during checkout"),
+        }
+    }
+    ensure!(
+        fs::read_to_string(admin.join("locked"))?.trim() == "initializing"
+            && fs::read_to_string(admin.join("HEAD"))?.trim() == format!("ref: {branch}"),
+        "checkout lock or branch changed"
+    );
+    Ok(())
+}
+
 async fn discard(tree: &mut Tree, made: Option<&str>) -> Result<()> {
     let base = tree.repo.base.clone();
     let path = text(&tree.dir)?.to_owned();
-    let mut tries = 0;
-    loop {
-        // Forced twice because Git locks a worktree until it is written. This
-        // names one registration, while a prune could drop a neighbor's.
-        let remove = ["worktree", "remove", "--force", "--force", path.as_str()];
-        git_status(&base, &remove).await?;
-        let dir = tree.dir.clone();
-        let cleared = tokio::task::spawn_blocking(move || match fs::remove_dir_all(dir) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        })
-        .await?;
-        let listed = git(&base, &["worktree", "list", "--porcelain"])
-            .await?
-            .lines()
-            .any(|line| line.strip_prefix("worktree ") == Some(path.as_str()));
-        if cleared.is_ok() && !listed {
-            break;
+    let branch = format!("refs/heads/{}", tree.marker.branch);
+    ensure!(
+        tree.repo.resolve(&branch).await?.as_ref() == Some(&tree.marker.expected_head),
+        "checkout branch moved"
+    );
+    match tree.dir.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {
+            let admin = tree.registration()?;
+            untouched(&tree.dir, &admin, &branch)?;
+            // Never force-remove a worktree. Keep both halves intact outside
+            // Git's worktrees directory, even if a late writer has a handle
+            // open. A private destination prevents overwriting another copy.
+            let archive = tree
+                .repo
+                .workspace
+                .join(format!("interrupted-checkout-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&archive)?;
+            let copy = archive.join("checkout");
+            fs::rename(&tree.dir, &copy)?;
+            untouched(&copy, &admin, &branch)?;
+            fs::rename(&admin, archive.join("registration"))?;
         }
-        // A killed process may still be finishing its last write.
-        tries += 1;
-        ensure!(tries < 20, "files or registration remain");
-        sleep(Duration::from_millis(50)).await;
     }
+    ensure!(
+        tree.dir
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+            && !git(&base, &["worktree", "list", "--porcelain"])
+                .await?
+                .lines()
+                .any(|line| line.strip_prefix("worktree ") == Some(path.as_str())),
+        "files or registration remain"
+    );
     if let Some(branch) = made
         && tree.repo.resolve(branch).await?.is_some()
     {
@@ -139,8 +183,10 @@ async fn discard(tree: &mut Tree, made: Option<&str>) -> Result<()> {
     }
     // Retry an existing branch at its recorded tip. Queued sessions may
     // create a new branch only and deliberately reject an unowned name.
-    if made.is_some() {
-        tree.transition("queued")?;
-    }
+    tree.transition(if made.is_some() {
+        "queued"
+    } else {
+        "initializing"
+    })?;
     Ok(())
 }

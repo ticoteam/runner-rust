@@ -281,3 +281,108 @@ async fn timeout_after_git_registration_preserves_a_preexisting_private_branch()
     }
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+enum Interference {
+    Draft,
+    Tracked,
+    Move,
+    Lock,
+}
+
+async fn preserve_partial(change: Interference) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let jobs = Jobs::new(root)?;
+    let name = "fixture/partial";
+    let base = base(&jobs, name).await?;
+    let repo = Repository::new(&jobs.root, name)?;
+    let turns = Checkouts::default();
+    let neighbor = turns
+        .prepare(root, &task(name, "neighbor", "bot:peer"))
+        .await?
+        .context("no neighbor")?
+        .directory;
+    let path = neighbor.with_file_name("partial");
+    let branch = "refs/heads/tico-session/partial";
+    let admin = base.join(".git/worktrees/partial");
+    assert!(repo.resolve(branch).await?.is_none());
+    let moved = git(
+        &base,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "independent tip",
+        ],
+    )
+    .await?;
+    let gate = Gate::new(&base)?;
+    let mut row = task(name, "partial", "human:reader");
+    row["checkout_timeout_ms"] = json!(2000);
+    let control = watch::Sender::new(Control::Run);
+    let intervene = async {
+        let pipe = gate.reached().await?;
+        ensure!(path.join(".git").is_file(), "not registered");
+        let lock = fs::read(admin.join("locked"))?;
+        let mut tip = repo.resolve(branch).await?.context("missing branch")?;
+        match change {
+            Interference::Draft => fs::write(path.join("draft"), b"new\0draft")?,
+            Interference::Tracked => fs::write(path.join("note"), b"two")?,
+            Interference::Move => {
+                git(&base, &["update-ref", branch, &moved, &tip]).await?;
+                tip = moved;
+            }
+            Interference::Lock => fs::write(admin.join("HEAD.lock"), b"other owner")?,
+        }
+        Ok::<_, anyhow::Error>((pipe, lock, tip))
+    };
+    let (result, evidence) = tokio::join!(turns.wait(root, &row, control.subscribe()), intervene);
+    let (pipe, lock, tip) = evidence?;
+    gate.open(pipe)?;
+    let error = result.err().context("expected timeout")?;
+    let timed = error.downcast_ref::<TimedOut>().context("not a timeout")?;
+    assert!(timed.left.is_some());
+    row.as_object_mut().unwrap().remove("checkout_timeout_ms");
+    for retry in [false, true] {
+        if retry {
+            assert!(turns.wait(root, &row, control.subscribe()).await.is_err());
+        }
+        assert_eq!(repo.resolve(branch).await?.as_deref(), Some(tip.as_str()));
+        assert_eq!(fs::read(admin.join("locked"))?, lock);
+        assert_eq!(
+            fs::read_to_string(admin.join("gitdir"))?.trim_end(),
+            text(&path.join(".git"))?
+        );
+        assert!(path.join(".git").is_file());
+        match change {
+            Interference::Draft => assert_eq!(fs::read(path.join("draft"))?, b"new\0draft"),
+            Interference::Tracked => assert_eq!(fs::read(path.join("note"))?, b"two"),
+            Interference::Lock => assert_eq!(fs::read(admin.join("HEAD.lock"))?, b"other owner"),
+            Interference::Move => (),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn timeout_keeps_an_unexpected_file_and_registration() -> Result<()> {
+    preserve_partial(Interference::Draft).await
+}
+
+#[tokio::test]
+async fn timeout_keeps_a_tracked_name_written_after_registration() -> Result<()> {
+    preserve_partial(Interference::Tracked).await
+}
+
+#[tokio::test]
+async fn timeout_keeps_a_branch_moved_while_git_was_stalled() -> Result<()> {
+    preserve_partial(Interference::Move).await
+}
+
+#[tokio::test]
+async fn timeout_keeps_another_writers_git_lock() -> Result<()> {
+    preserve_partial(Interference::Lock).await
+}
