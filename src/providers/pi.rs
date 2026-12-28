@@ -5,8 +5,10 @@ pub(super) struct Stream {
     prompt: String,
     steering: HashSet<String>,
     queued: Vec<String>,
+    clearing: Option<String>,
     acknowledged: bool,
     cut_off: bool,
+    gateway: bool,
     manual: bool,
 }
 
@@ -67,28 +69,80 @@ fn usage_fields(usage: &Value, increment: bool) -> Value {
     fields
 }
 
+// A Pi message can include previous reasoning, tools and text. Only its
+// latest answer after the last tool belongs in the final response.
+fn answer_text(message: &Value) -> &str {
+    if !message["role"].is_null() && message["role"] != "assistant" {
+        return "";
+    }
+    let content = message.get("content").unwrap_or(message);
+    if let Some(s) = content.as_str() {
+        return s;
+    }
+    for block in list(content).iter().rev() {
+        if block["type"] == "toolCall" {
+            break;
+        }
+        if let Some(text) = block.as_str().filter(|s| !s.trim().is_empty()) {
+            return text;
+        }
+        if (block["type"].is_null() || block["type"] == "text")
+            && let Some(text) = block["text"].as_str().filter(|s| !s.is_empty())
+        {
+            return text;
+        }
+    }
+    ""
+}
+
 fn model_error(reason: &str, gateway: bool) -> Value {
-    let mut error = json!({"error":reason,"limit":is_limit(reason)});
-    if gateway
-        && let Some((status, body)) = reason.split_once(':')
-        && let Ok(doc) = serde_json::from_str::<Value>(body.trim())
-    {
-        let detail = doc.get("error").unwrap_or(&doc);
-        if let Some(text) = detail["message"].as_str() {
-            error["error"] = json!(text.chars().take(200).collect::<String>());
+    if !gateway {
+        return json!({"error":reason,"limit":is_limit(reason)});
+    }
+    let (status, body) = reason.split_once(':').unwrap_or(("", reason));
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let detail = parsed
+        .get("error")
+        .filter(|v| v.is_object())
+        .unwrap_or(&parsed);
+    let lower = reason.to_ascii_lowercase();
+    let code = detail["code"].as_str();
+    let label = code.or_else(|| {
+        [
+            ("cap_reached", "monthly cap is reached"),
+            ("cap_reached", "gateway cap reached"),
+            ("out_of_credit", "this company is out of credit"),
+            ("rate_limited", "too many refused keys"),
+            ("revoked_key", "gateway key was revoked"),
+            ("unknown_key", "unknown gateway key"),
+            ("no_route", "no route for this model"),
+            ("upstream_unavailable", "the model is unavailable"),
+        ]
+        .into_iter()
+        .find_map(|(name, words)| (lower.contains(name) || lower.contains(words)).then_some(name))
+    });
+    let description = match label {
+        Some("cap_reached") => "Gateway cap reached: this gateway key has used its monthly spend limit (cap_reached)".to_owned(),
+        Some("out_of_credit") => "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added (out_of_credit)".to_owned(),
+        Some("rate_limited") => "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait (rate_limited)".to_owned(),
+        Some(name @ ("revoked_key" | "unknown_key")) => format!("Tico AI Gateway: key not recognised (api key invalid: {name})"),
+        Some("upstream_unavailable") => "Tico AI Gateway is unavailable, try again (upstream_unavailable)".to_owned(),
+        Some("no_route") => "Tico AI Gateway: no Tico route for this request (no_route)".to_owned(),
+        _ => detail["message"].as_str().map(|text| text.trim().chars().take(200).collect()).unwrap_or_else(|| reason.to_owned()),
+    };
+    let mut error = json!({"error":description,"limit":is_limit(&description)});
+    // A status alone doesn't establish that the gateway refused a key or
+    // exhausted its allowance. Only classify matching structured replies.
+    match (status.trim(), code) {
+        ("429", Some("cap_reached" | "rate_limited" | "out_of_credit")) => {
+            error["code"] = json!("api_error_429");
+            error["class"] = json!("usage_limit");
         }
-        match status.trim() {
-            "429" => {
-                error["code"] = json!("api_error_429");
-                error["limit"] = json!(true);
-                error["class"] = json!("usage_limit");
-            }
-            n @ ("401" | "403") => {
-                error["code"] = json!(format!("api_error_{n}"));
-                error["class"] = json!("permission_error");
-            }
-            _ => {}
+        ("401", Some("unknown_key" | "revoked_key")) => {
+            error["code"] = json!("api_error_401");
+            error["class"] = json!("permission_error");
         }
+        _ => {}
     }
     error
 }
@@ -159,8 +213,8 @@ impl Adapter {
     }
 
     pub(super) fn pi_interrupt(&mut self) {
-        self.write(json!({"type":"clear_queue","id":id()}));
-        self.write(json!({"type":"abort"}));
+        self.turn.pi.clearing = Some(id());
+        self.write(json!({"type":"clear_queue","id":self.turn.pi.clearing}));
     }
 
     fn pi_confirm(&mut self) {
@@ -175,11 +229,31 @@ impl Adapter {
         let kind = string(&msg["type"]);
         let body = &msg["message"];
         match kind {
-            "response" if msg["id"] == self.turn.pi.prompt => {
+            "response"
+                if self
+                    .turn
+                    .pi
+                    .clearing
+                    .as_ref()
+                    .is_some_and(|id| msg["id"] == id.as_str()) =>
+            {
+                // Only the same live turn can receive this response. Once
+                // settled, a late clear must never abort a subsequent turn.
+                self.turn.pi.clearing = None;
+                self.write(json!({"type":"abort"}));
+            }
+            "response" if !self.turn.pi.prompt.is_empty() && msg["id"] == self.turn.pi.prompt => {
+                self.turn.pi.prompt.clear();
                 if msg["success"] != true {
-                    self.fail(model_error(string(&msg["error"]), false));
-                } else if msg["data"]["disposition"] == "handled" {
-                    self.finish(json!({"status":"completed"}));
+                    let reason = msg["error"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("pi refused the {}", string(&msg["command"])));
+                    self.turn.error = Some(model_error(&reason, false));
+                    self.pi_settle(false);
+                } else if !self.turn.pi.manual && msg["data"]["disposition"] == "handled" {
+                    self.pi_settle(false);
                 } else if !self.turn.pi.manual {
                     self.pi_confirm();
                 }
@@ -189,7 +263,6 @@ impl Adapter {
             {
                 self.emit("steer_refused", json!({"error":msg["error"]}));
             }
-            "session" if msg["id"].is_string() => self.pi_confirm(),
             "extension_ui_request"
                 if matches!(
                     string(&msg["method"]),
@@ -219,27 +292,23 @@ impl Adapter {
                     }
                 }
             }
-            "message_end" | "turn_end" if body["role"] == "assistant" => {
-                let mut text = list(&body["content"])
-                    .iter()
-                    .filter(|b| b["type"] == "text")
-                    .filter_map(|b| b["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if let Some(s) = body["content"].as_str() {
-                    text = s.to_owned();
-                }
+            "message_end" | "turn_end" => {
+                let mut text = answer_text(body).to_owned();
                 if kind == "turn_end" {
                     if !text.is_empty() && !self.turn.pi.cut_off {
                         self.turn.reply = text;
                     }
                     return;
                 }
-                let failed = body["stopReason"] == "error" && body["errorMessage"].is_string();
+                let failed = body["role"] == "assistant"
+                    && body["stopReason"] == "error"
+                    && !string(&body["errorMessage"]).is_empty();
                 let gateway = body["provider"] == "tico";
+                self.turn.pi.gateway |= gateway;
+                let partial = failed && gateway && !text.trim().is_empty();
                 if failed {
                     let error = model_error(string(&body["errorMessage"]), gateway);
-                    if gateway && !text.trim().is_empty() {
+                    if partial {
                         text = format!(
                             "{}\n\n(The Tico AI Gateway cut this reply off: {})",
                             text.trim_end(),
@@ -250,7 +319,7 @@ impl Adapter {
                         self.turn.error = Some(error);
                     }
                 }
-                if body["usage"].is_object() && !self.turn.pi.cut_off {
+                if body["role"] == "assistant" && body["usage"].is_object() && !partial {
                     let fields = usage_fields(&body["usage"], true);
                     if !failed || !gateway || fields["total"] != 0 {
                         self.emit("tokens", fields);
@@ -265,10 +334,8 @@ impl Adapter {
                 if kind == "tool_execution_start" {
                     self.turn.reply.clear();
                 }
-                self.emit(
-                    "tool",
-                    json!({"tool":msg["toolName"],"name":msg["toolName"],"phase":kind}),
-                );
+                let name = string(&msg["toolName"]);
+                self.emit("tool", json!({"tool":name,"name":name,"phase":kind}));
             }
             "error" => {
                 let reason = msg["error"]["message"]
@@ -276,36 +343,59 @@ impl Adapter {
                     .or_else(|| msg["error"].as_str())
                     .or_else(|| body.as_str())
                     .unwrap_or("pi error");
-                self.turn.error = Some(model_error(reason, false));
+                let mut error = model_error(reason, self.turn.pi.gateway);
+                if let Some(previous) = &self.turn.error {
+                    for field in ["class", "code"] {
+                        if !previous[field].is_null() {
+                            error[field] = previous[field].clone();
+                        }
+                    }
+                }
+                self.turn.error = Some(error);
             }
-            "compaction_end" if self.turn.pi.manual => {
+            "compaction_end" if self.turn.pi.manual && msg["reason"] == "manual" => {
                 let err = string(&msg["errorMessage"]);
                 if msg["result"].is_object() || err.contains("Already compacted") {
+                    self.pi_confirm();
                     if msg["result"]["usage"].is_object() {
                         self.emit("tokens", usage_fields(&msg["result"]["usage"], true));
                     }
-                    self.finish(json!({"status":"completed"}));
+                    self.pi_settle(false);
                 } else {
-                    self.fail(model_error(err, false));
+                    if msg["aborted"] != true {
+                        let text = if err.is_empty() {
+                            "pi could not compact the session"
+                        } else {
+                            err
+                        };
+                        self.turn.error = Some(model_error(text, false));
+                    }
+                    self.pi_settle(msg["aborted"] == true);
                 }
             }
             "agent_settled" if !self.turn.pi.manual => {
                 let queued = std::mem::take(&mut self.turn.pi.queued);
-                if self.turn.interrupt.is_some() {
-                    self.finish(json!({"status":"interrupted"}));
-                } else if msg["aborted"] != true && !queued.is_empty() {
+                if self.turn.interrupt.is_none() && msg["aborted"] != true && !queued.is_empty() {
                     self.write(json!({"type":"clear_queue"}));
                     self.pi_send(&queued.join("\n\n"));
-                } else if let Some(fields) = self.turn.error.take() {
-                    self.fail(fields);
-                } else if msg["aborted"] == true {
-                    self.fail(model_error("pi stopped the turn before it ended", false));
                 } else {
-                    self.answer();
-                    self.finish(json!({"status":"completed"}));
+                    self.pi_settle(msg["aborted"] == true);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn pi_settle(&mut self, aborted: bool) {
+        if self.turn.interrupt.is_some() {
+            self.finish(json!({"status":"interrupted"}));
+        } else if let Some(fields) = self.turn.error.take() {
+            self.fail(fields);
+        } else if aborted {
+            self.fail(model_error("pi stopped the turn before it ended", false));
+        } else {
+            self.answer();
+            self.finish(json!({"status":"completed"}));
         }
     }
 }

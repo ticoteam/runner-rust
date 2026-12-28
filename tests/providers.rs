@@ -120,7 +120,7 @@ fn acp_chooses_legacy_model_and_never_guesses_user_consent() {
     let auth = reply(
         &mut a,
         &start[0],
-        json!({"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}),
+        json!({"agentInfo":{"version":"1.5.0"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}),
     );
     let resume = reply(&mut a, &auth[0], json!({}));
     assert_eq!(resume[0]["method"], "session/resume");
@@ -144,7 +144,8 @@ fn acp_chooses_legacy_model_and_never_guesses_user_consent() {
     let settled =
         events(a.receive(json!({"id":steer[0]["id"],"result":{"usage":{"inputTokens":5}}})));
     assert_eq!(settled[0]["input"], 105);
-    assert_eq!(settled[1]["status"], "completed");
+    assert_eq!(settled[1]["text"], "");
+    assert_eq!(settled[2]["status"], "completed");
 }
 
 #[test]
@@ -161,7 +162,9 @@ fn pi_reprompts_queued_work_and_clears_before_abort() {
     assert_eq!(repeated[1]["message"], "two\n\nthree");
     let stop = frames(a.interrupt());
     assert_eq!(stop[0]["type"], "clear_queue");
-    assert_eq!(stop[1]["type"], "abort");
+    assert_eq!(stop.len(), 1);
+    let abort = frames(a.receive(json!({"type":"response","id":stop[0]["id"],"success":true})));
+    assert_eq!(abort[0]["type"], "abort");
     let done = events(a.receive(json!({"type":"agent_settled","aborted":true})));
     assert_eq!(done[0]["status"], "interrupted");
 }

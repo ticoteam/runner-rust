@@ -15,11 +15,14 @@ LINKS = {}
 
 
 def relate(module, target, checks, *cases):
+    names = checks.split()
+    if not names or len(set(names)) != len(names):
+        raise ValueError("expected distinct rewrite checks")
     for case in cases:
         key = (module + ".rs", case)
         if key in LINKS:
             raise ValueError("duplicate reference case")
-        LINKS[key] = [(target + ".rs", name) for name in checks.split()]
+        LINKS[key] = [(target + ".rs", name) for name in names]
 
 
 relate("manifest", "src/manifest", "yaml_compatibility",
@@ -29,13 +32,39 @@ relate("wire", "src/hub", "retained_contracts",
        "this_runner_reads_every_answer_the_server_recorded_today_and_in_each_kept_release")
 relate("wire", "src/hub", "rejects_malformed",
        "an_answer_of_the_wrong_shape_is_a_protocol_error_not_a_guess")
-relate("profiles", "tests/runner", "operator_commands_only_use_synthetic_state",
+# CLI assertions cover synthetic responses and the resulting config only.
+relate("commands", "tests/commands", "adoption_requires_scope_merges_selectors_and_fences_each_assignment",
+       "adopt_needs_a_scope_and_skips_bots_already_here")
+doctor = "doctor_and_status_inspect_without_preparing_a_checkout"
+relate("commands", "tests/commands", doctor,
+       "doctor_reports_the_summarized_keys_and_a_bot_that_is_not_ready")
+relate("runner", "tests/commands", doctor,
+       "archived_bots_are_not_readiness_candidates_and_a_capacity_refusal_is_recognised")
+relate("flight", "tests/commands", "flight_combines_rotations_timing_marks_and_bounded_windows",
+       "summary_lists_turn_phases_and_slow_calls_in_the_window")
+relate("gitcred", "tests/commands", "gh_name_selects_a_fixture_repository_without_executing_gh",
+       "gh_finds_the_repository_the_way_the_python_shim_does")
+relate("profiles", "tests/commands", "profiles_are_virtual_and_only_the_default_can_login",
        "add_and_list_write_the_registration")
+relate("profiles", "tests/accounts", "legacy_and_computer_selection_are_distinct",
+       "computer_login_selection_waits_for_the_server_handshake_and_survives_rollback",
+       "selection_follows_the_registration")
+relate("fallback", "tests/accounts", "shared_quota_is_isolated_from_private_and_other_providers",
+       "a_profile_on_the_operators_logins_shares_its_quota_and_an_isolated_profile_keeps_its_own",
+       "a_login_out_of_quota_is_ready_again_at_the_providers_reset_or_once_it_works_or_signs_out")
+relate("signin", "tests/accounts", "sources_have_precedence_and_rejections_expire_per_bot",
+       "a_refused_bot_key_stops_only_that_bot_on_a_bot_keyed_runtime",
+       "a_bot_key_refusal_clears_when_that_bots_grants_change_or_after_the_recheck")
 relate("accounts", "tests/accounts", "account_projection_filters_private_fields_and_invalid_windows",
        "only_the_allowed_fields_travel",
        "another_account_on_the_same_login_drops_the_last_ones_windows")
 relate("hosts/codex_models", "tests/accounts", "model_catalogs_are_complete_scoped_and_bounded",
        "a_page_keeps_listed_models_with_their_efforts_and_drops_hidden_ones")
+relate("hosts/claude/listed", "tests/accounts", "model_catalogs_are_complete_scoped_and_bounded",
+       "the_initialize_answer_lists_each_model_once_by_its_real_id",
+       "an_alias_off_the_overflow_list_makes_its_model_current")
+relate("hosts/antigravity", "tests/accounts", "model_catalogs_are_complete_scoped_and_bounded",
+       "agy_models_lists_one_row_per_model_with_its_levels_in_order")
 relate("hosts/replay", "tests/providers_replay",
        "claude_answer claude_steer claude_background claude_stop claude_fallback "
        "claude_compaction claude_subagent claude_auth", "every_claude_replay_matches_its_recording")
@@ -52,6 +81,30 @@ relate("hosts/antigravity", "tests/providers_replay", "legacy_event_snapshots",
        "every_antigravity_fixture_gives_its_events")
 relate("hosts/codex", "tests/providers", "codex_recovers_archived_session_then_reuses_live_server",
        "an_archived_thread_is_unarchived_and_resumed")
+relate("hosts/codex_limits", "tests/providers", "codex_incremental_meter_and_partial_window_updates",
+       "a_partial_snapshot_keeps_each_field_it_leaves_out")
+relate("hosts/claude", "tests/continuity", "fresh_and_forked_turns_leave_the_original_binding_alone",
+       "a_thread_started_forked_reads_the_old_session_and_keeps_its_own_id")
+relate("hosts/claude", "tests/providers", "claude_warm_echo_fences_prior_output_and_forks_only_once",
+       "what_a_kept_claude_says_before_it_echoes_the_messages_own_id_is_not_the_turns",
+       "a_stop_asks_claude_to_interrupt_and_the_turn_ends_on_its_answer")
+relate("hosts/antigravity", "tests/providers", "acp_chooses_legacy_model_and_never_guesses_user_consent",
+       "a_message_mid_turn_steers_agy_with_another_prompt")
+relate("hosts/pi", "tests/providers", "pi_reprompts_queued_work_and_clears_before_abort",
+       "a_message_for_a_running_turn_is_a_steer_and_one_pi_had_not_used_runs_on_in_the_same_turn",
+       "a_stop_clears_pis_queue_before_its_abort_so_no_queued_steer_starts_a_turn")
+relate("hosts/pi", "tests/providers", "pi_gateway_partial_answer_is_not_retried_as_a_blank_failure",
+       "a_gateway_stream_that_breaks_keeps_its_partial_reply_and_says_so")
+relate("hosts/failure", "tests/providers", "errors_distinguish_capacity_outages_and_quota",
+       "a_413_is_no_usage_limit_on_any_runtime")
+relate("fallback", "tests/providers", "errors_distinguish_capacity_outages_and_quota",
+       "a_login_out_of_quota_with_no_reset_is_skipped_for_the_next_fallback_row_until_the_window_passes")
+relate("fallback", "tests/providers", "fallback_budget_keeps_public_context_and_distinct_ready_routes",
+       "the_default_keeps_an_explicit_fallback_honours_off_and_skips_the_primary",
+       "the_gateway_row_runs_only_with_the_turn_relay_and_last",
+       "a_fallback_replays_the_newest_messages_that_fit_oldest_first_with_its_own_replies")
+relate("fallback", "tests/continuity", "native_threads_preserve_audience_and_limit_replay_to_visible_history",
+       "a_first_turn_pack_is_the_conversations_own_and_leaves_out_what_its_readers_may_not_read")
 relate("upload_pace", "src/delivery/pace", "limits_latency_load_idle_and_urgent_deadlines",
        "one_turn_with_fast_uploads_keeps_the_50_ms_window_and_load_widens_it_within_bounds",
        "the_load_signal_counts_streaming_turns_and_smooths_latency_and_shrinks_back",
@@ -85,6 +138,22 @@ relate("watchers", "tests/services", "watcher_contract_and_limits",
        "an_incident_flag_reaches_the_server_only_when_it_is_true")
 relate("watchers", "tests/services", "reports_commit_only_the_accepted_cursor",
        "a_run_reports_events_without_secrets_and_a_refused_report_rolls_the_state_back")
+relate("readiness", "tests/services", "readiness_per_bot_instructions_and_drift",
+       "a_bot_a_subscription_signs_in_reads_signed_in_and_one_without_it_still_reads_missing")
+relate("readiness", "tests/services", "publish_only_acknowledged_deltas_and_keep_mail_snapshot",
+       "a_cold_runner_sends_its_instructions_over_several_heartbeats_the_hub_can_take")
+relate("instructions", "tests/services", "readiness_per_bot_instructions_and_drift",
+       "the_section_is_added_once_and_replaced_in_place")
+prompts = "prompts_filter_and_replay_goals_once_per_revision"
+relate("goals", "tests/services", prompts,
+       "waiting_lines_and_objectives_read_as_python_does",
+       "claude_goal_records_become_goal_events")
+relate("prompt", "tests/services", prompts,
+       "a_message_from_goals_tells_the_owner_to_propose_a_card",
+       "the_servers_word_on_which_own_messages_this_session_wrote_decides",
+       "a_session_is_not_told_what_some_reader_of_its_thread_may_not_read",
+       "notes_come_on_entering_a_pipeline_or_stage_once_a_session_and_never_touch_the_cached_prefix",
+       "the_run_header_is_this_turns_own_and_a_resumed_thread_keeps_its_cached_prefix")
 relate("searches", "tests/services", "searches_require_pressure_ownership_and_same_generation",
        "only_a_search_over_every_agents_folders_counts",
        "a_turns_search_is_ended_on_the_second_look_and_the_runners_own_is_left")
@@ -95,9 +164,29 @@ relate("inbox_rewrites", "tests/services", "rewrite_refuses_invalid_results_and_
        "rejects_invalid_subscriptions_models_and_cli_failures_fail_closed",
        "drain_protocol_drains_at_least_six_and_enforces_hard_cap_and_budget")
 relate("files_publish", "tests/integrations", "files_date_first_recheck_changed_content_and_retained_retry_state",
+       "names_types_links_and_sizes_are_refused_with_reasons",
+       "uploads_send_the_bytes_under_the_outbox_key_and_a_refused_one_is_reported_not_synced",
        "what_the_hub_holds_is_dated_in_one_request_without_bytes_and_only_the_rest_uploads")
+relate("screen", "tests/integrations", "voice_dedup_interrupt_screen_policy_and_mcp_placeholders",
+       "the_lock_is_off_unless_turned_on_and_the_environment_wins",
+       "a_cloud_machine_has_its_screen_on_unless_its_owner_chose_otherwise")
+relate("screen", "tests/integrations", "browser_fixture_references_and_view_only_screen",
+       "only_an_explicit_control_session_reaches_the_input_endpoint",
+       "concurrent_turns_receive_distinct_displays_and_clean_up_on_drop")
+relate("mcp", "tests/integrations", "voice_dedup_interrupt_screen_policy_and_mcp_placeholders",
+       "servers_for_a_run_need_their_granted_variable_and_each_harness_takes_its_transports")
+relay = "relay_allowlist_streaming_redirect_denial_and_revocation"
+relate("gateway_relay", "tests/integrations", relay,
+       "a_turn_reaches_the_gateway_with_the_key_it_never_holds",
+       "another_token_or_path_gets_nothing_sent")
+relate("tool_relay", "tests/integrations", relay,
+       "a_stand_in_carries_only_the_lending_attempts_token_and_nothing_after")
 relate("job_repo", "tests/jobs_worktrees", "revision_checkout_is_shallow_detached_and_local",
        "a_checkout_is_one_commit_with_no_remote_no_other_branch_and_no_token")
+relate("repositories", "tests/jobs_worktrees", "naming_and_confined_paths",
+       "folders_and_addresses_follow_the_shared_naming")
+relate("worktrees", "tests/jobs_worktrees", "naming_and_confined_paths",
+       "worktree_paths_stay_inside_the_workspace_and_outside_repos")
 relate("jobs", "tests/jobs", "receipt_survives_restart_and_replays_until_matching_ack",
        "an_end_is_kept_until_the_hub_has_it_and_its_command_never_runs_twice")
 relate("jobs", "tests/jobs", "restart_hold_reassignment_and_stop_are_per_job",
@@ -106,6 +195,8 @@ relate("jobs", "tests/jobs", "missed_lease_and_cancelled_future_never_repeat_com
        "a_job_whose_hub_is_silent_stops_and_keeps_its_folder",
        "a_command_cut_off_is_reported_and_runs_again_only_as_a_new_assignment")
 relate("jobs", "tests/jobs", "simulated_docker_gate_pressure_and_limits",
+       "a_job_ends_at_what_it_asked_for_and_before_the_disk_is_full",
+       "a_docker_job_cut_off_from_its_hub_leaves_no_container_and_one_runs_at_a_time",
        "a_short_disk_ends_one_job_the_one_that_took_more_than_it_asked_for_first",
        "plain_job_v2_probes_v1_fallback_and_compose_cleanup_residue_gate")
 relate("jobs", "tests/jobs", "archive_round_trip_tail_and_literal_arguments",
@@ -140,8 +231,13 @@ relate("runner", "tests/pressure", "repeated_size_rejections_clear_mail_last_and
        "a_too_large_heartbeat_sheds_instructions_then_mail_then_gives_up")
 relate("runner", "src/admission", "human_slot_pause_and_resize",
        "routine_cap_keeps_human_slot_and_starts_person_turn")
-relate("runner", "tests/pressure", "replay_keeps_the_accepted_prefix_and_the_legacy_body_after_reply_loss",
+relate("runner", "tests/runner", "drain_replays_an_unanswered_claim_before_exit",
        "draining_replays_a_lost_claim_and_hands_back_the_recovered_lease")
+relate("execute/tests", "tests/runner", "burst_cutoff_yields_only_a_resumable_primary_turn",
+       "drain_caps_a_midturn_worker_and_keeps_its_session_for_the_queued_continuation",
+       "drain_cap_holds_a_stateless_chat_for_review_since_it_keeps_no_session")
+relate("execute/tests", "tests/runner", "waiting_for_a_place_yields_the_only_local_slot",
+       "start_place_wait_releases_capacity_and_needs_an_atomic_grant")
 relate("lease", "tests/pressure", "renewal_loss_while_queued_fences_pending_output_across_restart",
        "a_definite_refusal_ends_the_renewals_and_marks_the_lease_lost")
 relate("lease", "tests/runner", "stop_lease_loss_steer_and_failed_process",
@@ -150,6 +246,10 @@ relate("drive", "tests/runner", "stop_lease_loss_steer_and_failed_process",
        "a_renewal_answered_with_a_quarantine_stop_ends_the_turn_with_that_reason_not_as_lost")
 relate("state", "tests/delivery_compat", "shared_sqlite_pending_suffix_then_completion_with_repeated_restart",
        "recovery_after_upgrade_skips_finished_history")
+# The shared fixture distinguishes saved, interrupted and synced attempts.
+# Its database is static, so it cannot establish behavior under a concurrent finish.
+relate("state", "tests/shared", "pinned_shared_schema_recovers_past_stale_completion_only_once",
+       "recovery_keeps_a_result_saved_after_the_listing")
 mixed_rows = "a_hundred_row_ack_survives_a_refused_suffix_and_reopen"
 relate("state", "tests/pressure", mixed_rows,
        "the_outbox_numbers_acks_and_finishes_like_the_python_store",
@@ -164,6 +264,33 @@ relate("upload_pace/streamed", "tests/pressure", "a_slow_first_post_counts_towar
        "ac5_a_delta_written_during_a_slow_upload_waits_at_most_the_maximum_age_from_its_write")
 relate("upload_pace/streamed", "tests/pressure", "idle_publishers_dont_widen_the_window_and_recent_uploads_expire",
        "idle_turns_do_not_widen_the_window_and_a_turn_counts_out_a_second_after_its_last_upload")
+
+# Continuity checks open and settle plans directly. Launch, hub reporting and
+# provider recovery are separate questions even for an identical session key.
+clears = "clears_fence_late_completion_and_do_not_erase_another_task"
+sides = "side_models_resume_separately_and_a_clear_drops_them_together"
+relate("state", "tests/continuity", f"{clears} {sides}",
+       "a_session_clear_and_computer_fence_drop_only_affected_threads")
+relate("continuity", "tests/continuity", "transcript_refusal_invalidates_a_thread_without_moving_its_cursor",
+       "a_session_reports_its_kind_and_why")
+relate("execute/tests", "tests/continuity", f"{clears} {sides}",
+       "a_session_on_a_returning_computer_discards_old_primary_and_fallback_threads")
+relate("execute/tests", "tests/continuity", "fresh_and_forked_turns_leave_the_original_binding_alone",
+       "a_fresh_release_job_in_the_bots_room_starts_a_new_session_and_leaves_the_rooms_own",
+       "a_release_job_forks_the_bots_latest_session_and_leaves_the_rooms_own")
+relate("execute/tests", "tests/continuity", "native_threads_preserve_audience_and_limit_replay_to_visible_history",
+       "native_thread_turns_key_on_their_root_and_never_cross_audience_classes")
+relate("execute/tests", "tests/continuity", "stateless_tasks_keep_only_their_own_sessions",
+       "a_stateless_chat_is_told_apart_by_its_task_not_its_session_key")
+relate("execute/tests", "tests/continuity", sides,
+       "a_task_model_fallback_runs_aside_and_the_next_turn_resumes_the_primary_session")
+relate("execute/tests", "tests/continuity", "source_resumes_only_the_recorded_job_account_and_epoch",
+       "a_fallback_continuation_with_a_changed_login_or_epoch_never_starts_fresh")
+relate("execute/tests", "tests/continuity", "fallback_requires_a_limit_before_any_observed_action",
+       "a_turn_whose_tool_ran_before_its_quota_ran_out_never_falls_back")
+relate("execute/tests", "tests/continuity", "only_acknowledged_threads_survive_restart_and_lease_loss "
+       "a_crash_before_saving_completion_does_not_advance_the_cursor",
+       "a_session_whose_last_turn_was_cut_off_resumes_and_is_told_to_check_what_it_did")
 
 
 def git(root, *args):
@@ -254,13 +381,21 @@ def main():
     count = Counter(target_id(p, name) for p, rows in local.items() for name, _, _ in rows)
     seen = results()
     checks = {}
+    index = []
+    base = f"https://github.com/ticoteam/runner-rust/blob/{revision}"
     for path, rows in local.items():
         for name, line, _ in rows:
             key = target_id(path, name)
             status = seen[key][0] if count[key] == 1 and len(seen[key]) == 1 else "unknown"
-            checks[path, name] = (line, status)
+            url = f"{base}/{path}#L{line}"
+            index.append((path, name, url, status))
+            # The log identifies tests by Cargo target and leaf name. Keep
+            # ambiguous declarations in the index but never link one by guess.
+            if count[key] == 1:
+                checks[path, name] = f"[`{path}::{name}`]({url}) {status}"
 
     valid = {k: v for k, v in LINKS.items() if ref_counts[k] == 1 and all(t in checks for t in v)}
+    linked = {t for targets in valid.values() for t in targets}
     omitted = len(upstream["mail_retire.rs"])
     total = ref_counts.total()
     print("# Runner source and test inventory\n")
@@ -268,10 +403,11 @@ def main():
     print(f"{len(upstream)} reference Rust files and {total} named declarations. "
           f"{len(valid)} mapped in part, {omitted} omitted for fresh installs, "
           f"{total - len(valid) - omitted} unverified.\n")
-    print("Mappings indicate a shared assertion only. Results are for individual rewrite checks. "
+    print(f"The mappings use {len(linked)} distinct rewrite checks. Each mapping indicates "
+          "a shared assertion only. Results are for individual rewrite checks. "
           "No reference tests ran here. A passing check establishes neither a full match nor parity. "
-          "See [scope and gaps](https://github.com/ticoteam/runner-rust/blob/"
-          f"{revision}/docs/coverage.md).\n")
+          f"See [scope and gaps]({base}/docs/coverage.md) and "
+          f"[assertion limits]({base}/docs/crosswalk.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:
@@ -294,13 +430,12 @@ def main():
             if path == "mail_retire.rs":
                 state = "omitted"
             label = " (ignored)" if ignored else ""
-            notes = "<br>".join(f"`{p}::{test}` {checks[p, test][1]}" for p, test in matches)
+            notes = "<br>".join(checks[t] for t in matches)
             print(f"| [`{name}`]({url}#L{line}){label} | {state} | {notes or '—'} |")
         print()
     print("## Rewrite checks including those without a reference mapping\n")
     print("| Source | Check | Result |\n| --- | --- | --- |")
-    for (path, name), (line, status) in checks.items():
-        url = f"https://github.com/ticoteam/runner-rust/blob/{revision}/{path}#L{line}"
+    for path, name, url, status in index:
         print(f"| [`{path}`]({url}) | `{name}` | {status} |")
 
 

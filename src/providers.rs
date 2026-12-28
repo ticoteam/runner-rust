@@ -104,6 +104,7 @@ pub struct Adapter {
     connected: bool,
     turn: Turn,
     codex: codex::Session,
+    acp_steers: bool,
     next: u64,
     pending: HashMap<u64, &'static str>,
     out: Vec<Effect>,
@@ -140,6 +141,7 @@ impl Adapter {
             connected: false,
             turn: Turn::default(),
             codex: codex::Session::default(),
+            acp_steers: false,
             pending: HashMap::new(),
             next: 0,
             out: Vec::new(),
@@ -294,7 +296,7 @@ impl Adapter {
                 }));
             }
             Runtime::Claude => self.claude_input(text, true),
-            Runtime::Antigravity if self.connected => self.acp_prompt(text),
+            Runtime::Antigravity if self.connected && self.acp_steers => self.acp_prompt(text),
             Runtime::Pi => self.pi_steer(text),
             _ => {}
         }

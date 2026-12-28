@@ -10,6 +10,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut turn = String::new();
     let mut followup: Option<String> = None;
     let mut pending = Value::Null;
+    let mut acp_model = Value::Null;
     let mut output = std::io::stdout().lock();
     let mut send = |value: Value| -> Result<()> {
         writeln!(output, "{value}")?;
@@ -27,6 +28,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
         let p = &frame["params"];
         let answer = |r: Value| json!({"jsonrpc":"2.0","id":id,"result":r});
         match (runtime, method) {
+            ("antigravity" | "agy", "initialize") => send(answer(
+                json!({"protocolVersion":1,"agentInfo":{"version":"1.5.0"},
+                    "agentCapabilities":{"loadSession":true}}),
+            ))?,
             (_, "initialize") => send(answer(
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
             ))?,
@@ -152,7 +157,20 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 if let Some(old) = p["sessionId"].as_str() {
                     thread = old.into();
                 }
-                send(answer(json!({"sessionId":thread})))?;
+                send(answer(json!({"sessionId":thread,"configOptions":[]})))?;
+            }
+            ("antigravity" | "agy", "session/set_config_option") => {
+                let mut level = "high";
+                if p["configId"] == "model" {
+                    acp_model = p["value"].clone();
+                } else {
+                    level = p["value"].as_str().unwrap_or("high");
+                }
+                send(answer(json!({"configOptions":[
+                    {"type":"select","id":"model","currentValue":acp_model,"options":[{"value":acp_model}]},
+                    {"type":"select","id":"thinking","category":"thought_level","currentValue":level,
+                        "options":[{"value":"minimal"},{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"},{"value":"max"}]}
+                ]})))?;
             }
             ("antigravity" | "agy", "session/prompt") => {
                 pending = id.clone();
@@ -169,7 +187,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             }
             ("pi", "compact") => {
                 send(json!({"type":"response","command":"compact","id":id,"success":true}))?;
-                send(json!({"type":"compaction_end","result":{"summary":"Synthetic summary"}}))?;
+                send(
+                    json!({"type":"compaction_end","reason":"manual","result":{"summary":"Synthetic summary"}}),
+                )?;
+            }
+            ("pi", "clear_queue") if !id.is_null() => {
+                send(json!({"type":"response","command":"clear_queue","id":id,"success":true}))?;
             }
             ("pi", "prompt" | "steer" | "abort") => {
                 send(json!({"type":"response","command":method,"id":id,"success":true}))?;

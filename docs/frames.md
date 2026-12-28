@@ -1,0 +1,22 @@
+# Additional ACP and Pi frame checks
+
+At [the reference revision](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/tests/fixtures), Antigravity has four event snapshots and Pi has two. Neither provider has a recorded bidirectional transcript. The [existing replay tests](../tests/providers_replay.rs) still consume those six snapshots. The Pi fake acknowledges the RPC prompt before feeding the old file and emits `agent_settled` after it. The stray session header in that file cannot confirm a turn.
+
+[Eight additional tests](../tests/extra_frames.rs) supply synthetic frames based on the pinned [ACP](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/acp.rs), [Antigravity](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/antigravity.rs) and [Pi](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/pi.rs) host contracts. They drive the adapter directly. Expected writes include all fields, with each Pi request bound to a newly generated canonical UUID v4 and echoed in its response. ACP uses sequential request numbers and the build's package version. Event comparisons omit the adapter's turn and thread IDs. These cases do not change the normalization rules for recorded transcripts.
+
+| Synthetic test | Observable behavior |
+| --- | --- |
+| `acp_resume_recovers_model_and_effort_before_prompt` | Initialize and authenticate, prefer resume to load, negotiate additional directories, recover missing model options, apply the selected effort, sum reversed prompt replies, steer on a warm session, cancel and ignore late results. |
+| `acp_unconfirmed_resume_never_guesses_and_load_history_is_ignored` | Suppress replayed history during load and withhold the prompt when the model change lacks confirmation. |
+| `acp_old_agent_does_not_steer_and_questions_never_authorize_tools` | Decline steering before 1.5, cancel forms, surface the question, scope allow-once to the active session and count an update-only tool once. |
+| `acp_quota_notice_preserves_reset_and_quoted_warning_is_plain_text` | A separate newline preserves a usage refusal and its compound reset duration. Further prose releases the buffered text as ordered deltas. |
+| `pi_queued_work_runs_once_and_old_interrupt_cannot_abort_a_warm_turn` | Verify RPC arguments, steer, drain the unread queue, start a warm turn and discard a late or duplicate queue-clear response. |
+| `pi_manual_compaction_ignores_automatic_completion_and_prices_one_request` | Wait for manual completion, confirm on success, count cache reads and writes once and fail unsolicited aborts. |
+| `pi_final_text_stops_at_tool_boundary_and_extension_dialogs_are_cancelled` | Answer interactive extension requests, ignore notifications and exclude pre-tool text and user content from final replies. |
+| `pi_gateway_classification_needs_a_matching_http_status_and_error_code` | Classify recognized gateway HTTP failures, reject mismatched status and code pairs and suppress zero usage on a refused request. |
+
+## Evidence and limits
+
+Run `cargo test --test extra_frames --test providers --test providers_replay --test runner` in the coordinated trusted GitHub-hosted workflow with `TICO_FIXTURES` set as in [provider evidence](providers.md). Outcomes and run links belong to the coordinator's run log. No local builds or tests were run for this change. The review used one delegated agent and no nested agents. Source review was in progress at 11:48:12 UTC on 2026-12-28 and the tests were handed off at 11:53 UTC. The exact start time, token accounting, cost, model time and waits were unavailable to this agent.
+
+The adapter cannot schedule Pi's separate queue-clear timeout and delayed abort fallback. A nonresponsive child still reaches the driver's interruption deadline. Passing the text returned by a clear back to the caller, late steer reconciliation, process pooling, changes to effort on a retained Pi process, compaction context persistence and exact gateway wording for every error remain open. ACP still lacks native step-log recovery, full redaction of provider-supplied questions, MCP launch projection, late wakeups, tool silence timers and parity for all refusal and reset formats. Only synthetic inputs are supported. No production account, live provider, operating-system integration or end-to-end parity is established by these tests.

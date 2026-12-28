@@ -257,13 +257,21 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
                     stdout.read_line(&mut ready).unwrap();
                     assert!(ready == "ready\n", "missing synthetic signal boundary");
                     // SAFETY: the direct fake child has not yet been waited on.
-                    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },0);
+                    assert_eq!(
+                        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+                        0
+                    );
                     vec![]
                 }
                 "exit" => {
                     let code = row["code"].as_i64().unwrap() as i32;
                     let mut stderr = String::new();
-                    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+                    child
+                        .stderr
+                        .take()
+                        .unwrap()
+                        .read_to_string(&mut stderr)
+                        .unwrap();
                     let status = child.wait().unwrap();
                     assert_eq!(
                         status.code(),
@@ -338,7 +346,22 @@ fn snapshot(root: &Path, runtime: &str, case: &str) {
     let prefix = root.join(runtime).join(case);
     let mut expected = decode(&read(&prefix.with_extension("expected.json")));
     let mut adapter = Adapter::new(runtime, json!({})).unwrap();
-    let mut got = events(adapter.begin("hello"));
+    let start = adapter.begin("hello");
+    let mut got = Vec::new();
+    for effect in start {
+        match effect {
+            Effect::Event(event) => got.push(event),
+            // The Pi RPC fake acknowledges the prompt before replaying the
+            // older JSONL. A transcript's session header cannot confirm it.
+            Effect::Write(frame) if runtime == "pi" => {
+                assert!(frame["type"] == "prompt" && frame["message"] == "hello");
+                got.extend(events(adapter.receive(json!({
+                    "type":"response","command":"prompt","id":frame["id"],"success":true
+                }))));
+            }
+            _ => {}
+        }
+    }
     let mut prompt_id = 0;
     if runtime == "antigravity" {
         for (id, result) in [
