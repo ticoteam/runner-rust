@@ -232,3 +232,43 @@ fn command_labels_do_not_copy_arguments_or_tool_results() {
     assert_eq!(done[0]["status"], "failed");
     assert!(!json!(done).to_string().contains("private-test-marker"));
 }
+
+#[test]
+fn claude_keeps_server_arguments_opaque_and_labels_shell_paths() {
+    let mut adapter = Adapter::new("claude", json!({})).unwrap();
+    adapter.begin("demo");
+    let input = json!({"path":"notes/report.txt","command":"printf fixture-argument > output"});
+    let rows = events(
+        adapter.receive(json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"remote","name":"mcp__notes__run","input":input},
+            {"type":"tool_use","id":"shell","name":"Bash","input":input}
+        ]}})),
+    );
+    let tool = |id: &str| rows.iter().find(|row| row["item_id"] == id).unwrap();
+    let remote = tool("remote");
+    assert_eq!(remote["tool"], "mcp__notes__run");
+    assert_eq!(remote["summary"], "");
+    assert!(!remote.to_string().contains("report.txt"));
+    assert_eq!(tool("shell")["summary"], "notes/report.txt");
+    assert_eq!(tool("shell")["reads_only"], false);
+    assert!(!json!(rows).to_string().contains("fixture-argument"));
+}
+
+#[test]
+fn claude_limits_skill_annotations_to_simple_names_on_skill_calls() {
+    let mut adapter = Adapter::new("claude", json!({})).unwrap();
+    adapter.begin("demo");
+    let rows = events(adapter.receive(json!({"type":"assistant","message":{"content":[
+        {"type":"tool_use","id":"named","name":"Skill","input":{"skill":"notes-brief","args":"fixture-argument"}},
+        {"type":"tool_use","id":"plugin","name":"Skill","input":{"skill":"notes:Other Name"}},
+        {"type":"tool_use","id":"read","name":"Read","input":{"skill":"notes-brief","file_path":"notes.txt"}}
+    ]}})));
+    let tool = |id: &str| rows.iter().find(|row| row["item_id"] == id).unwrap();
+    let named = tool("named");
+    assert_eq!(named["tool"], "Skill");
+    assert_eq!(named["status"], "started");
+    assert_eq!(named["skill"], "notes-brief");
+    assert!(tool("plugin").get("skill").is_none());
+    assert!(tool("read").get("skill").is_none());
+    assert!(!json!(rows).to_string().contains("fixture-argument"));
+}

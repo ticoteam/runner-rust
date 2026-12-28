@@ -494,6 +494,8 @@ mod tests {
     async fn restart_timestamp_survives_heartbeat_rollback() {
         let mut restart = Restart::default();
         let mut negotiation = Negotiation::default();
+        let mut baseline = offer();
+        negotiation.prepare(&mut baseline);
         let mut body = offer();
         restart.describe(&mut body);
         assert!(body.get("restart").is_none());
@@ -506,11 +508,11 @@ mod tests {
             &mut body,
             &refused("body.restart: Extra inputs are not permitted")
         ));
-        assert_eq!(body, offer());
+        assert_eq!(body, baseline);
         restart.request();
         restart.describe(&mut body);
         negotiation.prepare(&mut body);
-        assert_eq!(body, offer());
+        assert_eq!(body, baseline);
         tokio::time::advance(Duration::from_secs(600)).await;
         restart.describe(&mut body);
         negotiation.prepare(&mut body);

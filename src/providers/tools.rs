@@ -7,18 +7,20 @@ mod shell;
 
 const SUMMARY_CHARS: usize = 120;
 
-/// Summaries are public. They name the file or program a tool acts on and never
-/// carry arbitrary command arguments or tool input.
-pub fn tool_summary(input: &Value) -> String {
+pub(super) fn tool_path(input: &Value) -> Option<&str> {
     ["file_path", "notebook_path", "path"]
         .iter()
         .map(|key| string(&input[*key]))
         .find(|path| !path.trim().is_empty())
-        .map(clip)
-        .unwrap_or_else(|| {
-            let layers = shell::layers(string(&input["command"]));
-            command_summary(&layers[layers.len() - 1])
-        })
+}
+
+/// Summaries are public. They name the file or program a tool acts on and never
+/// carry arbitrary command arguments or tool input.
+pub fn tool_summary(input: &Value) -> String {
+    tool_path(input).map(clip).unwrap_or_else(|| {
+        let layers = shell::layers(string(&input["command"]));
+        command_summary(&layers[layers.len() - 1])
+    })
 }
 
 /// The labels of one shell command. They are advisory recovery information, not
@@ -59,7 +61,7 @@ fn command_summary(command: &str) -> String {
 }
 
 /// One line of at most `SUMMARY_CHARS`, marked when it was cut.
-fn clip(text: &str) -> String {
+pub(super) fn clip(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= SUMMARY_CHARS {
         return line;

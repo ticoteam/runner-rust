@@ -2999,6 +2999,11 @@ relate("hosts/codex", "tests/runner", "a_kept_codex_reuses_the_process_only_for_
 relate("hosts/codex", "tests/runner", "codex_reuses_threads_across_model_changes_but_never_resends_after_admission",
        "a_turn_start_the_app_server_died_on_counts_as_sent")
 
+relate("hosts/claude", "tests/providers", "claude_keeps_server_arguments_opaque_and_labels_shell_paths",
+       "a_tool_server_call_carries_no_summary")
+relate("hosts/claude", "tests/providers", "claude_limits_skill_annotations_to_simple_names_on_skill_calls",
+       "a_skill_call_carries_its_name_and_nothing_else")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

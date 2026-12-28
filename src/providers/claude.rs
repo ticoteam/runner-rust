@@ -888,7 +888,12 @@ impl Adapter {
             if let Value::Object(labels) = shell_fields(string(&input["command"])) {
                 fields.as_object_mut().unwrap().extend(labels);
             }
-            fields["summary"] = json!(self.tool_label(string(&fields["summary"])));
+            // Shell risk labels describe the command even when a supplied
+            // path takes precedence for display. Redact before shortening.
+            fields["summary"] = match tools::tool_path(input) {
+                Some(path) => json!(tools::clip(&self.tool_label(path))),
+                None => json!(self.tool_label(string(&fields["summary"]))),
+            };
         } else {
             fields["summary"] = if name == "Monitor" {
                 shell_fields(&command)["summary"].clone()

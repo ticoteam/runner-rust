@@ -410,6 +410,18 @@ async fn route(
             assert!(hub.stopped_capture.replace(body).is_none());
             json!({})
         }
+        ["attempts", "stop-active", "renew"] => {
+            // This schedule tests interruption of a confirmed turn. A lease
+            // renewal can precede launch on a loaded worker.
+            let active = hub.events.get("stop-active").is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["kind"] == "status"
+                        && row["payload"]["state"] == "active"
+                        && row["payload"]["tool_events"] == true
+                })
+            });
+            json!({"stop":active,"stop_reason":"operator requested","lease_seconds":1})
+        }
         ["attempts", "stop-held", "renew"] => {
             let stop = hub.events.get("stop-held").is_some_and(|rows| {
                 rows.iter()
@@ -1743,7 +1755,7 @@ async fn desired_and_heartbeat_gate_timing_and_snapshot_fields() -> Result<()> {
 #[tokio::test]
 async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<()> {
     for (scenario, warm) in [("hang-first", true), ("hang-interrupt", false)] {
-        let mut first = attempt("stop", "codex", scenario);
+        let mut first = attempt("stop-active", "codex", scenario);
         first["lane"] = json!("main");
         first["lease_seconds"] = json!(1);
         let mut next = first.clone();
@@ -1753,10 +1765,10 @@ async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<
         let f = Fixture::new(vec![first, next]).await?;
         f.run(true).await?;
         let h = f.hub.lock().unwrap();
-        assert_eq!(h.saved["complete:stop"]["outcome"], "interrupted");
+        assert_eq!(h.saved["complete:stop-active"]["outcome"], "interrupted");
         let after = &h.saved["complete:another"];
-        assert_eq!(after["session"]["kind"], "resumed");
-        assert_eq!(after["timings"]["warm"], warm);
+        assert_eq!(after["session"]["kind"], "resumed", "{scenario}");
+        assert_eq!(after["timings"]["warm"], warm, "{scenario}");
         if warm {
             assert_eq!(after["outcome"], "completed");
             assert_eq!(after["text"], "Synthetic reply");
