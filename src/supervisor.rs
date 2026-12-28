@@ -76,6 +76,9 @@ struct Supervisor {
     assigned: BTreeSet<String>,
     background: JoinSet<(String, Result<()>)>,
     update: Policy,
+    host: crate::host_readiness::HostReadiness,
+    publications: JoinSet<Result<()>>,
+    backlog_pending: bool,
     logins: crate::profiles::Logins,
     report_compute: bool,
     disk: Option<crate::disk_cleanup::DiskCleanup>,
@@ -227,7 +230,26 @@ impl Supervisor {
         } else {
             false
         };
+        let retry_files = self.publications.is_empty();
+        if refreshed && !self.update.draining() {
+            self.engine.catalog.bootstrap(&mut self.assignments).await;
+            if self.backlog_pending {
+                self.backlog_pending = false;
+                let jobs = self.jobs.clone();
+                let rows = self.assignments.clone();
+                let stop = self.report_shutdown.subscribe();
+                let store = self.engine.store.clone();
+                self.publications.spawn(async move {
+                    let published = jobs.publish_backlog(&rows, &stop).await;
+                    if !published.is_empty() {
+                        store.flight("backlog.published", json!({"count":published.len()}))?;
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut readiness = services::readiness(&self.assignments);
+        self.engine.catalog.readiness(&mut readiness);
         if let Some(bots) = readiness["bots"].as_object_mut() {
             for (bot, row) in bots {
                 if let Some(warning) = self.engine.checkout_warning(bot)
@@ -304,6 +326,8 @@ impl Supervisor {
             body["compute_running"] = work["compute_running"].clone();
         }
         self.update.fields(&mut body);
+        self.host
+            .update(&self.engine.store.0, &local.integrations, &mut body);
         let kept = self.engine.working();
         if !kept.is_empty() {
             body["kept_sessions"] = json!(kept);
@@ -430,6 +454,16 @@ impl Supervisor {
             }
         }
         if !self.closing && !self.update.draining() {
+            if retry_files {
+                let files = self.engine.integrations.clone();
+                let mut shutdown = self.report_shutdown.subscribe();
+                self.publications.spawn(async move {
+                    tokio::select! {
+                        _=shutdown.wait_for(|closed|*closed)=>Ok(()),
+                        result=files.retry_files()=>result.map(|_| ()),
+                    }
+                });
+            }
             if self.refreshes.is_empty() {
                 self.refresh_due = false;
                 let accounts = self.engine.accounts.clone();
@@ -577,6 +611,7 @@ impl Supervisor {
                 || !self.assigned.is_empty()
                 || self.services.watchers_busy()
                 || self.side.busy()
+                || !self.publications.is_empty()
                 || !self.refreshes.is_empty();
             if self.closing && !busy && !self.claims.pending() {
                 break;
@@ -618,6 +653,11 @@ impl Supervisor {
                     idle=false;
                 },
                 _=self.services.watcher_finished(),if self.services.watchers_busy()=>(),
+                Some(result)=self.publications.join_next()=>{
+                    if result?.is_err() {
+                        self.engine.store.flight("files.deferred",json!({}))?;
+                    }
+                },
                 Some(result)=self.refreshes.join_next()=>{
                     // Status refresh is advisory. Keep the next periodic retry
                     // available when an old hub lacks the endpoint.
@@ -702,6 +742,9 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         turns: JoinSet::new(),
         background: JoinSet::new(),
         update,
+        host: Default::default(),
+        publications: JoinSet::new(),
+        backlog_pending: true,
         logins: crate::profiles::Logins::default(),
         report_compute: false,
         disk: None,

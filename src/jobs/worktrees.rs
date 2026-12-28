@@ -13,9 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod backlog;
+mod catalog;
 mod lifecycle;
 mod turn;
-pub(crate) use turn::Checkouts;
+pub(crate) use turn::{Checkout, Checkouts};
 
 pub fn safe_path(workspace: &Path, relative: &str) -> Result<PathBuf> {
     let first = relative.split('/').next().unwrap_or("");
@@ -865,7 +867,16 @@ impl Jobs {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
             "backup" => tree.backup(false).await?,
-            "remove" => tree.remove(input).await?,
+            "remove" => {
+                ensure!(
+                    !crate::integrations::Integrations::pending_under(
+                        self.root.parent().context("missing fixture root")?,
+                        &tree.dir
+                    ),
+                    "pending file publication"
+                );
+                tree.remove(input).await?;
+            }
             "inspect" => {}
             "edit" | "commit" => {
                 ensure!(

@@ -12,7 +12,7 @@ The continuity proposal holds a digest of the actual thread, goal id and revisio
 
 ## Evidence
 
-All tests below are in `tests/native_goals.rs`. Hosted results are pending at the time of writing. Run `cargo test --locked --test native_goals` on a trusted public GitHub-hosted worker through the coordinated workflow.
+All tests below are in `tests/native_goals.rs`. [All ten passed at d209234](https://github.com/ticoteam/runner-rust/actions/runs/52304313664). Run `cargo test --locked --test native_goals` on a trusted public GitHub-hosted worker through the coordinated workflow.
 
 | Test | Contract and observations checked |
 | --- | --- |

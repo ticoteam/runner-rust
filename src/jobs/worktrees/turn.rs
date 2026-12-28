@@ -27,6 +27,12 @@ pub(crate) struct Checkout {
     _guards: Vec<ResourceLock>,
 }
 
+impl Checkout {
+    pub(crate) async fn publication_git(&self, args: &[&str]) -> Result<String> {
+        git(&self.directory, args).await
+    }
+}
+
 fn identity(dir: &Path) -> Result<String> {
     let metadata = dir.symlink_metadata()?;
     ensure!(metadata.is_dir(), "missing checkout directory");

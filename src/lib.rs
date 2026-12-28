@@ -1,11 +1,13 @@
 pub mod accounts;
 pub mod admission;
+pub mod catalog;
 pub mod continuity;
 pub mod delivery;
 pub mod disk_cleanup;
 mod drain;
 pub mod follow;
 pub mod harnesses;
+pub mod host_readiness;
 pub mod hub;
 pub mod integrations;
 pub mod jobs;

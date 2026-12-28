@@ -30,3 +30,29 @@ The pre-prompt admission barrier and process startup are included. The first pro
 A subsequent revision adds an explicit Linux-only development switch called python_pi_fixture under integrations. The launcher creates a temporary copy of the [embedded Python program](../tests/fixtures/pi_rpc.py), selects the fixed system Python 3 interpreter in isolated mode, clears inherited environment variables, disables bytecode and passes the adapter's actual argument vector. Only a private standalone turn is eligible. The script checks the arguments, working directory and environment before answering. The workflow verifies each interpreter via its own child process list, checks that no children or scripts remain, and takes a second held sample after all deltas. The runner shuts down its parked children together by closing their input and awaiting each exit with a shared two-second grace period.
 
 The synthetic launcher cannot select a live provider. It discards stderr. A process that loses stdout before exiting, stderr overflow, restoration of persisted Pi history by an external process, plugin discovery and complete argument compatibility remain unverified. Warm reuse is tested with the same child in two turns. The fixture has no durable provider history. The measurements do not include loading a real provider or calling any model.
+
+### Python and native outcomes
+
+[Run 52304313604](https://github.com/ticoteam/runner-rust/actions/runs/52304313604) at d20923481e3e079cdc1f564ef70e54d323508576 passed all 75 measurements. [Raw data](results/python-barrier.json) include each phase, the mixed control, interpreter counts, release acknowledgements and the external harness counters. All measurements ended with zero remaining fixture processes and zero temporary scripts. This revision reaps parked children before supervisor exit. All five workers ran the same set of samples. Python followed the two unheld Rust cases at each load, so run order can influence differences.
+
+| Pi RPC | Children | All prompted ms | Runner RSS / PSS KiB | Providers RSS / PSS KiB | Hub RSS / PSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 1 | 27.52 | 14,568 / 10,493 | 6,008 / 2,468 | 21,320 / 12,117 |
+| Python | 1 | 38.23 | 14,544 / 12,198 | 10,916 / 5,269 | 21,348 / 12,003 |
+| Rust | 10 | 70.35 | 15,908 / 10,020 | 59,328 / 10,073 | 21,732 / 12,533 |
+| Python | 10 | 102.06 | 15,948 / 13,589 | 109,164 / 48,064 | 21,832 / 12,015 |
+| Rust | 30 | 181.69 | 17,940 / 11,554 | 177,904 / 22,707 | 22,672 / 13,447 |
+| Python | 30 | 227.52 | 17,988 / 15,618 | 327,540 / 138,756 | 22,684 / 12,750 |
+
+At 30 children the supervisor's post-prompt RSS differed by just 48 KiB but its PSS differed by 4,064 KiB. The provider executable and shared pages materially change this comparison. The largest difference was in the children's own aggregate PSS. The separate unheld times below include the pre-prompt barrier. Each wall time ends at process exit and includes child cleanup.
+
+| Pi RPC | Children | Last completion ms | Wall s | User s | System s | Avg cores | Peak KiB | Hub cores | Hub peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust | 1 | 32.55 | 0.0389 | 0.0096 | 0.0115 | 0.5097 | 21,112 | 0.1247 | 21,112 |
+| Python | 1 | 44.99 | 0.0539 | 0.0192 | 0.0185 | 0.7162 | 21,172 | 0.0981 | 21,244 |
+| Rust | 10 | 174.78 | 0.1829 | 0.0422 | 0.0648 | 0.6370 | 21,072 | 0.1568 | 21,452 |
+| Python | 10 | 165.56 | 0.1959 | 0.2224 | 0.0989 | 1.8343 | 21,120 | 0.1316 | 21,504 |
+| Rust | 30 | 306.91 | 0.3505 | 0.1163 | 0.1687 | 0.8337 | 21,104 | 0.1955 | 22,512 |
+| Python | 30 | 437.15 | 0.4909 | 0.7389 | 0.2920 | 2.2351 | 21,196 | 0.1483 | 22,676 |
+
+The [Linux fixture check](../tests/runner.rs) ran two successful prompts through one warm interpreter in [verification](https://github.com/ticoteam/runner-rust/actions/runs/52304313664). The benchmark uses independent fresh processes. The interpreter opens no network connection and never runs a tool or evaluates prompt data.

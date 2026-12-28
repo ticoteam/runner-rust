@@ -256,3 +256,61 @@ async fn explicit_adoption_checks_origin_and_preserves_ignored_base_edits() -> R
     assert_eq!(f.run("inspect").await?["state"], "present");
     Ok(())
 }
+
+#[tokio::test]
+async fn startup_publication_sends_one_committed_main_and_keeps_unsaved_changes() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let row = json!({"bot":"ada","config":{"repo":"fixture/test"}});
+    fs::write(f.base.join("file"), "ready to publish\n")?;
+    git(&f.base, &["commit", "-am", "committed version"])?;
+    fs::write(f.base.join("file"), "only on laptop\n")?;
+    for reason in ["access_refused", "burst_guest"] {
+        let mut refused = row.clone();
+        refused[reason] = json!(true);
+        assert!(
+            f.jobs
+                .publish_backlog(&json!([refused]), &receiver)
+                .await
+                .is_empty()
+        );
+    }
+    let mut denied = row.clone();
+    denied["access_refused"] = json!(true);
+    let snapshot = json!({"assignments":[denied,row,row]});
+    stop.send_replace(true);
+    assert!(
+        f.jobs
+            .publish_backlog(&snapshot, &receiver)
+            .await
+            .is_empty()
+    );
+    assert_eq!(fs::read_to_string(f.source.join("file"))?, "start\n");
+    stop.send_replace(false);
+    assert_eq!(
+        f.jobs.publish_backlog(&snapshot, &receiver).await,
+        ["fixture/test"]
+    );
+    assert_eq!(
+        fs::read_to_string(f.source.join("file"))?,
+        "ready to publish\n"
+    );
+    assert_eq!(fs::read_to_string(f.base.join("file"))?, "only on laptop\n");
+
+    // Independent commits on both sides must survive a refused fast-forward.
+    git(&f.base, &["commit", "-am", "local"])?;
+    fs::write(f.source.join("file"), "new source revision\n")?;
+    git(&f.source, &["commit", "-am", "different source"])?;
+    assert!(
+        f.jobs
+            .publish_backlog(&snapshot, &receiver)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(f.source.join("file"))?,
+        "new source revision\n"
+    );
+    assert_eq!(fs::read_to_string(f.base.join("file"))?, "only on laptop\n");
+    Ok(())
+}

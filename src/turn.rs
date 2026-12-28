@@ -368,6 +368,7 @@ pub struct Engine {
     pub notes_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub session_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub snapshot_enabled: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) catalog: crate::catalog::Catalog,
     pub hub: Hub,
     pub store: Store,
     pub accounts: Accounts,
@@ -396,6 +397,7 @@ impl Engine {
             slots,
             pressure: Arc::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
+            catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
             hub,
             store,
@@ -801,7 +803,12 @@ impl Engine {
         let mut acknowledged = false;
         let mut providers = choices(&attempt["config"]);
         let placement = {
-            let checkout = self.checkouts.wait(&self.store.0, attempt, control.clone());
+            let checkout = async {
+                let prepared = self.catalog.prepare(attempt, control.clone()).await?;
+                self.checkouts
+                    .wait(&self.store.0, &prepared, control.clone())
+                    .await
+            };
             tokio::pin!(checkout);
             match tokio::time::timeout(Duration::from_millis(1500), &mut checkout).await {
                 Ok(ready) => ready,
@@ -1035,14 +1042,13 @@ impl Engine {
                 )
                 .await?;
             }
-            if let Some(bot) = attempt["bot"].as_str()
-                && report.outcome == "completed"
+            if report.outcome == "completed"
                 && (settings["files"]["publish"].is_array()
                     || settings["synthetic_integrations"]["files"] == true)
             {
                 self.integrations
-                    .publish_turn(bot, id, folder, &settings)
-                    .await?;
+                    .publish_completed(attempt, folder, &settings, checkout.as_ref())
+                    .await;
             }
             if let Some(account) = report.account.take() {
                 account.finish(&self.hub, id).await?;
@@ -1100,6 +1106,10 @@ impl Engine {
                 )
                 .await?;
             first = false;
+        }
+        drop(checkout);
+        if acknowledged && *control.borrow() == Control::Run {
+            self.catalog.finish(attempt).await;
         }
         flight::mark(&self.store, id, "model_done");
         // Ordinary preparation failures return the unstarted grant.
