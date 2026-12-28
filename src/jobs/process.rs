@@ -1,0 +1,216 @@
+//! All child programs are selected here. No command string is evaluated by a shell.
+use super::storage::inside;
+use anyhow::{Result, bail, ensure};
+use std::{
+    path::Path,
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    time::timeout,
+};
+
+pub(super) struct Group {
+    pub child: Child,
+    #[cfg(unix)]
+    pid: i32,
+}
+
+impl Group {
+    pub fn spawn(mut command: Command) -> Result<Self> {
+        command.kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn()?;
+        Ok(Self {
+            #[cfg(unix)]
+            pid: child.id().expect("new child has process ID").try_into()?,
+            child,
+        })
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, signal: i32) {
+        // SAFETY: this is the private process group established at spawn.
+        unsafe { libc::kill(-self.pid, signal) };
+    }
+
+    pub async fn halt(&mut self, grace: Duration) {
+        #[cfg(unix)]
+        self.signal(libc::SIGTERM);
+        #[cfg(not(unix))]
+        let _ = self.child.start_kill();
+        if timeout(grace, self.child.wait()).await.is_err() {
+            #[cfg(unix)]
+            self.signal(libc::SIGKILL);
+            let _ = self.child.kill().await;
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // A subprocess may still hold the pipes after the leader exited, or
+        // its caller may have been cancelled during a read.
+        #[cfg(unix)]
+        self.signal(libc::SIGKILL);
+    }
+}
+
+fn bare(program: &str, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+pub(super) fn fake(work: &Path, description: &str, id: &str, docker: bool) -> Result<Command> {
+    let (name, args) = description.split_once(' ').unwrap_or((description, ""));
+    ensure!(
+        args.len() <= 96_000 && !args.contains('\0'),
+        "invalid arguments"
+    );
+    let mut cmd = match name {
+        "true" | "false" if args.is_empty() => bare(name, work),
+        "echo" => {
+            let mut c = bare("printf", work);
+            c.args(["%s\n", args]);
+            c
+        }
+        "sleep" => {
+            let seconds = args.parse::<u32>()?;
+            ensure!(seconds <= 86_400, "sleep too long");
+            let mut c = bare("sleep", work);
+            c.arg(seconds.to_string());
+            c
+        }
+        "env" if args.is_empty() => {
+            let mut c = bare("printenv", work);
+            c.arg("TICO_JOB_ID");
+            if docker {
+                c.arg("COMPOSE_PROJECT_NAME");
+            }
+            c
+        }
+        "cat" => {
+            let file = inside(work, args)?;
+            ensure!(file.is_file(), "expected a regular input file");
+            let mut c = bare("cat", work);
+            c.arg(file);
+            c
+        }
+        "exit" => match args.parse::<u8>()? {
+            0 => bare("true", work),
+            1 => bare("false", work),
+            _ => bail!("synthetic exit must be 0 or 1"),
+        },
+        _ => bail!("unknown synthetic command"),
+    };
+    let folder = work.parent().expect("work directory under job folder");
+    cmd.env("TICO_JOB_ID", id)
+        .env("TMPDIR", folder.join("tmp"))
+        .env("HOME", work)
+        .env("OUT", folder.join("out"));
+    if docker {
+        cmd.env("COMPOSE_PROJECT_NAME", format!("tico-{id}"));
+    }
+    Ok(cmd)
+}
+
+pub(super) fn side_child() -> Result<Group> {
+    let mut cmd = bare("sleep", &std::env::temp_dir());
+    cmd.arg("86400").stdout(Stdio::null()).stderr(Stdio::null());
+    Group::spawn(cmd)
+}
+
+pub(super) type Tail = Arc<Mutex<Vec<u8>>>;
+
+pub(super) async fn drain(mut pipe: impl AsyncRead + Unpin, tail: Tail) -> Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut log = tail.lock().unwrap();
+        log.extend_from_slice(&buf[..n]);
+        let excess = log.len().saturating_sub(16_000);
+        log.drain(..excess);
+    }
+}
+
+pub(super) fn log(tail: &Tail) -> String {
+    String::from_utf8_lossy(&tail.lock().unwrap()).into_owned()
+}
+
+pub(super) async fn setup(work: &Path, description: &str) -> Result<()> {
+    if description.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = fake(work, description, "setup", false)?;
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut process = Group::spawn(cmd)?;
+    let status = timeout(Duration::from_secs(600), process.child.wait()).await??;
+    ensure!(status.success(), "setup failed");
+    Ok(())
+}
+
+pub(super) async fn git_status(work: &Path, args: &[&str]) -> Result<(ExitStatus, String)> {
+    let mut cmd = bare("git", work);
+    cmd.env("HOME", work)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CEILING_DIRECTORIES", work.parent().unwrap_or(work))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_AUTHOR_NAME", "Runner Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Runner Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "submodule.recurse=false",
+        ])
+        .args(args)
+        .stderr(Stdio::null());
+    let mut process = Group::spawn(cmd)?;
+    let mut pipe = process.child.stdout.take().unwrap().take(2_000_001);
+    let mut bytes = Vec::new();
+    let finished = timeout(Duration::from_secs(300), async {
+        pipe.read_to_end(&mut bytes).await?;
+        ensure!(bytes.len() < 2_000_001, "Git output exceeds limit");
+        Ok::<_, anyhow::Error>(process.child.wait().await?)
+    })
+    .await;
+    let status = match finished {
+        Ok(result) => result?,
+        Err(_) => {
+            process.halt(Duration::from_secs(2)).await;
+            bail!("Git operation timed out")
+        }
+    };
+    let text = String::from_utf8(bytes)?;
+    Ok((status, text.trim_end_matches('\n').to_owned()))
+}
+
+pub(super) async fn git(work: &Path, args: &[&str]) -> Result<String> {
+    let (status, text) = git_status(work, args).await?;
+    ensure!(status.success(), "Git {} failed", args[0]);
+    Ok(text)
+}

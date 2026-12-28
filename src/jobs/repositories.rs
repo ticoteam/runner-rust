@@ -1,0 +1,336 @@
+//! Address handling is separate from transport. Even a valid HTTPS address
+//! can never become a Git argument in this local experiment.
+use super::{
+    Jobs, digest,
+    process::{git, git_status},
+    storage::{directory, inside, lock, read, save},
+};
+use anyhow::{Context, Result, ensure};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn shorthand(value: &str) -> bool {
+    let Some((owner, name)) = value.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !matches!(name, "" | "." | "..")
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub fn address(value: &str) -> Result<String> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 200
+            && !value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace()),
+        "invalid Git address"
+    );
+    if shorthand(value) {
+        return Ok(format!("https://github.com/{value}.git"));
+    }
+    let url = Regex::new(
+        r"^(?:https://[A-Za-z0-9.-]+(?::\d+)?/|ssh://(?:[\w.-]+@)?[A-Za-z0-9.-]+(?::\d+)?/|file://(?:localhost)?/)[^#?]*$",
+    )?;
+    let scp = Regex::new(r"^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9.-]+:[A-Za-z0-9_./-]+$")?;
+    ensure!(
+        url.is_match(value) || scp.is_match(value),
+        "invalid Git address"
+    );
+    Ok(value.to_owned())
+}
+
+pub fn github_origin(url: &str, name: &str) -> bool {
+    if !shorthand(name) {
+        return false;
+    }
+    let url = url.trim().to_ascii_lowercase();
+    let clean = url.trim_end_matches('/');
+    [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+    ]
+    .iter()
+    .any(|prefix| {
+        clean.strip_prefix(*prefix).is_some_and(|tail| {
+            tail.eq_ignore_ascii_case(name)
+                || tail
+                    .strip_suffix(".git")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        })
+    })
+}
+
+pub fn folder(value: &str) -> Result<String> {
+    let url = address(value)?;
+    if shorthand(value) {
+        return Ok(value.replace('/', "__"));
+    }
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').unwrap_or_default().1,
+        None => url.split_once(':').unwrap_or_default().1,
+    }
+    .trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut tail: Vec<_> = path.rsplit('/').take(2).collect();
+    tail.reverse();
+    let slug: String = tail
+        .join("__")
+        .chars()
+        .take(100)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || "-_.".contains(ch) {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    Ok(format!(
+        "{}-{}",
+        if slug.is_empty() { "repo" } else { &slug },
+        &digest(&url)[..12]
+    ))
+}
+
+pub(super) struct Repository {
+    pub name: String,
+    pub source: PathBuf,
+    pub mirror: PathBuf,
+    pub base: PathBuf,
+    pub workspace: PathBuf,
+    metadata: PathBuf,
+}
+
+pub(super) fn text(path: &Path) -> Result<&str> {
+    path.to_str().context("non-UTF8 fixture path")
+}
+
+pub(super) fn revision(sha: &str) -> Result<&str> {
+    ensure!(
+        matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid commit"
+    );
+    Ok(sha)
+}
+
+pub(super) fn put_files(root: &Path, files: &Value) -> Result<()> {
+    let files = files.as_object().context("expected fixture file map")?;
+    ensure!(files.len() <= 1000, "too many files");
+    let mut bytes = 0;
+    for (name, data) in files {
+        let dest = inside(root, name)?;
+        if data.is_null() {
+            ensure!(dest.is_file(), "only files may be deleted");
+            fs::remove_file(dest)?;
+        } else {
+            let data = data.as_str().context("file must contain text")?;
+            bytes += data.len();
+            ensure!(bytes <= 10_000_000, "files too large");
+            let parent = dest.parent().unwrap();
+            fs::create_dir_all(parent)?;
+            let temp = tempfile::NamedTempFile::new_in(parent)?;
+            fs::write(temp.path(), data)?;
+            temp.persist(dest).map_err(|e| e.error)?;
+        }
+    }
+    Ok(())
+}
+
+impl Repository {
+    pub fn new(root: &Path, name: &str) -> Result<Self> {
+        ensure!(
+            shorthand(name),
+            "use a local fixture name in owner/repo form"
+        );
+        let slug = folder(&name.to_ascii_lowercase())?;
+        let workspace = directory(root, "workspace")?;
+        Ok(Self {
+            name: name.to_ascii_lowercase(),
+            source: inside(&directory(root, "sources")?, &slug)?,
+            mirror: inside(&directory(root, "mirrors")?, &slug)?,
+            base: inside(&directory(&workspace, "repos")?, &slug)?,
+            metadata: directory(&directory(root, "metadata")?, &slug)?,
+            workspace,
+        })
+    }
+
+    /// Only operate on clones this fixture created, with the configuration
+    /// it wrote. A changed URL, injected helper or unknown clone is preserved.
+    fn check_config(&self, repo: &Path, record: bool) -> Result<()> {
+        let (git_dir, label) = if repo == self.mirror {
+            (repo.to_owned(), "mirror")
+        } else {
+            (
+                repo.join(".git"),
+                if repo == self.source {
+                    "source"
+                } else {
+                    "base"
+                },
+            )
+        };
+        ensure!(git_dir.symlink_metadata()?.is_dir(), "invalid Git metadata");
+        let config = inside(&git_dir, "config")?;
+        ensure!(
+            config.symlink_metadata()?.len() <= 64 * 1024,
+            "oversize configuration"
+        );
+        let fingerprint = digest(&fs::read_to_string(config)?);
+        let seal = inside(&self.metadata, label)?;
+        if record {
+            save(&seal, &fingerprint)?;
+        } else {
+            ensure!(
+                read::<String>(&seal)?.as_ref() == Some(&fingerprint),
+                "unmanaged or changed repository configuration"
+            );
+        }
+        ensure!(
+            !inside(&git_dir, "objects/info/alternates")?.try_exists()?,
+            "shared objects refused"
+        );
+        ensure!(
+            !inside(&git_dir, "hooks")?.try_exists()?,
+            "fixtures must have an empty template"
+        );
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        self.check_config(&self.source, false)?;
+        self.check_config(&self.mirror, false)?;
+        self.check_config(&self.base, false)
+    }
+
+    pub async fn seed(&self, input: &Value) -> Result<Value> {
+        if self.source.exists() {
+            self.check_config(&self.source, false)?;
+        } else {
+            fs::create_dir(&self.source)?;
+            git(
+                &self.source,
+                &["init", "--initial-branch=main", "--template="],
+            )
+            .await?;
+            self.check_config(&self.source, true)?;
+        }
+        if !input["files"].is_null() {
+            put_files(&self.source, &input["files"])?;
+        }
+        git(&self.source, &["add", "-A", "--", "."]).await?;
+        git(
+            &self.source,
+            &["commit", "--allow-empty", "-m", "Synthetic source revision"],
+        )
+        .await?;
+        let head = git(&self.source, &["rev-parse", "HEAD"]).await?;
+        Ok(json!({"repo":self.name,"revision":head,"default_branch":"main"}))
+    }
+
+    async fn fill(&self, target: &Path, from: &Path, bare: bool) -> Result<()> {
+        if target.exists() {
+            self.check_config(target, false)?;
+            let mapping = if bare {
+                "refs/heads/*:refs/heads/*"
+            } else {
+                "+refs/heads/*:refs/remotes/origin/*"
+            };
+            git(target, &["fetch", "--no-tags", text(from)?, mapping]).await?;
+        } else {
+            let stage = tempfile::tempdir_in(target.parent().unwrap())?;
+            let mut args = vec!["clone", "--no-local", "--template="];
+            if bare {
+                args.push("--bare");
+            }
+            args.extend([text(from)?, "."]);
+            git(stage.path(), &args).await?;
+            fs::rename(stage.path(), target)?;
+            self.check_config(target, true)?;
+        }
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> Result<Value> {
+        self.check_config(&self.source, false)?;
+        self.fill(&self.mirror, &self.source, true).await?;
+        self.fill(&self.base, &self.mirror, false).await?;
+        let status = git(&self.base, &["status", "--porcelain", "-z"]).await?;
+        let branch = git(&self.base, &["symbolic-ref", "--short", "HEAD"]).await?;
+        let mut state = "kept";
+        if status.is_empty() && branch == "main" {
+            git(
+                &self.base,
+                &["merge", "--ff-only", "refs/remotes/origin/main"],
+            )
+            .await?;
+            state = "ready";
+        }
+        let revision = git(&self.base, &["rev-parse", "refs/remotes/origin/main"]).await?;
+        let head = git(&self.base, &["rev-parse", "HEAD"]).await?;
+        Ok(
+            json!({"full_name":self.name,"default_branch":"main","revision":revision,
+            "head":head,"state":state,"dirty":!status.is_empty()}),
+        )
+    }
+
+    pub async fn resolve(&self, reference: &str) -> Result<Option<String>> {
+        let (status, sha) =
+            git_status(&self.base, &["rev-parse", "--verify", "--quiet", reference]).await?;
+        ensure!(
+            matches!(status.code(), Some(0 | 1)),
+            "could not inspect Git reference"
+        );
+        Ok(status.success().then_some(sha))
+    }
+
+    pub async fn ancestor(&self, a: &str, b: &str) -> Result<bool> {
+        let (status, _) = git_status(&self.base, &["merge-base", "--is-ancestor", a, b]).await?;
+        ensure!(
+            matches!(status.code(), Some(0 | 1)),
+            "could not verify ancestry"
+        );
+        Ok(status.success())
+    }
+}
+
+impl Jobs {
+    pub(super) async fn checkout(&self, name: &str, commit: &str, dest: &Path) -> Result<()> {
+        let repo = Repository::new(&self.root, name)?;
+        let _guard = lock(&self.root, &format!("repository:{}", repo.name))?;
+        repo.check_config(&repo.source, false)?;
+        revision(commit)?;
+        git(dest, &["init", "--template="]).await?;
+        git(
+            dest,
+            &[
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                text(&repo.source)?,
+                commit,
+            ],
+        )
+        .await?;
+        git(dest, &["checkout", "--detach", "FETCH_HEAD"]).await?;
+        ensure!(
+            git(dest, &["rev-parse", "HEAD"])
+                .await?
+                .eq_ignore_ascii_case(commit),
+            "checkout mismatch"
+        );
+        fs::remove_file(dest.join(".git/FETCH_HEAD"))?;
+        Ok(())
+    }
+}
