@@ -184,7 +184,7 @@ pub(super) async fn setup(work: &Path, description: &str) -> Result<()> {
 
 pub(super) async fn git_status(work: &Path, args: &[&str]) -> Result<(ExitStatus, String)> {
     let began = std::time::Instant::now();
-    let result = git_output(work, args).await;
+    let result = git_output(work, args, None).await;
     let (code, fault) = match &result {
         Ok((status, _)) => (status.code(), None),
         Err(err) if err.is::<tokio::time::error::Elapsed>() => (None, Some("timeout")),
@@ -194,8 +194,31 @@ pub(super) async fn git_status(work: &Path, args: &[&str]) -> Result<(ExitStatus
     result
 }
 
-async fn git_output(work: &Path, args: &[&str]) -> Result<(ExitStatus, String)> {
+/// A scratch index for preparing a tree without changing the checkout's index.
+pub(super) struct ScratchIndex(tempfile::TempDir);
+
+impl ScratchIndex {
+    pub fn new(parent: &Path) -> Result<Self> {
+        Ok(Self(tempfile::tempdir_in(parent)?))
+    }
+
+    pub async fn git(&self, work: &Path, args: &[&str]) -> Result<String> {
+        let index = inside(self.0.path(), "index")?;
+        let (status, text) = git_output(work, args, Some(&index)).await?;
+        ensure!(status.success(), "Git scratch index operation failed");
+        Ok(text)
+    }
+}
+
+async fn git_output(
+    work: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+) -> Result<(ExitStatus, String)> {
     let mut cmd = bare("git", work);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     cmd.env("HOME", work)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

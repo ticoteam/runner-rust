@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::{error::Error, fmt, sync::Mutex};
 use uuid::Uuid;
 
+mod legacy;
+
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
@@ -87,6 +89,7 @@ pub fn may_fallback(attempt: &Value, limited: bool, used_tool: bool, has_text: b
 
 struct Scope {
     room: String,
+    legacy: Option<legacy::Keys>,
     epoch: Option<(String, i64)>,
     fence: Option<i64>,
     disposable: bool,
@@ -139,6 +142,7 @@ fn scope(a: &Value) -> Scope {
         || !text(&a["message"]["refs"]["live_meeting"]["voice_call"]).is_empty();
     Scope {
         room: digest(json!([a["bot"], a["principal"], key, c["owner_actor"]])),
+        legacy: legacy::Keys::for_room(a, &key),
         epoch,
         fence: a["session_fence"].as_i64(),
         disposable,
@@ -160,6 +164,7 @@ fn database(store: &Store) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS rooms(room TEXT PRIMARY KEY, epoch INTEGER, fence INTEGER);
+         CREATE TABLE IF NOT EXISTS legacy_consumed(binding TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS bindings(
            slot TEXT PRIMARY KEY, room TEXT NOT NULL, side INTEGER NOT NULL, nonce TEXT NOT NULL,
            owner TEXT, thread TEXT, cursor TEXT, interrupted INTEGER DEFAULT 0,
@@ -189,6 +194,9 @@ fn observe(db: &Connection, scope: &Scope) -> Result<bool> {
     let clear = next.is_some_and(|n| n != epoch.unwrap_or_default());
     if clear || scope.fence.is_some_and(|n| n != fence.unwrap_or_default()) {
         db.execute("DELETE FROM bindings WHERE room=?1", [room])?;
+        if let Some(keys) = &scope.legacy {
+            keys.consume(db, "")?;
+        }
     }
     db.execute(
         "INSERT OR REPLACE INTO rooms VALUES(?1,?2,?3)",
@@ -373,6 +381,11 @@ impl Plan {
         let job = descriptor.as_ref().map(|_| digest(json!(job)));
         let mut db = database(store)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior = if !once && !side {
+            legacy::lookup(&tx, store, &scope, settings)?
+        } else {
+            None
+        };
         let clear = observe(&tx, &scope)?;
         let persist = !once;
         let slot = if side {
@@ -399,6 +412,9 @@ impl Plan {
         };
         let mut old = Saved::default();
         let mut key = Uuid::new_v4().to_string();
+        if let Some(prior) = prior {
+            prior.install(&tx, &scope, &slot, &key)?;
+        }
         if persist {
             let existing = tx.query_row(
                 "SELECT nonce,thread,cursor,interrupted,away,refusal,owner,job FROM bindings WHERE slot=?1",

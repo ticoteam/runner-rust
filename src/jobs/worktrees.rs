@@ -18,6 +18,7 @@ mod catalog;
 mod lifecycle;
 mod memory;
 mod report;
+mod session;
 mod turn;
 pub(crate) use turn::{Checkout, Checkouts};
 
@@ -54,6 +55,8 @@ struct Marker {
     kept_folders: Vec<String>,
     #[serde(default)]
     report: report::Observation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parking: Option<session::Parking>,
 }
 
 struct Tree {
@@ -165,6 +168,7 @@ impl Tree {
             starting_head: None,
             kept_folders: Vec::new(),
             report: report::Observation::default(),
+            parking: None,
         });
         ensure!(
             marker.schema == 1
@@ -388,10 +392,12 @@ impl Tree {
     async fn inspect(&self) -> Result<Value> {
         let mut out = serde_json::to_value(&self.marker)?;
         out.as_object_mut().unwrap().remove("report");
+        out.as_object_mut().unwrap().remove("parking");
         let phase = self.marker.checkout_state.as_str();
         out["setup_pending"] = json!(matches!(phase, "checkout_ready" | "setup_running"));
         if !self.dir.exists() {
             out["state"] = json!(match phase {
+                "parked" => "parked",
                 "removed" => "removed",
                 "queued" | "initializing" => "pending",
                 _ => "missing",
@@ -870,6 +876,12 @@ impl Jobs {
             "adopt" => return repo.adopt().await,
             _ => repo.verify()?,
         }
+        if matches!(
+            operation,
+            "session_open" | "session_park" | "session_prune" | "session_moved"
+        ) {
+            return session::operate(&self.root, repo, operation, input).await;
+        }
         let link = input["link_id"]
             .as_str()
             .or_else(|| input["id"].as_str())
@@ -878,6 +890,16 @@ impl Jobs {
         let _link = lock(&self.root, &format!("link:{link}"))?;
         let mut tree = Tree::load(&self.root, repo, input).await?;
         let _tree = lock(&self.root, &format!("worktree:{}", tree.marker.path))?;
+        if session::reserved(&tree.marker) {
+            ensure!(
+                tree.known
+                    && matches!(
+                        operation,
+                        "inspect" | "edit" | "commit" | "finish" | "catch_up"
+                    ),
+                "reserved session checkout"
+            );
+        }
         let stamped = tree.marker.report.stamp(input);
         match operation {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,

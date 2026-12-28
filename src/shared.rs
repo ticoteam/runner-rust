@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
-pub(crate) fn open(root: &Path) -> Result<Connection> {
+pub(crate) fn checked_path(root: &Path) -> Result<std::path::PathBuf> {
     let root = state::temporary(root)?;
     let path = root.join("runner.sqlite");
     for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -33,6 +33,11 @@ pub(crate) fn open(root: &Path) -> Result<Connection> {
             }
         }
     }
+    Ok(path)
+}
+
+pub(crate) fn open(root: &Path) -> Result<Connection> {
+    let path = checked_path(root)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

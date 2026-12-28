@@ -75,7 +75,7 @@ impl Tree {
 
     /// Find only this link's stale Git entry. A global prune could drop
     /// another task's index while that task's directory is offline.
-    fn stale_registration(&self) -> Result<Option<PathBuf>> {
+    pub(super) fn stale_registration(&self) -> Result<Option<PathBuf>> {
         let registrations = inside(&self.repo.base.join(".git"), "worktrees")?;
         if !registrations.try_exists()? {
             return Ok(None);

@@ -162,7 +162,8 @@ impl Jobs {
             let Ok(Some(marker)) = read::<Marker>(&path) else {
                 continue;
             };
-            if marker.reportable()
+            if !super::session::reserved(&marker)
+                && marker.reportable()
                 && path.file_stem().and_then(|s| s.to_str()) == Some(marker.link_id.as_str())
             {
                 reports.insert(marker.link_id.clone(), marker.heartbeat());

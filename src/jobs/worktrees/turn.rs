@@ -1,5 +1,5 @@
 //! Turn placement is limited to the same private fixtures as maintenance.
-use super::{Jobs, Repository, Tree, digest, git, lock, memory, text};
+use super::{Jobs, Repository, Tree, digest, git, lock, memory, session, text};
 use crate::jobs::{
     repositories::{CatchUp, Fetch},
     storage::ResourceLock,
@@ -226,7 +226,37 @@ impl Checkouts {
         };
         let repo = Repository::new(&jobs.root, name)?;
         let repository = lock(&jobs.root, &format!("repository:{}", repo.name))?;
-        let (managed, warning, guards) = if row.is_null() {
+        let config = &attempt["config"];
+        let task_lane = attempt["lane"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("task:"));
+        let (managed, warning, guards) = if row.is_null()
+            && let Some(task) = task_lane
+            && !shared(config)
+            && config["session"] != "bot"
+            && config["memory_pass"] != true
+            && !attempt["make_page"]["task"].is_object()
+            && (attempt["personal"].is_null() || attempt["personal"] == false)
+        {
+            let parent = &attempt["task"]["session_task_id"];
+            if let Some(id) = parent.as_str().filter(|id| !id.is_empty()) {
+                ensure!(id == task, "session task mismatch");
+            } else {
+                for id in [&attempt["task"]["id"], &attempt["task_id"]] {
+                    ensure!(id.is_null() || id == task, "session task mismatch");
+                }
+            }
+            crate::jobs::storage::key(task)?;
+            if !repo.base.try_exists()? {
+                repo.sync().await?;
+            }
+            let session = session::open(&jobs.root, repo, task, attempt).await?;
+            (
+                Managed::Task(Box::new(session.tree)),
+                None,
+                session.guards.into_iter().map(Arc::new).collect::<Vec<_>>(),
+            )
+        } else if row.is_null() {
             let repository = Arc::new(repository);
             let warning = self.refresh(bot, attempt, &repo, &repository).await?;
             git(&repo.base, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
