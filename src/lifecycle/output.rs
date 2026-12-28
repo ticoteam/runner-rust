@@ -10,7 +10,7 @@ use std::{
     task::Poll,
 };
 use tokio::{
-    io::{AsyncBufRead, Lines},
+    io::{AsyncBufRead, AsyncBufReadExt, Lines, Split},
     task::JoinHandle,
 };
 
@@ -107,8 +107,29 @@ fn track(open: &mut HashSet<String>, id: &str, running: bool) {
     }
 }
 
+enum Records<R> {
+    Text(Lines<R>),
+    Pi(Split<R>),
+}
+
+impl<R: AsyncBufRead + Unpin> Records<R> {
+    fn poll_record(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<Option<String>>> {
+        match self {
+            Self::Text(lines) => Pin::new(lines).poll_next_line(cx),
+            Self::Pi(parts) => {
+                let bytes = std::task::ready!(Pin::new(parts).poll_next_segment(cx))?;
+                // Pi ignores malformed records. Preserve the boundary instead
+                // of repairing the bytes and passing changed JSON to the host.
+                Poll::Ready(Ok(
+                    bytes.map(|record| String::from_utf8(record).unwrap_or_default())
+                ))
+            }
+        }
+    }
+}
+
 struct Pipe<R> {
-    lines: Lines<R>,
+    lines: Records<R>,
     activity: Activity,
 }
 
@@ -138,7 +159,20 @@ impl<R: AsyncBufRead + Unpin + Send + 'static> SessionOutput<R> {
             _ => Activity::Quiet,
         };
         Self {
-            active: Some(Pipe { lines, activity }),
+            active: Some(Pipe {
+                lines: Records::Text(lines),
+                activity,
+            }),
+            idle: None,
+        }
+    }
+
+    pub(crate) fn pi(reader: R) -> Self {
+        Self {
+            active: Some(Pipe {
+                lines: Records::Pi(reader.split(b'\n')),
+                activity: Activity::Quiet,
+            }),
             idle: None,
         }
     }
@@ -165,7 +199,7 @@ impl<R: AsyncBufRead + Unpin + Send + 'static> SessionOutput<R> {
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.resume();
         let pipe = self.active.as_mut().expect("resumed pipe");
-        let line = pipe.lines.next_line().await?;
+        let line = poll_fn(|cx| pipe.lines.poll_record(cx)).await?;
         if let Some(line) = &line {
             pipe.activity.observe(line);
         }
@@ -187,7 +221,7 @@ impl<R: AsyncBufRead + Unpin + Send + 'static> SessionOutput<R> {
                     let Some(input) = slot.as_mut() else {
                         return Poll::Ready(false);
                     };
-                    match Pin::new(&mut input.lines).poll_next_line(cx) {
+                    match input.lines.poll_record(cx) {
                         Poll::Ready(Ok(Some(line))) => {
                             input.activity.observe(&line);
                             Poll::Ready(true)

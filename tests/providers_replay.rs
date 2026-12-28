@@ -5,7 +5,7 @@
 use runner_rust::providers::{Adapter, Effect, shell_fields};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -68,28 +68,45 @@ fn normalize_event(runtime: &str, transcript: &str, value: &mut Value) {
     }
 }
 
-fn normalize_input(runtime: &str, frame: &mut Value) {
-    if runtime == "claude" {
-        let field = if frame["type"] == "control_request" {
-            "request_id"
-        } else {
-            "uuid"
-        };
-        assert!(
-            frame[field]
-                .as_str()
-                .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()),
-            "invalid generated id"
-        );
-        frame.as_object_mut().unwrap().remove(field);
-    } else if matches!(
-        frame["method"].as_str(),
-        Some("thread/start" | "thread/resume")
-    ) {
-        let params = frame["params"].as_object_mut().unwrap();
-        params.remove("config");
-        params.remove("cwd");
+// Bind fresh identifiers in the expectation. Never drop fields from a write.
+// Only the synthetic Pi exchanges contain a symbolic request ID.
+fn check_write(
+    runtime: &str,
+    recorded: bool,
+    label: &str,
+    frame: &Value,
+    mut expected: Value,
+    ids: &mut HashSet<uuid::Uuid>,
+) {
+    let key = match (runtime, expected["type"].as_str()) {
+        ("claude", Some("user")) => Some("uuid"),
+        ("claude", Some("control_request")) => Some("request_id"),
+        ("pi", Some("prompt")) if !recorded && expected["id"] == "@REQUEST@" => Some("id"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        assert!(expected[key].is_string(), "{label} missing reference id");
+        let text = frame[key].as_str().expect("missing generated id");
+        let id = uuid::Uuid::parse_str(text).expect("invalid generated id");
+        assert!(id.get_version_num() == 4 && id.to_string() == text);
+        assert!(ids.insert(id), "{label} reused generated id");
+        expected[key] = frame[key].clone();
     }
+    if recorded
+        && runtime == "codex"
+        && matches!(
+            expected["method"].as_str(),
+            Some("thread/start" | "thread/resume")
+        )
+    {
+        let params = &frame["params"];
+        assert!(params["config"].is_object() && params["cwd"].is_string());
+        for key in ["config", "cwd"] {
+            assert!(expected["params"].get(key).is_some());
+            expected["params"][key] = params[key].clone();
+        }
+    }
+    compare(label, frame, &expected);
 }
 
 #[derive(Default)]
@@ -105,10 +122,11 @@ impl Trace {
             match effect {
                 Effect::Write(frame) => self.writes.push_back(frame),
                 Effect::Event(mut ev) => {
-                    if ev["kind"] == "thread_confirmed"
-                        || ev.get("failed_tool").is_some()
-                        || ev.get("stderr_tail").is_some()
-                        || ev["process_exit"] == true
+                    if !text.is_empty()
+                        && (ev["kind"] == "thread_confirmed"
+                            || ev.get("failed_tool").is_some()
+                            || ev.get("stderr_tail").is_some()
+                            || ev["process_exit"] == true)
                     {
                         continue;
                     }
@@ -143,17 +161,27 @@ const CLI: &str = r#"
 import json, signal, sys, time
 signal.alarm(20)
 term = False
+bindings = {}
 def received(*args):
     global term
     term = True
 signal.signal(signal.SIGTERM, received)
-with open(sys.argv[1], encoding='utf-8') as source:
+with open('playback.ndjson', encoding='utf-8') as source, open('received.ndjson', 'w') as sent:
     for line in source:
         rec = json.loads(line)
         if rec['dir'] == 'in':
-            print(rec.get('line', json.dumps(rec.get('frame'))), flush=True)
+            reply = rec.get('line', json.dumps(rec.get('frame')))
+            for old, new in bindings.items():
+                reply = reply.replace(json.dumps(old), json.dumps(new))
+            print(reply, flush=True)
         elif rec['dir'] == 'out':
-            json.loads(sys.stdin.readline())
+            raw = sys.stdin.readline()
+            actual = json.loads(raw)
+            sent.write(raw)
+            expected = rec['frame']
+            for key in ('uuid', 'request_id', 'id'):
+                if key in expected and (key != 'id' or expected[key] == '@REQUEST@'):
+                    bindings[expected[key]] = actual[key]
         elif rec['dir'] == 'close':
             if sys.stdin.readline():
                 sys.exit(101)
@@ -169,6 +197,7 @@ with open(sys.argv[1], encoding='utf-8') as source:
 fn scenario(root: &Path, runtime: &str, name: &str) {
     let dir = root.join(runtime).join("replay").join(name);
     let input = decode(&read(&dir.join("input.json")));
+    assert!(input["harness"] == runtime);
     let output = decode(&read(&dir.join("output.json")));
     let raw = read(&dir.join("transcript.ndjson"));
     let mut adapter = Adapter::new(
@@ -177,11 +206,23 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
     )
     .unwrap();
     let rows: Vec<_> = raw.lines().map(decode).collect();
+    let got = play(runtime, name, &mut adapter, &rows, &input, &raw);
+    compare(name, &got, &output);
+}
+
+fn play(
+    runtime: &str,
+    name: &str,
+    adapter: &mut Adapter,
+    rows: &[Value],
+    input: &Value,
+    transcript: &str,
+) -> Value {
     let turns = input["turns"].as_array().unwrap();
     let mut groups = rows.split(|r| r["dir"] == "spawn");
     assert!(groups.next().unwrap().is_empty());
+    let mut ids = HashSet::new();
     let mut got = Vec::new();
-    let work = tempfile::tempdir().unwrap();
     for (t, script) in groups.enumerate() {
         let turn = &turns[t];
         let mut trace = Trace {
@@ -193,9 +234,9 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
                 .collect(),
             ..Trace::default()
         };
-        let file = work.path().join("playback.ndjson");
+        let work = tempfile::tempdir().unwrap();
         fs::write(
-            &file,
+            work.path().join("playback.ndjson"),
             script
                 .iter()
                 .map(Value::to_string)
@@ -205,7 +246,6 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
         .unwrap();
         let mut child = Command::new("python3")
             .args(["-I", "-S", "-c", CLI])
-            .arg(&file)
             .args(adapter.args())
             .current_dir(work.path())
             .env_clear()
@@ -217,10 +257,15 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
         let mut stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let start = adapter.begin(turn["prompt"].as_str().unwrap());
-        trace.append(runtime, &raw, start, &mut adapter);
+        trace.append(runtime, transcript, start, adapter);
         let mut stop = VecDeque::new();
         let mut exited = false;
         for (index, row) in script.iter().enumerate() {
+            // Recorded stdout may already be in flight when an action fires.
+            // Synthetic exchanges have a strict request/response boundary.
+            if transcript.is_empty() && row["dir"] != "out" {
+                assert!(trace.writes.is_empty(), "{name} early write before {index}");
+            }
             let effects = match row["dir"].as_str().unwrap() {
                 "in" => {
                     let mut line = String::new();
@@ -231,15 +276,11 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
                     adapter.line(&line)
                 }
                 "out" => {
-                    let mut frame = trace
+                    let frame = trace
                         .writes
                         .pop_front()
                         .unwrap_or_else(|| panic!("{name} missing write {index}"));
-                    let mut expected = row["frame"].clone();
                     writeln!(stdin.as_mut().unwrap(), "{frame}").unwrap();
-                    normalize_input(runtime, &mut frame);
-                    normalize_input(runtime, &mut expected);
-                    compare(&format!("{name} turn {t} write {index}"), &frame, &expected);
                     vec![]
                 }
                 "close" => {
@@ -278,33 +319,49 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
                         Some(code.rem_euclid(256)),
                         "{name} fake process exit"
                     );
+                    assert!(stdout.fill_buf().unwrap().is_empty(), "extra provider data");
+                    assert!(stderr == row["stderr"].as_str().unwrap_or_default());
                     exited = true;
                     adapter.exit(code, &stderr)
                 }
                 _ => panic!("unexpected replay boundary"),
             };
-            trace.append(runtime, &raw, effects, &mut adapter);
+            trace.append(runtime, transcript, effects, adapter);
         }
         assert!(
             exited && trace.actions.is_empty() && trace.writes.is_empty() && stop.is_empty(),
             "{name} unfinished replay"
         );
         assert!(!adapter.active(), "{name} did not terminate");
+        let received = read(&work.path().join("received.ndjson"));
+        let mut lines = received.lines();
+        for (index, row) in script.iter().enumerate().filter(|(_, r)| r["dir"] == "out") {
+            let actual = decode(lines.next().expect("missing fake stdin frame"));
+            check_write(
+                runtime,
+                !transcript.is_empty(),
+                &format!("{name} turn {t} write {index}"),
+                &actual,
+                row["frame"].clone(),
+                &mut ids,
+            );
+        }
+        assert!(lines.next().is_none(), "extra fake stdin frame");
         got.push(trace.events);
     }
     assert_eq!(got.len(), turns.len());
-    let after: Vec<_> = adapter
-        .shutdown()
-        .into_iter()
-        .filter_map(|e| {
-            if let Effect::Event(v) = e {
-                Some(v)
-            } else {
-                None
+    let mut after = Vec::new();
+    for effect in adapter.shutdown() {
+        match effect {
+            Effect::Event(mut event) => {
+                normalize_event(runtime, transcript, &mut event);
+                after.push(event);
             }
-        })
-        .collect();
-    compare(name, &json!({"turns":got,"after":after}), &output);
+            Effect::Write(_) => panic!("write after process exit"),
+            Effect::Close | Effect::Terminate => {}
+        }
+    }
+    json!({"turns":got,"after":after})
 }
 
 macro_rules! replay {
@@ -329,80 +386,164 @@ replay!(claude_auth, "claude", "auth-expired");
 replay!(codex_auth, "codex", "auth-rejected");
 replay!(codex_limit, "codex", "limit-notice");
 
-fn events(effects: Vec<Effect>) -> Vec<Value> {
-    effects
-        .into_iter()
-        .filter_map(|e| {
-            if let Effect::Event(v) = e {
-                Some(v)
-            } else {
-                None
+#[test]
+fn recorded_corpus_has_no_unlisted_sessions() {
+    let Some(root) = fixtures() else { return };
+    let mut transcripts = 0;
+    let mut snapshots = 0;
+    for provider in ["claude", "codex", "antigravity", "pi"] {
+        let dir = root.join(provider);
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                assert!(path.with_extension("expected.json").is_file());
+                snapshots += 1;
             }
-        })
-        .collect()
+        }
+        if dir.join("replay").is_dir() {
+            for entry in fs::read_dir(dir.join("replay")).unwrap() {
+                let case = entry.unwrap().path();
+                if case.is_dir() {
+                    assert!(case.join("transcript.ndjson").is_file());
+                    transcripts += 1;
+                }
+            }
+        }
+    }
+    // The named tests open each member. Additions also require a named test.
+    assert_eq!((transcripts, snapshots), (10, 14));
+}
+
+// Legacy JSONL files specify stdout and events only. Supply independent
+// synthetic request/reply expectations around them, without recording data
+// from the adapter under test.
+fn snapshot_open(runtime: &str, case: &str) -> Vec<Value> {
+    let send = |frame: Value| json!({"dir":"out","frame":frame});
+    let rpc = |id: u64, method: &str, params: Value| {
+        send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+    };
+    let reply = |id: u64, result: Value| json!({"dir":"in","frame":{"jsonrpc":"2.0","id":id,"result":result}});
+    match runtime {
+        "pi" => vec![
+            send(json!({"id":"@REQUEST@","type":"prompt","message":"hello"})),
+            json!({"dir":"in","frame":{
+                "type":"response","command":"prompt","id":"@REQUEST@","success":true
+            }}),
+        ],
+        "antigravity" => vec![
+            rpc(
+                1,
+                "initialize",
+                json!({"protocolVersion":1,
+                    "clientCapabilities":{"terminal":false,"fs":{"readTextFile":false,"writeTextFile":false}},
+                    "clientInfo":{"name":"tico","title":"Tico","version":env!("CARGO_PKG_VERSION")}
+                }),
+            ),
+            reply(1, json!({"agentCapabilities":{}})),
+            rpc(2, "authenticate", json!({"methodId":"oauth-personal"})),
+            reply(2, json!({})),
+            rpc(3, "session/new", json!({"cwd":".","mcpServers":[]})),
+            reply(3, json!({"sessionId":"sid"})),
+            rpc(
+                4,
+                "session/prompt",
+                json!({"sessionId":"sid","prompt":[{"type":"text","text":"hello"}]}),
+            ),
+        ],
+        "claude" => vec![send(json!({
+            "type":"user","uuid":"@MESSAGE@",
+            "message":{"role":"user","content":[{"type":"text","text":"hello"}]}
+        }))],
+        "codex" => {
+            let thread = if case == "quota" { "thr_q" } else { "thr_1" };
+            let policy = json!({"granular":{
+                "mcp_elicitations":true,"request_permissions":false,"rules":false,
+                "sandbox_approval":false,"skill_approval":false
+            }});
+            vec![
+                rpc(
+                    1,
+                    "initialize",
+                    json!({
+                        "clientInfo":{"name":"tico-keeper","title":"Tico keeper","version":"0.1"},
+                        "capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}
+                    }),
+                ),
+                reply(1, json!({})),
+                send(json!({"jsonrpc":"2.0","method":"initialized","params":{}})),
+                rpc(
+                    2,
+                    "thread/start",
+                    json!({
+                        "approvalPolicy":policy,"approvalsReviewer":"user","sandbox":"danger-full-access",
+                        "cwd":".","config":{"features.memories":false,"model_auto_compact_token_limit":250000,
+                        "shell_environment_policy":{"inherit":"core","set":{}}}
+                    }),
+                ),
+                reply(2, json!({"thread":{"id":thread}})),
+                rpc(
+                    3,
+                    "turn/start",
+                    json!({
+                        "threadId":thread,"input":[{"type":"text","text":"hello"}],
+                        "approvalPolicy":policy,"approvalsReviewer":"user","summary":"auto",
+                        "sandboxPolicy":{"type":"dangerFullAccess"}
+                    }),
+                ),
+                reply(3, json!({"turn":{"id":"turn_1"}})),
+            ]
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn snapshot_rows(runtime: &str, case: &str, prefix: &Path) -> Vec<Value> {
+    let mut rows = vec![json!({"dir":"spawn"})];
+    rows.extend(snapshot_open(runtime, case));
+    for row in read(&prefix.with_extension("jsonl")).lines() {
+        let line = row.replace("@ID@", "4").replace("@SID@", "sid");
+        rows.push(json!({"dir":"in","line":line}));
+        if runtime == "antigravity" && case != "junk" {
+            let msg = decode(&line);
+            if msg["method"] == "session/request_permission" {
+                let outcome = match msg["id"].as_u64() {
+                    Some(99) => json!({"outcome":"selected","optionId":"allow"}),
+                    Some(97) => json!({"outcome":"selected","optionId":"once"}),
+                    Some(96) => json!({"outcome":"cancelled"}),
+                    _ => panic!("unknown permission request"),
+                };
+                rows.push(json!({"dir":"out","frame":{
+                    "jsonrpc":"2.0","id":msg["id"],"result":{"outcome":outcome}
+                }}));
+            }
+        }
+    }
+    if runtime == "pi" {
+        rows.push(json!({"dir":"in","frame":{"type":"agent_settled"}}));
+    }
+    if case == "junk" {
+        let stderr = read(&prefix.with_extension("stderr"));
+        rows.push(json!({"dir":"exit","code":1,"stderr":stderr}));
+    } else {
+        rows.push(json!({"dir":"close"}));
+        if runtime != "claude" {
+            rows.push(json!({"dir":"signal","signal":"TERM"}));
+        }
+        rows.push(json!({"dir":"exit","code":0}));
+    }
+    rows
 }
 
 fn snapshot(root: &Path, runtime: &str, case: &str) {
     let prefix = root.join(runtime).join(case);
     let mut expected = decode(&read(&prefix.with_extension("expected.json")));
     let mut adapter = Adapter::new(runtime, json!({})).unwrap();
-    let start = adapter.begin("hello");
-    let mut got = Vec::new();
-    for effect in start {
-        match effect {
-            Effect::Event(event) => got.push(event),
-            // The Pi RPC fake acknowledges the prompt before replaying the
-            // older JSONL. A transcript's session header cannot confirm it.
-            Effect::Write(frame) if runtime == "pi" => {
-                assert!(frame["type"] == "prompt" && frame["message"] == "hello");
-                got.extend(events(adapter.receive(json!({
-                    "type":"response","command":"prompt","id":frame["id"],"success":true
-                }))));
-            }
-            _ => {}
-        }
-    }
-    let mut prompt_id = 0;
-    if runtime == "antigravity" {
-        for (id, result) in [
-            (1, json!({"agentCapabilities":{}})),
-            (2, json!({})),
-            (3, json!({"sessionId":"sid"})),
-        ] {
-            for effect in adapter.receive(json!({"id":id,"result":result})) {
-                if let Effect::Write(f) = effect
-                    && f["method"] == "session/prompt"
-                {
-                    prompt_id = f["id"].as_u64().unwrap();
-                }
-            }
-        }
-        assert!(prompt_id > 0);
-    }
+    let rows = snapshot_rows(runtime, case, &prefix);
+    let input = json!({"turns":[{"prompt":"hello","actions":[]}]});
     let before = chrono::Utc::now().timestamp();
-    for row in read(&prefix.with_extension("jsonl")).lines() {
-        let line = row
-            .replace("@ID@", &prompt_id.to_string())
-            .replace("@SID@", "sid");
-        for effect in adapter.line(&line) {
-            match effect {
-                Effect::Event(v) => got.push(v),
-                Effect::Write(v) if runtime == "antigravity" => match v["id"].as_i64() {
-                    Some(97) => assert!(v["result"]["outcome"]["optionId"] == "once"),
-                    Some(99) => assert!(v["result"]["outcome"]["optionId"] == "allow"),
-                    Some(96) => assert!(v["result"]["outcome"]["outcome"] == "cancelled"),
-                    _ => panic!("unexpected ACP write"),
-                },
-                _ => panic!("unexpected snapshot effect"),
-            }
-        }
-    }
-    if runtime == "pi" {
-        got.extend(events(adapter.receive(json!({"type":"agent_settled"}))));
-    }
-    got.extend(events(adapter.exit(if case == "junk" { 1 } else { 0 }, "")));
-    for value in &mut got {
-        normalize_event(runtime, "", value);
+    let label = format!("{runtime} {case}");
+    let mut got = play(runtime, &label, &mut adapter, &rows, &input, "");
+    for value in got["turns"][0].as_array_mut().unwrap() {
         if runtime == "antigravity" && case == "quota" && value["kind"] == "turn_failed" {
             let stamp = value.as_object_mut().unwrap().remove("resets_at").unwrap();
             let reset = chrono::DateTime::parse_from_rfc3339(stamp.as_str().unwrap())
@@ -427,7 +568,7 @@ fn snapshot(root: &Path, runtime: &str, case: &str) {
             });
         }
     }
-    compare(&format!("{runtime} {case}"), &json!(got), &expected);
+    compare(&label, &got, &json!({"turns":[expected],"after":[]}));
 }
 
 #[test]
@@ -446,6 +587,83 @@ fn legacy_event_snapshots() {
             snapshot(&root, runtime, case);
         }
     }
+}
+
+#[test]
+fn pi_tool_then_limit_preserves_both_tool_boundaries() {
+    let Some(root) = fixtures() else { return };
+    let rows = snapshot_rows("pi", "tool-limit", &root.join("pi_tool_then_limit"));
+    let mut adapter = Adapter::new("pi", json!({})).unwrap();
+    let input = json!({"turns":[{"prompt":"hello","actions":[]}]});
+    let got = play("pi", "tool-limit", &mut adapter, &rows, &input, "");
+    let mut expected = decode(&read(&root.join("pi/error.expected.json")));
+    let events = expected.as_array_mut().unwrap();
+    for (index, phase) in ["tool_execution_start", "tool_execution_end"]
+        .into_iter()
+        .enumerate()
+    {
+        events.insert(
+            index + 2,
+            json!({"kind":"tool","name":"bash","tool":"bash","phase":phase}),
+        );
+    }
+    compare("tool-limit", &got, &json!({"turns":[expected],"after":[]}));
+}
+
+#[test]
+fn failed_tools_keep_success_and_failure_order() {
+    let Some(root) = fixtures() else { return };
+    for runtime in ["claude", "codex"] {
+        let prefix = root.join(runtime).join("failed-tools/stream");
+        let rows = snapshot_rows(runtime, "failed-tools", &prefix);
+        let mut adapter = Adapter::new(runtime, json!({})).unwrap();
+        let input = json!({"turns":[{"prompt":"hello","actions":[]}]});
+        let got = play(runtime, "failed-tools", &mut adapter, &rows, &input, "");
+        let tools: Vec<_> = got["turns"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 6);
+        for (pair, status) in tools.chunks_exact(2).zip(["completed", "failed", "failed"]) {
+            assert!(pair[0]["item_id"].is_string());
+            assert!(pair[0]["item_id"] == pair[1]["item_id"]);
+            assert!(pair[0]["status"] == "started" && pair[1]["status"] == status);
+            for event in pair {
+                assert!(event.get("command").is_none() && event.get("output").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "turn.params.cwd differs")]
+fn codex_turn_cwd_is_not_a_thread_setting() {
+    check_write(
+        "codex",
+        true,
+        "turn",
+        &json!({"method":"turn/start","params":{"cwd":"different"}}),
+        json!({"method":"turn/start","params":{"cwd":"original"}}),
+        &mut HashSet::new(),
+    );
+}
+
+#[test]
+#[should_panic(expected = "permission has mismatched field extra")]
+fn permission_reply_cannot_add_fields() {
+    let expected = json!({"jsonrpc":"2.0","id":96,"result":{"outcome":{"outcome":"cancelled"}}});
+    let mut got = expected.clone();
+    got["extra"] = json!(true);
+    check_write(
+        "antigravity",
+        false,
+        "permission",
+        &got,
+        expected,
+        &mut HashSet::new(),
+    );
 }
 
 #[test]

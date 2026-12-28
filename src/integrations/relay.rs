@@ -2,19 +2,29 @@ use super::{Integrations, browser::Browser};
 use crate::hub::segment;
 use anyhow::{Result, bail, ensure};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, OriginalUri, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::timeout;
 use uuid::Uuid;
+
+const CALLS: usize = 8;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(65);
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -40,7 +50,6 @@ struct Turn {
     display: Option<u16>,
     page: Browser,
     voice: Arc<Notify>,
-    concurrency: Semaphore,
 }
 
 #[derive(Default)]
@@ -113,7 +122,7 @@ impl Integrations {
         {
             return Ok(lease);
         }
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}", listener.local_addr()?);
         if let Some(tools) = config["tools"].as_array() {
             let declarations: Vec<_> = tools
@@ -197,39 +206,72 @@ impl Integrations {
             display,
             page: Browser::default(),
             voice: wake,
-            concurrency: Semaphore::new(8),
         });
         lease.turn = Some(turn.clone());
         let app = Router::new()
             .route("/{*path}", post(handle))
             .layer(DefaultBodyLimit::max(1_000_000))
             .with_state(turn);
-        lease.server = Some(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        }));
+        lease.server = Some(tokio::spawn(serve(listener, app)));
         Ok(lease)
     }
 }
 
-async fn handle(
-    State(turn): State<Arc<Turn>>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+// Own every connection task. Dropping the listener alone leaves accepted
+// sockets alive, including ones blocked writing a response to a slow reader.
+async fn serve(listener: TcpListener, app: Router) {
+    let slots = Arc::new(Semaphore::new(CALLS));
+    let busy = Router::new().fallback(|| async { StatusCode::TOO_MANY_REQUESTS });
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept(), if connections.len() < CALLS * 2 => {
+                let Ok((socket, _)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let slot = slots.clone().try_acquire_owned().ok();
+                let router = if slot.is_some() { &app } else { &busy };
+                let service = TowerToHyperService::new(router.clone());
+                connections.spawn(async move {
+                    // One call per socket. Its slot covers header and body reads,
+                    // grant negotiation and every write, including the final flush.
+                    let connection = http1::Builder::new()
+                        .keep_alive(false)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(REQUEST_TIMEOUT)
+                        .serve_connection(TokioIo::new(socket), service);
+                    let _ = timeout(CONNECTION_TIMEOUT, connection).await;
+                    drop(slot);
+                });
+            }
+        }
+    }
+}
+
+async fn handle(State(turn): State<Arc<Turn>>, request: Request) -> Response {
+    let headers = request.headers();
     if turn.stopped.load(Ordering::Acquire)
         || headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(turn.bearer.as_str())
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(_permit) = turn.concurrency.try_acquire() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    };
+    let uri = request.uri().clone();
     let path = uri.path();
     if uri.query().is_some()
         && !(uri.query() == Some("beta=true") && path.starts_with("/v1/messages"))
     {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let body = match timeout(REQUEST_TIMEOUT, Json::<Value>::from_request(request, &())).await {
+        Ok(Ok(Json(body))) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    if turn.stopped.load(Ordering::Acquire) {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     match turn.route(path, body, uri.query().is_some()).await {
         Ok(response) if !turn.stopped.load(Ordering::Acquire) => response,
@@ -342,7 +384,7 @@ impl Turn {
         if beta {
             request = request.query(&[("beta", "true")]);
         }
-        let response = request.timeout(Duration::from_secs(30)).send().await?;
+        let response = request.timeout(STREAM_TIMEOUT).send().await?;
         ensure!(!response.status().is_redirection(), "redirect refused");
         let mut builder = Response::builder().status(response.status());
         if let Some(content_type) = response.headers().get("content-type") {

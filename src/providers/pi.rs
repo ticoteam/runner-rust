@@ -319,14 +319,14 @@ impl Adapter {
                         self.turn.error = Some(error);
                     }
                 }
-                if body["role"] == "assistant" {
-                    self.turn.context = body["usage"]["totalTokens"]
-                        .as_u64()
-                        .or_else(|| body["usage"]["total_tokens"].as_u64());
-                }
                 if body["role"] == "assistant" && body["usage"].is_object() && !partial {
                     let fields = usage_fields(&body["usage"], true);
                     if !failed || !gateway || fields["total"] != 0 {
+                        // Pi's reported total may omit cached input. The last
+                        // priced request determines the current context size.
+                        let usage = &fields["usage"];
+                        self.turn.context =
+                            Some(count(&usage["input"]).saturating_add(count(&usage["output"])));
                         self.emit("tokens", fields);
                     }
                 }
@@ -366,6 +366,9 @@ impl Adapter {
             "compaction_end" if self.turn.pi.manual && msg["reason"] == "manual" => {
                 let err = string(&msg["errorMessage"]);
                 if msg["result"].is_object() || err.contains("Already compacted") {
+                    let size = count(&msg["result"]["estimatedTokensAfter"]);
+                    self.turn.context = (size > 0).then_some(size);
+                    self.turn.compacted = true;
                     self.pi_confirm();
                     if msg["result"]["usage"].is_object() {
                         self.emit("tokens", usage_fields(&msg["result"]["usage"], true));
@@ -406,6 +409,52 @@ impl Adapter {
         } else {
             self.answer();
             self.finish(json!({"status":"completed"}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_uses_last_request_with_cache_and_survives_unpriced_messages() {
+        let mut adapter = Adapter::new("pi", json!({})).unwrap();
+        adapter.begin("test");
+        for (usage, size) in [
+            (json!({"input":25,"output":2}), 27),
+            (
+                json!({"input":1,"cacheWrite":4,"cacheRead":10,"output":3,"totalTokens":4}),
+                18,
+            ),
+        ] {
+            adapter.receive(json!({"type":"message_end","message":{
+                "role":"assistant","usage":usage
+            }}));
+            assert_eq!(adapter.prompt_context(), (size, false));
+        }
+        adapter.receive(json!({"type":"message_end","message":{"role":"assistant"}}));
+        adapter.receive(json!({"type":"agent_settled"}));
+        assert_eq!(adapter.prompt_context(), (18, false));
+    }
+
+    #[test]
+    fn manual_compaction_keeps_the_new_estimate_without_steering() {
+        for (response, context) in [
+            (json!({"result":{"estimatedTokensAfter":42}}), (42, true)),
+            (json!({"errorMessage":"Already compacted"}), (0, true)),
+            (json!({"aborted":true}), (0, false)),
+        ] {
+            let mut adapter = Adapter::new("pi", json!({})).unwrap();
+            adapter.begin("/compact");
+            adapter.refresh_after_compaction("standing instructions".into());
+            let mut event = response;
+            event["type"] = json!("compaction_end");
+            event["reason"] = json!("manual");
+            let effects = adapter.receive(event);
+            assert!(effects.iter().all(|e| matches!(e, Effect::Event(_))));
+            assert_eq!(adapter.prompt_context(), context);
+            assert!(!adapter.active());
         }
     }
 }

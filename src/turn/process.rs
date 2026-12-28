@@ -188,8 +188,13 @@ impl Drop for Stderr {
 pub(super) fn pipes(child: &mut Child, runtime: &str) -> Result<(Output, Stderr)> {
     let stdout = child.stdout.take().context("missing provider stdout")?;
     let stderr = child.stderr.take().context("missing provider stderr")?;
-    let lines = BufReader::new(Bounded::new(stdout, FRAME)).lines();
-    Ok((SessionOutput::new(lines, runtime), Stderr::drain(stderr)))
+    let reader = BufReader::new(Bounded::new(stdout, FRAME));
+    let output = if runtime == "pi" {
+        SessionOutput::pi(reader)
+    } else {
+        SessionOutput::new(reader.lines(), runtime)
+    };
+    Ok((output, Stderr::drain(stderr)))
 }
 
 impl Worker {
@@ -210,7 +215,7 @@ impl Worker {
             }
             line = self.output.next_line() => line,
         };
-        // EOF, malformed UTF-8 and oversized records all end this channel.
+        // EOF and oversized records end this channel. Pi tolerates non-UTF8 records.
         Ok(record
             .ok()
             .flatten()

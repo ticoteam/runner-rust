@@ -23,7 +23,7 @@ An assignment can opt in through its config. Empty config starts no listener.
 }
 ```
 
-The supervisor must also enable the screen. The child sees a temporary loopback address in `SYNTHETIC_RELAY_URL` and an opaque per-turn value in `SYNTHETIC_RELAY_TOKEN`. Use a fake CLI that posts JSON with this value as bearer authorization. Requests are limited to 1 MB, with eight concurrent dispatches. Dropping the lease stops the listener, disables later requests on an existing connection, frees the display and unregisters the call. An already streaming response can finish. Processes retained between turns require explicit handling to refresh their synthetic environment.
+The supervisor must also enable the screen. The child sees a temporary loopback address in `SYNTHETIC_RELAY_URL` and an opaque per-turn value in `SYNTHETIC_RELAY_TOKEN`. Use a fake CLI that posts JSON with this value as bearer authorization. Requests are limited to 1 MB, with eight concurrent dispatches. Dropping the lease stops the listener, disables later requests on an existing connection, frees the display and unregisters the call. The [relay lifetime checks](relay_lifecycle.md) cover cancelling streams and grants when a lease ends. Processes retained between turns require explicit handling to refresh their synthetic environment.
 
 | Reference area | Exercised contract | Test in `tests/integrations.rs` | Remaining difference |
 | --- | --- | --- | --- |

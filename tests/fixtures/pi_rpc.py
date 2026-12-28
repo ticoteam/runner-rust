@@ -1,4 +1,4 @@
-"""Isolated Pi protocol fixture. No provider, shell, persistence or network access."""
+"""Isolated Pi protocol fixture. Only the history test persists a synthetic turn count."""
 import json
 import os
 import sys
@@ -6,6 +6,27 @@ import sys
 
 def send(**row):
     print(json.dumps(row), flush=True)
+
+
+def advance_history(thread):
+    # Never write a prompt. A new interpreter can only recover this counter
+    # from a previous fixture in the same home and with the same thread.
+    import tempfile
+    import uuid
+
+    name = "pi-" + str(uuid.UUID(thread)) + ".json"
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        previous = 0
+    else:
+        with os.fdopen(fd) as source:
+            previous = json.loads(source.read(128))["turns"]
+            assert type(previous) is int and 0 < previous < 10000
+    with tempfile.NamedTemporaryFile(mode="w", dir=".", delete=False) as dest:
+        json.dump({"turns": previous + 1}, dest)
+    os.replace(dest.name, name)
+    return f"Synthetic turn {previous + 1}"
 
 
 def main():
@@ -23,8 +44,16 @@ def main():
     for line in sys.stdin:
         frame = json.loads(line)
         op = frame["type"]
-        if op == "abort":
+        if op == "clear_queue":
+            send(type="response", command=op, id=frame.get("id"), success=True)
+            continue
+        if op == "compact":
+            assert not held
             send(type="response", command=op, id=frame["id"], success=True)
+            send(type="compaction_end", reason="manual", result={})
+            continue
+        if op == "abort":
+            send(type="response", command=op, id=frame.get("id"), success=True)
             send(type="agent_end")
             send(type="agent_settled")
             held = False
@@ -40,8 +69,13 @@ def main():
         if held:
             send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "Synthetic "})
             continue
+        answer = "Synthetic reply"
+        if "fixture-history-count" in frame["message"]:
+            # A valid-looking message containing invalid UTF-8 must be discarded.
+            sys.stdout.buffer.write(b'{"type":"agent_settled","reason":"\xff"}\n')
+            answer = advance_history(args[11])
         send(type="message_end", message={"role": "assistant", "stopReason": "stop",
-                                          "content": [{"type": "text", "text": "Synthetic reply"}]})
+                                          "content": [{"type": "text", "text": answer}]})
         send(type="agent_end")
         send(type="agent_settled")
 

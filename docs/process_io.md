@@ -10,7 +10,7 @@ The [worker](../src/turn.rs) still launches only the synthetic executable or the
 
 ## Evidence to collect
 
-Run the trusted GitHub-hosted Verify workflow. The unit tests are selected by `cargo test --locked --lib turn::process::tests`. The binary exercise is selected by `cargo test --locked --test process_io`. Each outcome is pending hosted verification.
+Run the trusted GitHub-hosted Verify workflow. The unit tests are selected by `cargo test --locked --lib turn::process::tests`. The binary exercise is selected by `cargo test --locked --test process_io`. These five checks passed in [x64 verification](https://github.com/ticoteam/runner-rust/actions/runs/52306459589) at 1d49b24.
 
 | Test | Required observation |
 | --- | --- |
@@ -22,6 +22,6 @@ Run the trusted GitHub-hosted Verify workflow. The unit tests are selected by `c
 
 ## Remaining gaps
 
-The label scheme suppresses arbitrary diagnostic detail. It does not implement the reference's selective redaction with credentials lent across attempts. Late pipe data can cross a reuse boundary. The reset covers bytes already consumed. A successful fast turn can finish before a sample. Setup, compaction, resident voice and parked reads share the frame limit and stderr drain, with their own termination paths and no periodic diagnostic events. Pi uses the common UTF-8 reader here. The [pinned Pi reader](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/pi.rs#L1248-L1263) can discard individual malformed byte records. The current adapter reports a signal as exit code -1. Process groups, a real descendant inheriting stdout, forcible cleanup after a failed kill, production providers and the closed-stdout fixture outside Unix remain unproved.
+The label scheme suppresses arbitrary diagnostic detail. It does not implement the reference's selective redaction with credentials lent across attempts. Late pipe data can cross a reuse boundary. The reset covers bytes already consumed. A successful fast turn can finish before a sample. Setup, compaction, resident voice and parked reads share the frame limit and stderr drain, with their own termination paths and no periodic diagnostic events. The follow-up gives Pi a bounded byte reader. Its [restart test](../tests/runner.rs) injects an invalid UTF-8 settlement record before the real response. The [pinned Pi reader](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/hosts/pi.rs#L1248-L1263) can discard individual malformed byte records. The current adapter reports a signal as exit code -1. Process groups, a real descendant inheriting stdout, forcible cleanup after a failed kill, production providers and the closed-stdout fixture outside Unix remain unproved.
 
 One contributor worked on this slice on 2026-12-28 UTC. Reference inspection was underway by 13:29:44. The binary test and the split between cancellable reading and finalization were written by 13:33:39. The exact start, model usage, cache split, cost and first hosted result are unknown. No local build, test, formatting or lint ran for this slice.

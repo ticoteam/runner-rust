@@ -12,6 +12,8 @@ base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 libc = "0.2"
 regex = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }

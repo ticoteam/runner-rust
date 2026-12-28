@@ -1125,3 +1125,51 @@ async fn profile_queue_updates_the_first_heartbeat_and_fences_the_claim() -> Res
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn independent_pi_recovers_its_own_state_across_restarts_and_honors_clear() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    config.integrations = json!({"python_pi_fixture":true});
+    config.save()?;
+    for (id, fence, expected) in [
+        ("first", 0, 1),
+        ("return", 0, 2),
+        ("clear", 1, 1),
+        ("after", 1, 2),
+    ] {
+        let mut job = attempt(id, "pi", "ok");
+        job["message"]["body"] = json!("fixture-history-count");
+        job["lane"] = json!("shared");
+        job["session_fence"] = json!(fence);
+        if id == "return" {
+            job["config"]["compact_first"] = json!(true);
+        }
+        f.hub.lock().unwrap().queue.push_back(job);
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        let result = &hub.saved[&format!("complete:{id}")];
+        assert_eq!(result["outcome"], "completed");
+        assert_eq!(result["text"], format!("Synthetic turn {expected}"));
+        assert_eq!(result["timings"]["warm"], false);
+        assert_eq!(
+            result["session"]["kind"],
+            if expected == 1 { "new" } else { "resumed" }
+        );
+        if id == "return" {
+            assert_eq!(result["session"]["why"], "compacted");
+        }
+    }
+    let hub = f.hub.lock().unwrap();
+    let threads: Vec<_> = hub
+        .start_bodies
+        .iter()
+        .map(|v| v["thread_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(threads.len(), 4);
+    assert_eq!(threads[0], threads[1]);
+    assert_ne!(threads[1], threads[2]);
+    assert_eq!(threads[2], threads[3]);
+    Ok(())
+}
