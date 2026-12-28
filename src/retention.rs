@@ -66,6 +66,15 @@ mod unix {
         file: File,
     }
 
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            // A concurrently spawned child can hold the same open file
+            // description until exec. Release at the end of inspection,
+            // even if another descriptor extends the file's lifetime.
+            let _ = self.file.unlock();
+        }
+    }
+
     impl Witness {
         fn open(dir: &File, name: String) -> Result<Self> {
             let file = child(dir, &name, libc::O_RDONLY)?;
@@ -230,6 +239,23 @@ mod unix {
         use std::{fs, os::unix::fs::symlink};
 
         #[test]
+        fn inspection_releases_the_lock_while_a_duplicate_descriptor_survives() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let dir = File::open(temp.path())?;
+            fs::write(temp.path().join("record"), "")?;
+            let witness = Witness::open(&dir, "record".into())?;
+            let duplicate = witness.file.try_clone()?;
+            assert!(Witness::open(&dir, "record".into()).is_err());
+            drop(witness);
+            let next = Witness::open(&dir, "record".into())?;
+            drop(duplicate);
+            assert!(Witness::open(&dir, "record".into()).is_err());
+            drop(next);
+            Witness::open(&dir, "record".into())?;
+            Ok(())
+        }
+
+        #[test]
         fn inspection_preserves_unacknowledged_torn_and_unknown_records() -> Result<()> {
             let temp = tempfile::tempdir()?;
             let store = Store(temp.path().canonicalize()?.join("runner-state"));
@@ -253,7 +279,7 @@ mod unix {
                 assert_eq!(fs::read_to_string(&journal)?, content);
             }
             fs::write(&journal, "")?;
-            assert!(dirs.inspect("item".into()).is_ok());
+            dirs.inspect("item".into())?;
             symlink("missing", store.pending("item")?)?;
             assert!(dirs.inspect("item".into()).is_err());
             let outside = temp.path().join("outside");

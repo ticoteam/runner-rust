@@ -1,1 +1,1 @@
-Exercise provider handshake and validity against pinned contracts, checkout placement and account refresh.
+Check explicit unlock while a duplicate descriptor remains open.
