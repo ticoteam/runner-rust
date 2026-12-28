@@ -13,6 +13,7 @@ mod pi;
 mod routing;
 mod tools;
 
+pub(crate) use claude::ClaudeStderr;
 pub(crate) use codex::CodexPlan;
 pub use failure::{failure, is_limit};
 pub use models::listed_models;
@@ -453,7 +454,9 @@ impl Adapter {
                 self.turn.steering.insert(self.next, message.to_owned());
             }
             Runtime::Claude => self.claude_input(text, true),
-            Runtime::Antigravity if self.connected && self.acp_steers => self.acp_prompt(text),
+            Runtime::Antigravity if self.connected && self.acp_steers && !self.acp_holding() => {
+                self.acp_prompt(text)
+            }
             Runtime::Pi => self.pi_steer_message(message, text),
             _ => {}
         }
@@ -478,6 +481,9 @@ impl Adapter {
             }
             Runtime::Antigravity if self.connected => {
                 self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.thread}}));
+                if self.acp_holding() {
+                    self.acp_finish_hold(true);
+                }
             }
             Runtime::Pi => self.pi_interrupt(),
             _ => return self.shutdown(),
@@ -498,12 +504,28 @@ impl Adapter {
     }
 
     pub fn exit(&mut self, code: i32, stderr: &str) -> Vec<Effect> {
+        let mut evidence = ClaudeStderr::default();
+        if self.runtime == Runtime::Claude {
+            evidence.push(stderr.as_bytes());
+        }
+        self.exit_with_evidence(code, stderr, evidence)
+    }
+
+    pub(crate) fn exit_with_evidence(
+        &mut self,
+        code: i32,
+        stderr: &str,
+        evidence: ClaudeStderr,
+    ) -> Vec<Effect> {
         self.connected = false;
         self.pending.clear();
         self.next = 0;
         if self.active() {
+            if self.acp_holding() {
+                self.acp_emit_spend();
+            }
             if self.runtime == Runtime::Claude {
-                self.claude_exit();
+                self.claude_exit(code, evidence);
             }
             if self.active() && self.turn.interrupt.is_some() {
                 self.finish(json!({"status":"interrupted"}));

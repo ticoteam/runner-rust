@@ -21,6 +21,30 @@ use snapshot::Snapshot;
 const CAP: usize = 30;
 const GB: u64 = 1024 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(super) struct NoUpstream;
+
+impl std::fmt::Display for NoUpstream {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("the checkout has no upstream to share between tasks")
+    }
+}
+
+// Only main can have tracking configured in a sealed base. A deleted or
+// never-fetched tracking ref differs from an unreadable Git repository.
+pub(super) async fn upstream(repo: &Repository) -> Result<Option<String>> {
+    if !repo.on_main().await? {
+        return Ok(None);
+    }
+    let tracking = "refs/remotes/origin/main";
+    let tip = repo.resolve(tracking).await?;
+    ensure!(
+        tip.is_some() || !inside(&repo.base.join(".git"), tracking)?.try_exists()?,
+        "cannot read the session upstream"
+    );
+    Ok(tip)
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Parking {
     data: Snapshot,
@@ -174,11 +198,7 @@ pub(super) async fn open(
             tree.restore_session().await?;
         }
         "queued" | "removed" => {
-            let target = tree
-                .repo
-                .resolve("refs/remotes/origin/main")
-                .await?
-                .context("missing session upstream")?;
+            let target = upstream(&tree.repo).await?.context(NoUpstream)?;
             ensure!(
                 tree.repo.resolve(&tree.session_branch()).await?.is_none(),
                 "unowned session branch"

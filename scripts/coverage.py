@@ -1762,6 +1762,125 @@ relate("hosts/codex", retry_tests, "only_terminal_refusals_suspend_the_matching_
 supplement("hosts/codex", retry_tests, "managed_expiry_interrupts_only_the_stalled_turn_and_persists_a_refusal",
            "a_401_from_workspace_routing_is_a_refused_sign_in")
 
+relate("execute/tests", "tests/runner",
+       "codex_reuses_threads_across_model_changes_but_never_resends_after_admission",
+       "a_codex_threads_next_message_goes_on_in_its_kept_app_server_until_it_idles_out",
+       "a_codex_turn_with_another_model_starts_its_own_app_server",
+       "a_codex_turn_whose_kept_app_server_died_between_turns_resumes_cold_and_sends_its_message_once",
+       "a_kept_app_server_that_dies_after_the_turn_started_is_that_turns_crash_and_nothing_is_sent_again")
+relate("execute/tests", "tests/runner",
+       "codex_reads_the_terminal_frame_before_treating_eof_as_failure",
+       "an_app_server_that_exits_right_after_its_turn_completed_finishes_the_turn")
+
+relate("hosts/antigravity", "tests/agy_silence", "only_progress_and_requests_refresh_the_prompt",
+       "a_prompt_agy_goes_silent_on_fails_and_its_process_goes")
+supplement("hosts/antigravity", "src/providers/acp/watch", "only_the_first_write_excludes_the_admission_wait",
+       "a_prompt_agy_goes_silent_on_fails_and_its_process_goes")
+supplement("hosts/antigravity", "tests/agy_silence", "managed_silent_worker_fails_once_after_streaming",
+       "a_prompt_agy_goes_silent_on_fails_and_its_process_goes")
+relate("hosts/antigravity", "tests/agy_silence", "all_open_calls_must_end_before_the_clock_restarts",
+       "a_tool_running_longer_than_the_silence_wait_holds_the_prompt_open")
+relate("hosts/antigravity", "tests/agy_silence", "child_launch_survives_completion_but_failure_rearms_the_clock",
+       "a_child_agent_working_on_after_its_launch_holds_the_prompt_open")
+relate("hosts/antigravity", "tests/agy_silence", "child_launch_survives_completion_but_failure_rearms_the_clock",
+       "a_child_launch_that_failed_leaves_a_silent_prompt_watched")
+relate("hosts/antigravity", "tests/agy_silence", "only_provider_launches_suspend_silence",
+       "child_agents_are_agys_own_subagent_and_swarm_launches_only")
+supplement("hosts/antigravity", "tests/agy_silence", "quota_and_cancellation_take_precedence",
+       "a_broken_signature_agy_logs_before_going_silent_still_lets_the_conversation_go")
+relate("hosts/antigravity", "tests/agy_silence", "child_work_ends_on_a_direct_report_or_system_idle_notice",
+       "a_child_agy_reports_idle_without_send_message_is_no_longer_at_work")
+supplement("hosts/antigravity", "tests/agy_silence", "unproven_or_dead_children_do_not_hold_an_answer",
+       "a_child_agy_reports_idle_without_send_message_is_no_longer_at_work")
+relate("hosts/antigravity", "tests/agy_silence", "child_work_ends_on_a_direct_report_or_system_idle_notice",
+       "a_child_agent_still_at_work_holds_the_turn_until_it_reports")
+supplement("hosts/antigravity", "tests/agy_silence", "unproven_or_dead_children_do_not_hold_an_answer",
+       "a_child_agent_still_at_work_holds_the_turn_until_it_reports")
+relate("hosts/antigravity", "tests/agy_silence", "roster_decides_even_with_board_traffic_or_an_unreadable_inbox",
+       "a_swarm_worker_is_at_work_by_the_live_roster_not_by_its_board_notices")
+relate("hosts/antigravity", "tests/agy_silence", "roster_decides_even_with_board_traffic_or_an_unreadable_inbox",
+       "a_swarm_worker_is_at_work_when_the_roots_inbox_is_full_or_unreadable")
+relate("hosts/antigravity", "tests/agy_silence", "command_end_allows_a_reply_then_usage_or_quiet_settles_it",
+       "a_command_agy_left_running_holds_the_turn_until_its_reply")
+supplement("hosts/antigravity", "tests/agy_silence", "hold_keeps_answer_usage_even_when_the_worker_exits",
+       "a_command_agy_left_running_holds_the_turn_until_its_reply")
+relate("hosts/antigravity", "tests/agy_silence", "command_end_allows_a_reply_then_usage_or_quiet_settles_it",
+       "a_command_ending_with_no_reply_ends_the_turn_after_the_settle_time")
+supplement("hosts/antigravity", "tests/agy_silence", "hold_keeps_answer_usage_even_when_the_worker_exits",
+       "a_command_ending_with_no_reply_ends_the_turn_after_the_settle_time")
+relate("hosts/antigravity", "tests/agy_silence", "only_this_turn_waits_for_the_command_or_schedule",
+       "a_schedule_agy_set_holds_the_turn_past_a_commands_quiet_time")
+relate("hosts/antigravity", "tests/agy_silence", "only_this_turn_waits_for_the_command_or_schedule",
+       "a_command_left_by_an_earlier_turn_does_not_hold_the_next")
+relate("hosts/antigravity", "tests/agy_silence", "only_this_turn_waits_for_the_command_or_schedule",
+       "a_stop_while_the_turn_waits_on_a_command_ends_it_and_cancels_in_agy")
+relate("hosts/antigravity", "tests/agy_silence", "only_this_turn_waits_for_the_command_or_schedule",
+       "a_command_that_never_reports_back_ends_the_turn_and_pins_its_process")
+relate("gittests", "tests/checkout_repair", "healed_tip_restores_instructions_without_overwriting_ignored_work",
+       "a_checkout_that_lost_its_agent_file_fast_forwards_to_github_when_github_has_it_again")
+relate("gittests", "tests/checkout_repair", "healed_tip_restores_instructions_without_overwriting_ignored_work",
+       "healing_never_overwrites_an_ignored_local_file_that_github_now_tracks")
+relate("gittests", "tests/checkout_repair", "replacement_keeps_the_local_commit_index_and_working_files",
+       "a_checkout_with_an_unpushed_commit_is_left_alone_and_still_reports_the_problem")
+relate("gittests", "tests/checkout_repair", "replacement_keeps_the_local_commit_index_and_working_files",
+       "a_checkout_that_cannot_fast_forward_is_cloned_again_and_the_old_copy_kept")
+relate("gittests", "tests/checkout_repair", "absent_source_instructions_do_not_move_or_advance_the_base",
+       "a_checkout_is_not_replaced_when_githubs_copy_has_no_instructions_either")
+relate("gittests", "tests/checkout_repair", "absolute_and_relative_task_links_hold_the_base_until_the_tree_is_gone",
+       "a_checkout_with_a_live_task_worktree_is_not_replaced")
+relate("gittests", "tests/checkout_repair", "absolute_and_relative_task_links_hold_the_base_until_the_tree_is_gone",
+       "a_relative_task_worktree_also_keeps_the_checkout_in_place")
+relate("gittests", "tests/checkout_repair", "existing_session_survives_while_a_new_task_gets_no_upstream_before_leftovers",
+       "an_existing_task_worktree_survives_a_base_checkout_without_an_upstream")
+relate("gittests", "tests/checkout_repair", "existing_session_survives_while_a_new_task_gets_no_upstream_before_leftovers",
+       "a_task_without_an_upstream_reports_that_before_a_leftover_path")
+relate("gittests", "tests/checkout_repair", "existing_session_survives_while_a_new_task_gets_no_upstream_before_leftovers",
+       "an_upstream_the_bot_set_but_never_fetched_is_no_upstream_not_an_unreadable_one")
+relate("gittests", "src/jobs/worktrees/turn", "private_placement_recovers_instructions_and_excludes_maintenance",
+       "a_checkout_held_by_a_turn_is_not_healed_until_the_turn_lets_go")
+relate("hosts/claude", "tests/claude_errors", "update_advice_keeps_the_refusal_and_structured_validation_wins",
+       "a_model_the_installed_claude_code_cannot_run_asks_for_an_update")
+relate("hosts/claude", "tests/claude_errors", "update_advice_keeps_the_refusal_and_structured_validation_wins",
+       "a_turn_refused_for_an_old_claude_code_fails_saying_update_claude_code")
+relate("hosts/failure", "tests/claude_errors", "update_advice_keeps_the_refusal_and_structured_validation_wins",
+       "an_unsupported_claude_version_is_not_retried")
+relate("hosts/claude", "tests/claude_errors", "newer_local_version_points_to_a_proxy_and_wrappers_do_not_count",
+       "only_claude_codes_own_version_line_counts")
+supplement("hosts/claude", "tests/claude_errors", "newer_local_version_points_to_a_proxy_and_wrappers_do_not_count",
+       "a_model_the_installed_claude_code_cannot_run_asks_for_an_update")
+relate("hosts/claude", "tests/claude_errors", "early_errors_take_precedence_over_result_then_fall_back_to_subtype",
+       "a_zero_turn_error_before_the_prompt_is_still_the_turns_outcome")
+relate("hosts/failure", "tests/claude_errors", "early_errors_take_precedence_over_result_then_fall_back_to_subtype",
+       "with_no_field_the_words_decide_as_before")
+relate("hosts/claude", "tests/claude_errors", "process_exits_publish_only_a_reason_and_a_signed_code",
+       "a_crashed_turn_keeps_stderr_out_of_failure_events")
+relate("hosts/claude", "tests/claude_errors", "root_and_reaper_failures_never_copy_paths_or_other_lines",
+       "claudes_refusal_to_run_as_root_is_the_turns_plain_reason")
+relate("hosts/claude", "tests/claude_errors", "root_and_reaper_failures_never_copy_paths_or_other_lines",
+       "reaper_disk_quota_error_is_a_local_process_failure")
+relate("hosts/claude", "tests/claude_errors", "authentication_marker_is_local_to_the_main_turn_and_yields_to_413",
+       "an_authentication_failed_turn_is_a_sign_in_to_renew_not_a_retry")
+relate("hosts/failure", "tests/claude_errors", "authentication_marker_is_local_to_the_main_turn_and_yields_to_413",
+       "a_failed_sign_in_asks_for_a_new_one_however_it_is_worded")
+relate("hosts/claude", "tests/claude_errors", "gateway_cooldown_uses_either_result_or_errors_and_checks_bounds",
+       "a_gateway_429_fails_the_turn_as_a_limit_until_its_reset")
+relate("hosts/failure", "tests/claude_errors", "gateway_cooldown_uses_either_result_or_errors_and_checks_bounds",
+       "a_gateway_cooldown_names_its_reset")
+relate("hosts/failure", "tests/claude_errors", "gateway_cooldown_uses_either_result_or_errors_and_checks_bounds",
+       "an_empty_result_leaves_the_reset_to_the_error_text")
+relate("hosts/failure", "tests/claude_errors", "gateway_cooldown_uses_either_result_or_errors_and_checks_bounds",
+       "a_429_finds_its_reset_in_any_wording_and_in_either_text")
+relate("hosts/failure", "tests/claude_errors", "only_overload_marks_capacity_and_an_oversize_request_is_final",
+       "a_limit_shown_only_as_a_status_is_still_a_limit")
+relate("hosts/claude", "tests/claude_errors", "only_overload_marks_capacity_and_an_oversize_request_is_final",
+       "a_request_too_large_is_not_retried_or_taken_for_a_limit")
+relate("hosts/failure", "tests/claude_errors", "only_overload_marks_capacity_and_an_oversize_request_is_final",
+       "provider_credit_refusals_are_recoverable_limits")
+supplement("hosts/claude", "src/turn/process", "claude_refusal_survives_split_reads_and_is_forgotten_on_reuse",
+       "a_crashed_turn_keeps_stderr_out_of_failure_events")
+relate("hosts/claude", "src/turn/process", "claude_refusal_survives_split_reads_and_is_forgotten_on_reuse",
+       "a_kept_claudes_stderr_is_scrubbed_of_each_turns_token")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

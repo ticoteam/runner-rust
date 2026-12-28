@@ -2,7 +2,10 @@ use super::*;
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod errors;
 mod failures;
+
+pub(crate) use errors::ClaudeStderr;
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -21,6 +24,7 @@ pub(super) struct Stream {
     limit_by: Option<Instant>,
     last_message: Option<(String, String)>,
     rejected: bool,
+    auth_failed: bool,
     usage: Usage,
 }
 
@@ -553,6 +557,7 @@ impl Adapter {
                         self.turn.reply.clear();
                     }
                     let error = string(&frame["error"]);
+                    self.turn.claude.auth_failed |= error == "authentication_failed";
                     if error == "rate_limit" || frame["api_error"] == "usage_limit_reached" {
                         self.claude_limits(&frame["api_error_params"]["rate_limit_info"]);
                     }
@@ -619,7 +624,7 @@ impl Adapter {
                     && frame["response"]["request_id"].as_str()
                         == self.turn.interrupt.as_deref() =>
             {
-                self.claude_exit()
+                self.claude_settle(None)
             }
             _ => {}
         }
@@ -941,24 +946,7 @@ impl Adapter {
         state.unread.remove(first);
         state.usage.bill(result, &mut self.claude_meter);
         if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
-            let error = result["result"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| result["errors"][0].as_str())
-                .unwrap_or("Claude turn failed");
-            let mut fields = failure(error);
-            if let Some(code) = result["api_error_status"].as_u64() {
-                fields["code"] = json!(format!("api_error_{code}"));
-                if matches!(code, 429 | 529) {
-                    self.turn.claude.rejected = true;
-                } else if code == 413 {
-                    fields["class"] = json!("validation_error");
-                    fields["code"] = json!("request_too_large");
-                    fields["retryable"] = json!(false);
-                    fields["limit"] = json!(false);
-                }
-            }
-            self.turn.error = Some(fields);
+            self.turn.error = Some(errors::result_failure(result));
         } else if self.turn.interrupt.is_none() {
             self.turn.error = None;
             if !state.unread.is_empty() {
@@ -1045,7 +1033,7 @@ impl Adapter {
         self.exit(-1, "")
     }
 
-    pub(super) fn claude_exit(&mut self) {
+    pub(super) fn claude_exit(&mut self, code: i32, evidence: ClaudeStderr) {
         if self.turn.error.is_none() && self.turn.claude.rejected {
             self.turn.error = Some(failure("Claude usage limit reached"));
         } else if self.turn.error.is_none()
@@ -1060,6 +1048,9 @@ impl Adapter {
             self.turn.error = Some(failure(
                 "Claude exited before reading a follow-up message; it was not applied",
             ));
+        }
+        if self.turn.error.is_none() {
+            self.turn.error = Some(evidence.failure(code));
         }
         self.claude_settle(None);
     }
@@ -1079,14 +1070,8 @@ impl Adapter {
                     error["code"] = json!("api_error_429");
                 }
             }
-            let message = string(&error["error"]).to_lowercase();
-            error["auth_retry"] = json!(
-                error["retryable"] != false
-                    && (message.contains("refresh oauth")
-                        || message.contains("lock_busy")
-                        || message.contains("lock_timeout")
-                        || message.contains("unexpected status 401"))
-            );
+            let installed = string(&self.settings["synthetic_integrations"]["claude_version"]);
+            errors::annotate(&mut error, installed, self.turn.claude.auth_failed);
             self.fail(error);
         } else if let Some(stop) = stop_reason {
             self.answer();

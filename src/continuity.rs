@@ -502,9 +502,9 @@ impl Plan {
                 &json!(effort),
             ))
         } else {
-            let acp = matches!(runtime.as_str(), "antigravity" | "agy");
-            let slot = if acp {
-                // Model and effort select the ACP process. The conversation
+            let shared_thread = matches!(runtime.as_str(), "antigravity" | "agy" | "codex");
+            let slot = if shared_thread {
+                // Model and effort select the provider process. The conversation
                 // belongs to its original account, harness and workspace.
                 let mut shared = settings.clone();
                 shared["model"] = Value::Null;
@@ -512,7 +512,7 @@ impl Plan {
             } else {
                 slot_for(state::session(&binding, settings))
             };
-            if persist && (runtime == "pi" || acp) {
+            if persist && (runtime == "pi" || shared_thread) {
                 effort_slot(&tx, slot, required, &effort, release, |level| {
                     slot_for(state::session_with_effort(
                         &binding,

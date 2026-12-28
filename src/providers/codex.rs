@@ -95,9 +95,6 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
         }
     }
     let mut fields = json!({"error":text,"limit":is_limit(&text)});
-    if terminal && !login_changed && failure(&text)["auth_rejected"] == true {
-        fields["auth_rejected"] = json!(true);
-    }
     if terminal && code == Some(429) {
         fields["code"] = json!("api_error_429");
         fields["class"] = json!("usage_limit");
@@ -110,6 +107,12 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
 }
 
 impl Adapter {
+    pub(crate) fn codex_compatible(&self, settings: &Value) -> bool {
+        self.runtime != Runtime::Codex
+            || (self.settings["model"] == settings["model"]
+                && self.settings["reasoning_effort"] == settings["reasoning_effort"])
+    }
+
     pub(crate) fn refresh_codex_skills(&mut self, settings: &Value) {
         if self.runtime == Runtime::Codex {
             self.settings["skill_roots"] = settings["skill_roots"].clone();

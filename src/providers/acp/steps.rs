@@ -3,7 +3,7 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags};
 use tempfile::NamedTempFile;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 fn invalid_signature(text: &str) -> bool {
     static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
@@ -26,7 +26,6 @@ pub(super) struct Log {
     file: NamedTempFile,
     before: Option<i64>,
     silent: bool,
-    deadline: Option<Instant>,
 }
 
 impl Log {
@@ -44,7 +43,6 @@ impl Log {
             file,
             before: None,
             silent,
-            deadline: None,
         };
         log.checkpoint();
         Ok(Some(log))
@@ -75,9 +73,6 @@ impl Log {
         if self.silent {
             let text = "messages.8.content.11.thinking.signature: Field required";
             db.execute(sql, [text.as_bytes()])?;
-            // Start only once the synthetic child has acknowledged the
-            // prompt. The child deliberately omits its RPC reply.
-            self.deadline = Some(Instant::now() + Duration::from_millis(200));
         } else {
             db.execute(
                 sql,
@@ -108,21 +103,6 @@ impl Log {
 }
 
 impl Adapter {
-    pub(crate) fn acp_silence_deadline(&self) -> Option<Instant> {
-        self.turn.acp.log.as_ref()?.deadline
-    }
-
-    pub(crate) fn acp_silence(&mut self) -> Vec<Effect> {
-        if self.active() {
-            if self.acp_broken_step() {
-                self.acp_forget();
-            } else {
-                self.fail(failure("Antigravity sent no reply"));
-            }
-        }
-        self.drain()
-    }
-
     pub(crate) fn acp_broken(&self) -> bool {
         self.turn.acp.broken
     }

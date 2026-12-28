@@ -202,6 +202,7 @@ impl Worker {
         }
         let input = self.output.input().context("closed child input")?;
         input.write_all(format!("{frame}\n").as_bytes()).await?;
+        self.adapter.acp_prompt_sent(frame);
         Ok(())
     }
 
@@ -1178,6 +1179,13 @@ impl Engine {
             };
             let mut reused = false;
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
+            let cut = self.synthetic_faults && runtime == "codex";
+            if cut
+                && settings["synthetic_case"] == "exit-while-parked"
+                && let Some(previous) = &mut warm
+            {
+                previous.child.kill().await?;
+            }
             // A replacement cannot take ownership of the task until its
             // provider confirms the new session to the negotiated hub.
             let original = if first
@@ -1199,6 +1207,7 @@ impl Engine {
                 && (w.skills == skill_dir || (runtime == "codex" && w.adapter.confirmed()))
                 && w.plan_home.as_ref().map(|h| h.slot) == account.antigravity_slot
                 && w.adapter.acp_compatible(&settings)
+                && w.adapter.codex_compatible(&settings)
                 && w.child.try_wait()?.is_none()
             {
                 w.adapter.refresh_pi_effort(&settings);
@@ -1206,10 +1215,11 @@ impl Engine {
                 reused = true;
                 warm.take().unwrap()
             } else {
-                // A changed ACP selection can point at the same conversation.
+                // A changed model can point at the same conversation.
                 // Retire its previous writer before opening it again.
-                if matches!(runtime, "antigravity" | "agy")
+                if matches!(runtime, "antigravity" | "agy" | "codex")
                     && let Some(mut previous) = warm.take()
+                    && previous.child.try_wait()?.is_none()
                 {
                     previous.child.kill().await?;
                 }
@@ -1442,7 +1452,17 @@ impl Engine {
                     break;
                 }
             }
-            if worker.adapter.acp_selection_failed() {
+            if cut && reused && settings["synthetic_case"] == "exit-after-start" {
+                worker.child.kill().await?;
+            }
+            // A retained server can disappear during hub admission. Once
+            // admitted, do not send or replay its prompt in another process.
+            if reused && runtime == "codex" && worker.child.try_wait()?.is_some() {
+                let failure = worker.finish_exit().await?;
+                worker
+                    .apply(failure, &stream, &mut report, &self.store, id)
+                    .await?;
+            } else if worker.adapter.acp_selection_failed() {
                 worker
                     .apply(effects, &stream, &mut report, &self.store, id)
                     .await?;

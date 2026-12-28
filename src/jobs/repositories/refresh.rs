@@ -15,7 +15,7 @@ pub(in crate::jobs) enum Fetch {
 }
 
 impl Repository {
-    pub(super) async fn on_main(&self) -> Result<bool> {
+    pub(in crate::jobs) async fn on_main(&self) -> Result<bool> {
         self.verify_base()?;
         let (status, branch) = git_status(&self.base, &["symbolic-ref", "-q", "HEAD"]).await?;
         ensure!(

@@ -55,10 +55,21 @@ fn native_root_adopts_cursor_and_warnings_once_without_editing_shared_rows() -> 
     assert!(prompt.contains("interrupted") && prompt.contains("separate fallback"));
     plan.stage(Some("replacement"), "completed", &Value::Null)?;
     settle(&store, "first", true)?;
-    assert_eq!(open(&store, &turn("next"))?.1["thread_id"], "replacement");
+    let (mut next, settings) = open(&store, &turn("next"))?;
+    assert_eq!(settings["thread_id"], "replacement");
+    next.stage(Some("replacement"), "completed", &Value::Null)?;
+    settle(&store, "next", true)?;
     let mut other = turn("other");
     other["config"]["model"] = json!("different");
+    let (mut switched, settings) = open(&store, &other)?;
+    assert_eq!(settings["thread_id"], "replacement");
+    switched.stage(Some("replacement"), "completed", &Value::Null)?;
+    settle(&store, "other", true)?;
+    other["id"] = json!("different-profile");
+    other["config"]["profile"] = json!("other");
     assert!(open(&store, &other)?.1["thread_id"].is_null());
+    other["id"] = json!("private");
+    other["config"]["profile"] = json!("");
     other["conversation"]["audience_class"] = json!("private");
     assert!(open(&store, &other)?.1["thread_id"].is_null());
     let saved: String = db.query_row(

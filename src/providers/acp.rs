@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 mod diagnostics;
 mod steps;
+mod watch;
 
 enum Answer {
     Stop(String),
@@ -42,6 +43,7 @@ pub(super) struct Stream {
     last: Option<Answer>,
     log: Option<steps::Log>,
     broken: bool,
+    watch: watch::Watch,
 }
 
 impl Stream {
@@ -272,6 +274,7 @@ impl Adapter {
             "session/prompt",
             json!({"sessionId":self.thread,"prompt":[{"type":"text","text":text}]}),
         );
+        self.turn.acp.watch.start(self.next);
     }
 
     fn acp_replace(&mut self) {
@@ -411,6 +414,7 @@ impl Adapter {
             let p = &frame["params"];
             let current = self.connected && self.thread_id() == p["sessionId"].as_str();
             if !frame["id"].is_null() {
+                self.turn.acp.watch.heard();
                 self.acp_answer(
                     &frame["id"],
                     method,
@@ -589,6 +593,24 @@ impl Adapter {
     }
 
     fn acp_update(&mut self, update: &Value) {
+        if update["sessionUpdate"] == "fixture_children" {
+            if self.settings["synthetic_case"] == "acp-children"
+                && let Some(root) = self.thread.as_deref()
+            {
+                self.turn.acp.watch.children(root, update);
+            }
+            return;
+        }
+        self.turn.acp.watch.observe(update);
+        if self.settings["synthetic_case"] == "acp-silent"
+            && update["sessionUpdate"] == "agent_message_chunk"
+        {
+            self.turn.acp.watch.accelerate_fixture();
+        }
+        if self.turn.acp.watch.reply_finished() {
+            self.acp_finish_hold(false);
+            return;
+        }
         let text = string(&update["content"]["text"]);
         match string(&update["sessionUpdate"]) {
             "fixture_step" => {
@@ -596,6 +618,8 @@ impl Adapter {
                     && log.record_error().is_err()
                 {
                     self.fail(failure("Antigravity fixture step unavailable"));
+                } else if self.settings["synthetic_case"] == "acp-broken-silent" {
+                    self.turn.acp.watch.accelerate_fixture();
                 }
                 return;
             }
@@ -694,6 +718,13 @@ impl Adapter {
             Some(Answer::Failed(details)) => return self.fail(details),
             None => return self.fail(failure("Antigravity answered without a result")),
         };
+        if matches!(stop.as_str(), "" | "end_turn") && self.turn.acp.watch.begin_hold() {
+            return;
+        }
+        self.acp_complete(&stop);
+    }
+
+    pub(crate) fn acp_emit_spend(&mut self) {
         let [plain, cached, output] = self.turn.acp.spent;
         let input = plain.saturating_add(cached);
         let total = input.saturating_add(output);
@@ -704,7 +735,10 @@ impl Adapter {
                 "usage":{"input":input,"cached":cached,"output":output}}),
             );
         }
-        let stop = stop.as_str();
+    }
+
+    fn acp_complete(&mut self, stop: &str) {
+        self.acp_emit_spend();
         if matches!(stop, "error" | "max_tokens" | "max_turn_requests") {
             let reason = match stop {
                 "max_tokens" => "the answer reached the model's output token limit",
@@ -715,13 +749,7 @@ impl Adapter {
         } else if stop != "cancelled" && self.acp_broken_step() {
             self.acp_forget();
         } else if self.turn.acp.notice.is_some() || stop == "refusal" {
-            let mut fields = refused(
-                "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)",
-            );
-            if let Some(reset) = self.turn.acp.notice.as_deref().and_then(reset_time) {
-                fields["resets_at"] = json!(reset.to_rfc3339());
-            }
-            self.fail(fields);
+            self.acp_quota_failure();
         } else {
             self.confirmed = true;
             self.turn.reply = std::iter::once(self.turn.reply.trim())
@@ -734,5 +762,15 @@ impl Adapter {
                 json!({"status":if stop == "cancelled" {"interrupted"} else {"completed"}}),
             );
         }
+    }
+
+    fn acp_quota_failure(&mut self) {
+        let mut fields = refused(
+            "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)",
+        );
+        if let Some(reset) = self.turn.acp.notice.as_deref().and_then(reset_time) {
+            fields["resets_at"] = json!(reset.to_rfc3339());
+        }
+        self.fail(fields);
     }
 }

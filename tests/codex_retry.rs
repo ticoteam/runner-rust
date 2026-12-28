@@ -97,7 +97,7 @@ async fn first_notice_fixes_the_deadline_and_last_notice_decides_the_failure() {
     assert!(text.starts_with("Last retry") && text.contains("10 minutes"));
     assert_eq!(failed["code"], "api_error_401");
     assert_eq!(failed["class"], "permission_error");
-    assert_eq!(failed["auth_rejected"], true);
+    assert!(failed.get("auth_rejected").is_none());
     assert!(!host.active());
     assert!(host.codex_retry_deadline().is_none());
     assert!(
@@ -276,7 +276,7 @@ fn only_terminal_refusals_suspend_the_matching_synthetic_login() -> Result<()> {
         assert_eq!(accounts.readiness_at(11)["codex"]["authenticated"], "ready");
         let row = only_event(host.receive(completion(detail)), "turn_failed");
         assert_eq!(row["code"] == "api_error_401", coded, "{row}");
-        assert_eq!(row["auth_rejected"] == true, refused, "{row}");
+        assert!(row.get("auth_rejected").is_none(), "{row}");
         assert_eq!(row["limit"], false);
         lease.try_record_at(&row, 11)?;
         let readiness = accounts.readiness_at(310);

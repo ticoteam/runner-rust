@@ -14,6 +14,7 @@ use std::{
 };
 
 mod refresh;
+mod repair;
 pub(super) use refresh::Fetch;
 
 fn shorthand(value: &str) -> bool {

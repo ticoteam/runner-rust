@@ -990,6 +990,7 @@ impl Jobs {
             "seed" => return repo.seed(input).await,
             "sync" | "refresh" => return repo.sync().await,
             "adopt" => return repo.adopt().await,
+            "heal" | "repair" => return repo.repair(&self.root, operation == "repair").await,
             _ => repo.verify()?,
         }
         if matches!(

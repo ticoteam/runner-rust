@@ -1,6 +1,7 @@
 //! Pipe ownership stays with the Worker, including while it is parked.
 use super::{Effect, Store, Worker};
 use crate::lifecycle::SessionOutput;
+use crate::providers::ClaudeStderr;
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{
@@ -202,6 +203,7 @@ const LINE: usize = 8192;
 
 #[derive(Default)]
 struct Tail {
+    claude: ClaudeStderr,
     lines: VecDeque<&'static str>,
     bytes: usize,
     unknown: bool,
@@ -257,7 +259,7 @@ pub(super) struct Stderr {
 }
 
 impl Stderr {
-    fn drain(mut reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
+    fn drain(mut reader: impl AsyncRead + Unpin + Send + 'static, claude: bool) -> Self {
         let tail = Arc::new(Mutex::new(Tail::default()));
         let sink = tail.clone();
         let task = tokio::spawn(async move {
@@ -266,7 +268,11 @@ impl Stderr {
                 if n == 0 {
                     break;
                 }
-                sink.lock().unwrap().push(&buf[..n]);
+                let mut tail = sink.lock().unwrap();
+                if claude {
+                    tail.claude.push(&buf[..n]);
+                }
+                tail.push(&buf[..n]);
             }
             let mut tail = sink.lock().unwrap();
             if tail.bytes > 0 {
@@ -307,7 +313,8 @@ pub(super) fn pipes(fixture: &mut Fixture, runtime: &str) -> Result<(Output, Std
     let stderr = child.stderr.take().context("missing provider stderr")?;
     let reader = BufReader::new(Bounded::new(stdout, FRAME));
     let output = SessionOutput::with_input(reader, runtime, stdin);
-    Ok((output, Stderr::drain(stderr)))
+    let claude = matches!(runtime, "claude" | "claude-code");
+    Ok((output, Stderr::drain(stderr, claude)))
 }
 
 impl Worker {
@@ -347,7 +354,16 @@ impl Worker {
             }
         };
         let mut effects: Vec<_> = self.stderr.finish().await.into_iter().collect();
-        effects.extend(self.adapter.exit(status.code().unwrap_or(-1), ""));
+        let code = status.code().unwrap_or(-1);
+        #[cfg(unix)]
+        let code = if self.claude {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal().map_or(code, |n| -n)
+        } else {
+            code
+        };
+        let evidence = self.stderr.tail.lock().unwrap().claude;
+        effects.extend(self.adapter.exit_with_evidence(code, "", evidence));
         Ok(effects)
     }
 }
@@ -416,9 +432,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn claude_refusal_survives_split_reads_and_is_forgotten_on_reuse() {
+        let (mut tx, rx) = duplex(3);
+        let mut stderr = Stderr::drain(rx, true);
+        tx.write_all(b"Error: --dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons\nend")
+            .await
+            .unwrap();
+        let mut adapter = crate::providers::Adapter::new("claude", json!({})).unwrap();
+        adapter.begin("synthetic");
+        let evidence = stderr.tail.lock().unwrap().claude;
+        let rows = adapter.exit_with_evidence(1, "", evidence);
+        assert!(matches!(&rows[0], Effect::Event(e)
+            if e["error"].as_str().unwrap().contains("other than root")));
+        stderr.new_turn();
+        tx.write_all(b"private fixture\n").await.unwrap();
+        drop(tx);
+        let Some(Effect::Event(event)) = stderr.finish().await else {
+            panic!("missing diagnostic");
+        };
+        assert_eq!(event["stderr_tail"], REDACTED);
+        adapter.begin("again");
+        let evidence = stderr.tail.lock().unwrap().claude;
+        let rows = adapter.exit_with_evidence(-15, "", evidence);
+        assert!(matches!(&rows[0], Effect::Event(e) if e["error"] == "Process exited (signal 15)"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stderr_resets_at_reuse_and_bounds_drain_with_a_writer_open() -> Result<()> {
         let (mut tx, rx) = duplex(4);
-        let mut stderr = Stderr::drain(rx);
+        let mut stderr = Stderr::drain(rx, false);
         // Writing another full pipe proves that the reader took the LF.
         tx.write_all(b"Synthetic provider fault\npad!").await?;
         assert!(stderr.tail.lock().unwrap().snapshot().is_some());

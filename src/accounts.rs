@@ -175,7 +175,7 @@ impl Entry {
         row
     }
 
-    fn observe(&mut self, event: &Value, now: i64) {
+    fn observe(&mut self, runtime: &str, event: &Value, now: i64) {
         let state = &mut self.state;
         state
             .windows
@@ -193,7 +193,12 @@ impl Entry {
                 }
             }
             Some("turn_failed")
-                if event["auth_rejected"] == true || event["code"] == "api_error_401" =>
+                if event["auth_rejected"] == true || event["code"] == "api_error_401"
+                // Codex carries a textual authentication marker without a
+                // separate flag on the wire. Only classify terminal failures.
+                || (runtime == "codex" && event["error"].as_str().is_some_and(|reason|
+                    !reason.to_ascii_lowercase().contains("since logged out or signed in to another account")
+                    && crate::providers::failure(reason)["auth_rejected"] == true)) =>
             {
                 state.refused_until = now.saturating_add(300);
             }
@@ -661,7 +666,7 @@ impl Lease {
             if let Some(entry) = reg.entries.get_mut(&self.login)
                 && self.matches(entry)
             {
-                entry.observe(event, now);
+                entry.observe(&self.login.runtime, event, now);
             }
             Ok(())
         })

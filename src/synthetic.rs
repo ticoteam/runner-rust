@@ -353,6 +353,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
                 )?;
+                if case == "exit-after-answer" {
+                    return Ok(());
+                }
                 if matches!(case, "goal-continue" | "goal-drain") {
                     turn = Uuid::new_v4().to_string();
                     let continuation = "Synthetic continuation";
@@ -734,6 +737,9 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,"update":{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":text}}}}),
                 )?;
+                if case == "acp-silent" {
+                    continue;
+                }
                 send(answer(json!({"stopReason":"end_turn"})))?;
                 if case == "parked-permission" && !approval_cancelled {
                     waiting_for_cancel = true;

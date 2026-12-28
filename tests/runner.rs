@@ -36,6 +36,7 @@ struct Data {
     pending_posts: usize,
     finish_workspace: Option<std::path::PathBuf>,
     stopped_capture: Option<Value>,
+    codex_methods: BTreeMap<String, Vec<String>>,
     slow_input_posts: usize,
     input_timed_out: bool,
     delta_during_poll: bool,
@@ -359,6 +360,25 @@ async fn route(
                 assert_eq!(*mid, "followup");
                 hub.acks.push(id.to_string());
             }
+            json!({})
+        }
+        ["attempts", id @ ("initial" | "subsequent"), "capture"] => {
+            assert_eq!(body["truncated"], false);
+            let methods = body["frames"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    if row["dir"] != "out" {
+                        return None;
+                    }
+                    let method = row["frame"]["method"].as_str()?;
+                    matches!(method, "thread/start" | "thread/resume" | "turn/start")
+                        .then(|| method.to_owned())
+                })
+                .collect();
+            assert!(hub.codex_methods.insert(id.to_string(), methods).is_none());
             json!({})
         }
         ["attempts", "stop-held", "capture"] => {
@@ -766,6 +786,79 @@ async fn configured_upload_retry_reaches_startup_recovery() -> Result<()> {
     assert_eq!(h.events["retry"].len(), 1);
     assert_eq!(h.retry_posts.len(), 2);
     assert!(h.retry_posts[1] - h.retry_posts[0] >= Duration::from_millis(1600));
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_reads_the_terminal_frame_before_treating_eof_as_failure() -> Result<()> {
+    let f = Fixture::new(vec![attempt("initial", "codex", "exit-after-answer")]).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    let done = &h.saved["complete:initial"];
+    assert_eq!(done["outcome"], "completed");
+    assert_eq!(done["text"], "Synthetic reply");
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_reuses_threads_across_model_changes_but_never_resends_after_admission() -> Result<()>
+{
+    for (case, warm, methods) in [
+        ("ok", true, vec!["turn/start"]),
+        ("switched-model", false, vec!["thread/resume", "turn/start"]),
+        (
+            "exit-while-parked",
+            false,
+            vec!["thread/resume", "turn/start"],
+        ),
+        ("exit-after-start", true, vec![]),
+    ] {
+        let mut initial = attempt("initial", "codex", case);
+        initial["config"]["capture_stream"] = json!("on");
+        let mut next = initial.clone();
+        next["id"] = json!("subsequent");
+        next["message"] = json!({"id":"follow","from_actor":"human:test","body":"second question"});
+        if case == "switched-model" {
+            next["config"]["model"] = json!("second-model");
+        }
+        let f = Fixture::new(vec![initial, next]).await?;
+        let mut cfg = Config::open(&f.root.path().join("runner.json"))?;
+        cfg.integrations = json!({"faults":{"synthetic":true}});
+        cfg.save()?;
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        assert_eq!(h.starts, ["initial", "subsequent"], "{case}");
+        assert_eq!(h.completed, ["initial", "subsequent"], "{case}");
+        assert_eq!(
+            h.saved["complete:initial"]["outcome"], "completed",
+            "{case}"
+        );
+        assert_eq!(
+            h.codex_methods["initial"],
+            ["thread/start", "turn/start"],
+            "{case}"
+        );
+        assert_eq!(h.codex_methods["subsequent"], methods, "{case}");
+        assert!(h.start_bodies[0]["thread_id"].is_string());
+        assert_eq!(
+            h.start_bodies[0]["thread_id"], h.start_bodies[1]["thread_id"],
+            "{case}"
+        );
+        let done = &h.saved["complete:subsequent"];
+        assert_eq!(done["timings"]["warm"], warm, "{case}");
+        assert_eq!(done["session"]["kind"], "resumed", "{case}");
+        if case == "exit-after-start" {
+            assert_eq!(done["outcome"], "failed");
+            assert!(
+                done["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Process exited"))
+            );
+        } else {
+            assert_eq!(done["outcome"], "completed", "{case}");
+            assert_eq!(done["text"], "Synthetic reply", "{case}");
+        }
+    }
     Ok(())
 }
 

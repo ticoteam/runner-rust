@@ -40,6 +40,7 @@ pub(crate) struct Checkout {
 
 enum Managed {
     Base(Repository),
+    Local(Repository),
     Task(Box<Tree>),
     Session(Box<Tree>),
     Pass(Box<memory::Pass>),
@@ -87,6 +88,7 @@ impl Checkout {
         let dir = &self.directory;
         let admin = match &self.managed {
             Managed::Pass(_) => anyhow::bail!("cannot publish a memory pass"),
+            Managed::Local(_) => return Ok(false),
             Managed::Base(repo) => {
                 repo.verify_base()?;
                 ensure!(
@@ -270,6 +272,14 @@ impl Checkouts {
         let lane = crate::placement::Lane::of(attempt)?;
         let task_lane = lane.name.strip_prefix("task:");
         let pass = freshness::enabled(&config["memory_pass"]);
+        if config["repair_checkout"] == true
+            && row.is_null()
+            && !shared(config)
+            && !pass
+            && (attempt["personal"].is_null() || attempt["personal"] == false)
+        {
+            repo.repair(&jobs.root, true).await?;
+        }
         if pass {
             ensure!(
                 row.is_null() && task_lane.is_some() && !shared(config),
@@ -306,13 +316,27 @@ impl Checkouts {
             // The task has its own worktree, but still refresh the base
             // while we have the checkout lock. Preserve dirty-base warnings.
             let repository = Arc::new(repository);
-            let warning = self.refresh(bot, attempt, &repo, &repository).await?;
-            let session = session::open(&jobs.root, repo, task, attempt).await?;
-            (
-                Managed::Session(Box::new(session.tree)),
-                warning,
-                session.guards.into_iter().map(Arc::new).collect::<Vec<_>>(),
-            )
+            let warning = if repo.base.try_exists()? && session::upstream(&repo).await?.is_none() {
+                None
+            } else {
+                self.refresh(bot, attempt, &repo, &repository).await?
+            };
+            match session::open(&jobs.root, repo.clone(), task, attempt).await {
+                Ok(session) => (
+                    Managed::Session(Box::new(session.tree)),
+                    warning,
+                    session.guards.into_iter().map(Arc::new).collect::<Vec<_>>(),
+                ),
+                Err(error) if error.is::<session::NoUpstream>() => {
+                    git(&repo.base, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+                    (
+                        Managed::Local(repo),
+                        Some(error.to_string()),
+                        vec![repository],
+                    )
+                }
+                Err(error) => return Err(error),
+            }
         } else if row.is_null() {
             ensure!(!pass, "memory pass requires a private checkout");
             let repository = Arc::new(repository);
@@ -353,7 +377,7 @@ impl Checkouts {
             )
         };
         let directory = match &managed {
-            Managed::Base(repo) => repo.base.clone(),
+            Managed::Base(repo) | Managed::Local(repo) => repo.base.clone(),
             Managed::Task(tree) | Managed::Session(tree) => tree.dir.clone(),
             Managed::Pass(copy) => copy.directory().to_owned(),
         };
@@ -371,6 +395,50 @@ impl Checkouts {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn private_placement_recovers_instructions_and_excludes_maintenance() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let jobs = Jobs::new(root)?;
+        let turns = Checkouts::default();
+        let mut row = json!({"repo":"team/test","files":{"note":"old"}});
+        jobs.worktree("seed", &row).await?;
+        jobs.worktree("sync", &row).await?;
+        let mut attempt = json!({"bot":"demo","config":{"repo":"team/test"}});
+        let held = turns.prepare(root, &attempt).await?.unwrap();
+        let refusal = jobs.worktree("repair", &row).await.unwrap_err();
+        assert!(refusal.to_string().contains("resource busy"));
+        assert!(!held.directory.join("AGENTS.md").exists());
+        drop(held);
+        row["files"] = json!({"AGENTS.md":"restored"});
+        jobs.worktree("seed", &row).await?;
+        attempt["config"]["repair_checkout"] = json!(true);
+        let recovered = turns.prepare(root, &attempt).await?.unwrap();
+        assert_eq!(
+            fs::read_to_string(recovered.directory.join("AGENTS.md"))?,
+            "restored"
+        );
+        drop(recovered);
+
+        let mut task = json!({"bot":"demo","config":{"repo":"team/test"},
+            "task":{"id":"issue"},"lane":"task:issue"});
+        let base = Repository::new(&jobs.root, "team/test")?.base;
+        git(&base, &["switch", "-c", "local-only"]).await?;
+        let local = turns.prepare(root, &task).await?.unwrap();
+        assert_eq!(local.directory, base);
+        assert!(local.warning.as_deref().unwrap().contains("no upstream"));
+        assert!(jobs.worktree("sync", &row).await.is_err());
+        drop(local);
+        git(&base, &["switch", "main"]).await?;
+        git(&base, &["update-ref", "-d", "refs/remotes/origin/main"]).await?;
+        task["task"]["id"] = json!("second");
+        task["lane"] = json!("task:second");
+        let unfetched = turns.prepare(root, &task).await?.unwrap();
+        assert_eq!(unfetched.directory, base);
+        assert!(unfetched.warning.unwrap().contains("no upstream"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn generation_refresh_keeps_changes_and_retries_only_unreachable_sources() -> Result<()> {
