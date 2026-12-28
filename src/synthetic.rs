@@ -6,6 +6,10 @@ use std::io::{BufRead, Write};
 use uuid::Uuid;
 
 pub fn child(runtime: &str, case: &str) -> Result<()> {
+    let plan = runtime == "antigravity" && crate::accounts::antigravity::child_slot(case)?;
+    if plan && case == "check" {
+        return crate::accounts::antigravity::check_child();
+    }
     if case == "sleep-without-stdout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
         return Ok(());
@@ -25,6 +29,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut pi_round = 0;
     let mut busy_round = 0;
     let mut resumed = false;
+    let mut replacing_voice = false;
+    let mut primed_voice = false;
     let mut compacted = false;
     let mut pause_first = case == "hang-first";
     let mut followup: Option<String> = None;
@@ -47,6 +53,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
         let p = &frame["params"];
         let answer = |r: Value| json!({"jsonrpc":"2.0","id":id,"result":r});
         match (runtime, method) {
+            ("antigravity", "authenticate") if plan => {
+                anyhow::ensure!(p == &json!({"methodId":"oauth-personal"}));
+                send(answer(json!({})))?;
+            }
             ("antigravity" | "agy", "initialize") => send(answer(
                 json!({"protocolVersion":1,"agentInfo":{"version":"1.5.0"},
                     "agentCapabilities":{"loadSession":true}}),
@@ -56,7 +66,8 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ))?,
             (_, "initialized") => (),
             ("codex", "thread/start" | "thread/resume" | "thread/fork") => {
-                if method == "thread/resume" && case == "busy-missing" {
+                if method == "thread/resume" && matches!(case, "busy-missing" | "voice-missing") {
+                    replacing_voice = case == "voice-missing";
                     send(json!({"id":id,"error":{"code":-32000,"message":"thread not found"}}))?;
                     continue;
                 }
@@ -93,6 +104,33 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(answer(json!({})))?;
             }
             ("codex", "turn/start" | "review/start") => {
+                if matches!(case, "voice-recovery" | "voice-missing") {
+                    let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
+                    if prompt.ends_with("Cold failure") || prompt.ends_with("Lose child") {
+                        return Ok(());
+                    }
+                    if resumed {
+                        anyhow::ensure!(
+                            prompt
+                                == "Updated call notes (context only):\nagenda\n\nParticipant utterance:\nContinue"
+                        );
+                    } else if !primed_voice {
+                        let expected = if replacing_voice {
+                            "Fresh primer"
+                        } else {
+                            "Private header\n\nWarm up"
+                        };
+                        anyhow::ensure!(
+                            prompt
+                                == format!(
+                                    "For call replies, answer in one or two short spoken sentences.\n{expected}"
+                                )
+                        );
+                        primed_voice = true;
+                    } else {
+                        anyhow::ensure!(prompt == "Participant utterance:\nContinue");
+                    }
+                }
                 turn = Uuid::new_v4().to_string();
                 send(answer(json!({"turn":{"id":turn}})))?;
                 send(

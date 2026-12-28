@@ -1745,6 +1745,7 @@ async fn heartbeat_offers_follow_managed_features_in_wire_order() -> Result<()> 
             "plan_switch_resume_v1",
             "voice_sessions_v1",
             "push_hints_v1",
+            "voice_session_resume_v1",
             "voice_inputs_v1",
             "relay_hints_v1",
             "burst_preparation_v1",
@@ -1835,6 +1836,28 @@ async fn computer_login_needs_server_and_every_live_assignment() -> Result<()> {
             hub.saved["complete:computer"]["outcome"],
             if agreed { "completed" } else { "interrupted" }
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_failure_after_admission_preserves_the_grant_for_pi() -> Result<()> {
+    for reserved in [true, false] {
+        let mut row = attempt("missing", "claude", "missing-child");
+        row["start_reserved"] = json!(reserved);
+        row["config"]["fallback"] = json!({"harness":"pi","model":"synthetic"});
+        let fixture = Fixture::new(vec![row]).await?;
+        fixture.run(true).await?;
+        let hub = fixture.hub.lock().unwrap();
+        assert_eq!(hub.start_keys, ["started:missing"]);
+        assert_eq!(hub.places.len(), usize::from(!reserved));
+        assert!(hub.start_bodies[0].get("harness_allocated").is_none());
+        assert_eq!(hub.completed, ["missing"]);
+        let result = &hub.saved["complete:missing"];
+        assert_eq!(result["outcome"], "completed");
+        assert_eq!(result["fallback"], "pi");
+        assert_eq!(result["text"], "Synthetic reply");
+        assert!(result.get("primary_limited").is_none());
     }
     Ok(())
 }

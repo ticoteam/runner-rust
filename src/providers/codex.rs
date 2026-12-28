@@ -7,6 +7,8 @@ pub(super) struct Session {
     tokens: Option<[u64; 3]>,
     limits: Value,
     unarchived: bool,
+    voice: bool,
+    resumed: bool,
 }
 
 fn policy() -> Value {
@@ -74,6 +76,18 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
 }
 
 impl Adapter {
+    // Resident calls need an admitted thread before they can read the
+    // hub's current call state. Defer all input until that read completes.
+    pub(crate) fn open_voice(&mut self) -> Vec<Effect> {
+        let effects = self.begin("");
+        self.codex.voice = true;
+        effects
+    }
+
+    pub(crate) fn voice_resumed(&self) -> bool {
+        self.codex.voice && self.codex.resumed
+    }
+
     pub(super) fn codex_begin(&mut self) {
         if self.settings["require_existing_session"] == true
             && (self.thread.is_none() || self.thread_id() != self.settings["thread_id"].as_str())
@@ -202,7 +216,9 @@ impl Adapter {
                 }
                 "thread/resume"
                     if self.settings["require_existing_session"] != true
-                        && (text.contains("not found") || text.contains("no rollout")) =>
+                        && (self.codex.voice
+                            || text.contains("not found")
+                            || text.contains("no rollout")) =>
                 {
                     self.thread = None;
                     self.confirmed = false;
@@ -235,6 +251,9 @@ impl Adapter {
             "thread/start" | "thread/resume" | "thread/fork" => {
                 if let Some(tid) = result["thread"]["id"].as_str().filter(|s| !s.is_empty()) {
                     if (method == "thread/fork" && self.settings["fork_from"] == tid)
+                        || (self.codex.voice
+                            && method == "thread/resume"
+                            && self.thread_id() != Some(tid))
                         || (self.settings["require_existing_session"] == true
                             && self.thread_id() != Some(tid))
                     {
@@ -243,7 +262,12 @@ impl Adapter {
                     }
                     self.thread = Some(tid.to_owned());
                     self.connected = true;
-                    self.codex_prompt();
+                    if self.codex.voice {
+                        self.codex.resumed = method == "thread/resume";
+                        self.turn.active = false;
+                    } else {
+                        self.codex_prompt();
+                    }
                 } else {
                     self.fail(failure("Codex returned no thread id"));
                 }
@@ -299,7 +323,9 @@ impl Adapter {
         }
         let tid = p["threadId"].as_str();
         let turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
-        if !self.connected && self.settings["require_existing_session"] == true {
+        if !self.connected
+            && (self.codex.voice || self.settings["require_existing_session"] == true)
+        {
             // Only the matching thread/resume response can establish a
             // required session. Notifications can precede its rejection.
             return;
@@ -336,6 +362,17 @@ impl Adapter {
             return;
         }
         if self.active() && self.turn.id.is_some() && turn.is_some() && turn != self.turn_id() {
+            return;
+        }
+        // Never let an idle notification or a late terminal frame establish
+        // a primer. A matching turn/started can precede the RPC response.
+        if self.codex.voice
+            && (turn.is_some() || matches!(method, "turn/completed" | "turn/started"))
+            && (!self.active()
+                || tid != self.thread_id()
+                || turn.is_none_or(|id| id.trim().is_empty())
+                || (method != "turn/started" && turn != self.turn_id()))
+        {
             return;
         }
         if self.goal_event(msg) {

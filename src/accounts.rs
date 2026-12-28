@@ -16,6 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod antigravity;
 mod storage;
 mod subscriptions;
 use subscriptions::{Grant, Pending, Projection, RefreshPoll};
@@ -70,6 +71,7 @@ struct Subscription {
     #[serde(default)]
     active: bool,
     capacity: Option<usize>,
+    antigravity_slot: Option<antigravity::Slot>,
 }
 
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
@@ -90,6 +92,7 @@ impl Login {
 #[derive(Default)]
 struct Entry {
     source: Option<&'static str>,
+    antigravity_slot: Option<antigravity::Slot>,
     configured_active: Option<bool>,
     capacity: Option<usize>,
     busy: usize,
@@ -281,6 +284,7 @@ pub struct Lease {
     pub profile: String,
     pub source: String,
     pub subscription: Option<String>,
+    pub(crate) antigravity_slot: Option<antigravity::Slot>,
     login: Login,
     id: Uuid,
     revision: u64,
@@ -389,11 +393,18 @@ impl Accounts {
                 RUNTIMES.contains(&sub.runtime.as_str()),
                 "unknown subscription runtime"
             );
+            ensure!(
+                sub.antigravity_slot.is_none() || sub.runtime == "antigravity",
+                "invalid subscription slot"
+            );
             if !options.disabled.contains(&sub.runtime) {
                 entries.insert(
                     Login::new(&sub.runtime, &format!("subscription:{}", sub.id)),
                     Entry {
                         source: Some("subscription"),
+                        antigravity_slot: (sub.runtime == "antigravity"
+                            && antigravity::enabled(config))
+                        .then(|| sub.antigravity_slot.unwrap_or_default()),
                         configured_active: Some(sub.active),
                         state: LoginState {
                             revision: sub.revision,
@@ -531,6 +542,7 @@ impl Accounts {
         Ok(Lease {
             profile,
             subscription,
+            antigravity_slot: entry.antigravity_slot,
             source: entry.source.unwrap().to_owned(),
             id: entry.state.id,
             revision: entry.state.revision,

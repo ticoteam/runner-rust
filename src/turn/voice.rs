@@ -3,9 +3,12 @@
 use super::*;
 use crate::integrations::Voice;
 
+mod resume;
+
 pub(super) struct Call<'a> {
     attempt: &'a Value,
     key: &'a str,
+    checkpoint: Option<resume::Checkpoint>,
 }
 
 pub(super) fn unavailable(attempt: &Value, settings: &Value, account: &Lease) -> bool {
@@ -30,12 +33,20 @@ impl<'a> Call<'a> {
             return None;
         }
         let key = message["refs"]["live_meeting"]["voice_call"].as_str()?;
-        Some(Self { attempt, key })
+        Some(Self {
+            attempt,
+            key,
+            checkpoint: None,
+        })
     }
 
     pub(super) fn primer(&self, claude: bool) -> String {
         let body = text(&self.attempt["message"]["body"]);
         let header = text(&self.attempt["run_header"]).trim();
+        Self::instructions(body, header, claude)
+    }
+
+    fn instructions(body: &str, header: &str, claude: bool) -> String {
         let mut prompt = String::new();
         let brevity = "answer in one or two short spoken sentences";
         if !claude && !body.to_ascii_lowercase().contains(brevity) {
@@ -66,7 +77,7 @@ impl<'a> Call<'a> {
         request: (&str, Vec<Effect>),
         report: &mut Report,
     ) -> Result<()> {
-        let (id, primer) = request;
+        let (id, opening) = request;
         let (wake, _registration) = engine.integrations.voice_listener(id, self.key);
         let meeting = &self.attempt["message"]["refs"]["live_meeting"];
         let mut conversation = Conversation {
@@ -74,29 +85,58 @@ impl<'a> Call<'a> {
             id,
             stream,
             report,
-            transcript: Voice::with_stamp(meeting["notes_stamp"].as_str()),
+            transcript: if worker.adapter.voice_resumed() {
+                Voice::default()
+            } else {
+                Voice::with_stamp(meeting["notes_stamp"].as_str())
+            },
             question: None,
+            checkpoint: self.checkpoint.as_ref(),
+            warmed: worker.adapter.voice_resumed(),
+            priming: false,
         };
-        let result = conversation.listen(worker, control, &wake, primer).await;
+        let result = conversation
+            .listen(worker, control, &wake, opening, &self)
+            .await;
         conversation.transcript.close();
-        if let Err(error) = result {
-            if error.is::<LeaseLost>() || error.downcast_ref::<Refusal>().is_some_and(Refusal::lost)
+        match result {
+            Err(error)
+                if error.is::<LeaseLost>()
+                    || error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) =>
             {
                 return Err(LeaseLost.into());
             }
-            report.outcome = "failed";
-            report.error = json!("Voice session ended unexpectedly");
-        } else {
-            report.outcome = "completed";
+            Err(_) => {
+                report.outcome = "failed";
+                report.error = json!("Voice session ended unexpectedly");
+            }
+            Ok(End::Closed) => {
+                if let Some(checkpoint) = &self.checkpoint {
+                    checkpoint.close()?;
+                }
+                report.outcome = "completed";
+            }
+            Ok(End::Retry) => {
+                report.outcome = "interrupted";
+                report.yielded = true;
+            }
+            Ok(End::Stopped) => report.outcome = "interrupted",
         }
         if *control.borrow() != Control::Run {
             report.outcome = "interrupted";
+            report.yielded = false;
             if let Control::Stop(reason) = &*control.borrow() {
                 report.error = json!(reason);
             }
         }
         Ok(())
     }
+}
+
+enum End {
+    Closed,
+    Retry,
+    Stopped,
 }
 
 struct Question {
@@ -126,11 +166,13 @@ struct Conversation<'a> {
     report: &'a mut Report,
     transcript: Voice,
     question: Option<Question>,
+    checkpoint: Option<&'a resume::Checkpoint>,
+    warmed: bool,
+    priming: bool,
 }
 
-async fn poll(hub: &Hub, id: &str, busy: bool) -> Result<Value> {
+async fn poll(hub: &Hub, id: &str, phase: &str) -> Result<Value> {
     let key = format!("voice-input:{}", uuid::Uuid::new_v4());
-    let phase = if busy { "busy" } else { "ready" };
     let request = hub
         .request(&format!("attempts/{id}/inputs"), Some((&json!({}), &key)))?
         .query(&[("voice", phase)]);
@@ -148,25 +190,44 @@ impl Conversation<'_> {
         worker: &mut Worker,
         control: &mut watch::Receiver<Control>,
         wake: &Notify,
-        primer: Vec<Effect>,
-    ) -> Result<()> {
+        opening: Vec<Effect>,
+        call: &Call<'_>,
+    ) -> Result<End> {
         let hub = &self.engine.hub;
         let id = self.id;
         let mut began = Instant::now();
+        let replacing = !self.warmed && self.checkpoint.is_some_and(|c| c.replacing);
         let state = tokio::select! {
             biased;
-            _ = control.wait_for(|v| *v != Control::Run) => return Ok(()),
-            result = poll(hub, id, true) => result?,
+            _ = control.wait_for(|v| *v != Control::Run) => return Ok(End::Stopped),
+            result = poll(hub, id, if replacing { "restart" } else { "busy" }) => result?,
         };
         if closed(&state) {
-            return Ok(());
+            return Ok(End::Closed);
         }
-        self.apply(worker, primer).await?;
+        self.apply(worker, opening).await?;
+        if !worker.claude && !self.warmed {
+            let primer = if replacing {
+                let fresh = text(&state["primer"]);
+                ensure!(!fresh.trim().is_empty(), "missing fresh primer");
+                self.transcript = Voice::with_stamp(state["notes_stamp"].as_str());
+                Call::instructions(fresh, "", false)
+            } else {
+                call.primer(false)
+            };
+            self.priming = true;
+            let effects = worker.adapter.begin(&primer);
+            self.apply(worker, effects).await?;
+        }
         let mut seen = HashSet::new();
-        let mut next = began + self.engine.integrations.voice_interval();
+        let mut next = if self.warmed {
+            Instant::now()
+        } else {
+            began + self.engine.integrations.voice_interval()
+        };
         let mut reading = None;
         let mut busy = true;
-        let mut start_deadline = began + Duration::from_secs(10);
+        let mut start_deadline = Instant::now() + Duration::from_secs(10);
 
         loop {
             // A slow hub read must not stall the provider pipe. Only the ready
@@ -175,13 +236,20 @@ impl Conversation<'_> {
                 // Drop the watch read guard before cancelling the child.
                 _ = async { let _=control.wait_for(|v| *v != Control::Run).await; } => {
                     let _ = self.cancel(worker).await;
-                    return Ok(());
+                    return Ok(End::Stopped);
                 }
                 _ = sleep_until(start_deadline), if worker.adapter.active() && worker.adapter.turn_id().is_none() => {
-                    anyhow::bail!("missing voice turn acknowledgement");
+                    ensure!(self.warmed, "missing voice turn acknowledgement");
+                    return Ok(End::Retry);
                 }
                 result = worker.output.next_line() => {
-                    let line = result?.context("resident child exited")?;
+                    let Some(line) = result? else {
+                        if !worker.claude {
+                            self.stream.append("error", json!({"process_exit":true,"error":"Voice child exited"})).await?;
+                        }
+                        ensure!(self.warmed, "resident child exited");
+                        return Ok(End::Retry);
+                    };
                     let active = worker.adapter.active();
                     if worker.claude && let Some(q) = self.question.as_mut() {
                         let frame: Value = serde_json::from_str(&line)?;
@@ -204,21 +272,26 @@ impl Conversation<'_> {
                 _ = async { tokio::select! { _ = wake.notified() => (), _ = sleep_until(next) => () } }, if reading.is_none() => {
                     busy = worker.adapter.active();
                     began = Instant::now();
-                    reading = Some(Box::pin(poll(hub, id, busy)));
+                    reading = Some(Box::pin(poll(hub, id, if busy { "busy" } else { "ready" })));
                 }
                 result = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
                     reading = None;
                     let state = result?;
                     if closed(&state) {
                         let _ = self.cancel(worker).await;
-                        return Ok(());
+                        return Ok(End::Closed);
                     }
                     next = began + self.engine.integrations.voice_interval();
                     let turn = &state["turn"];
                     let key = text(&turn["id"]);
                     if busy {
-                        if self.question.as_ref().is_some_and(|q| q.key != key) {
-                            self.cancel(worker).await?;
+                        if self.question.as_ref().is_some_and(|q| q.key != key)
+                            && let Err(error) = self.cancel(worker).await
+                        {
+                            if self.warmed && !error.is::<LeaseLost>() && !error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
+                                return Ok(End::Retry);
+                            }
+                            return Err(error);
                         }
                         if !worker.adapter.active() {
                             next = Instant::now();
@@ -248,6 +321,7 @@ impl Conversation<'_> {
     }
 
     async fn cancel(&mut self, worker: &mut Worker) -> Result<()> {
+        self.priming = false;
         self.question.take();
         self.transcript.interrupt();
         if !worker.adapter.active() {
@@ -291,6 +365,15 @@ impl Conversation<'_> {
             match kind {
                 "turn_failed" => anyhow::bail!("voice provider failure"),
                 "turn_completed" => {
+                    if std::mem::take(&mut self.priming) {
+                        ensure!(event["status"] == "completed", "voice primer interrupted");
+                        let thread = worker.adapter.thread_id().context("missing voice thread")?;
+                        self.checkpoint
+                            .context("missing call binding")?
+                            .warm(thread)?;
+                        self.warmed = true;
+                        continue;
+                    }
                     self.finish(worker.claude, event["status"] == "interrupted")
                         .await?;
                 }

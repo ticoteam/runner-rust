@@ -162,7 +162,7 @@ fn scope(a: &Value) -> Scope {
     }
 }
 
-fn database(store: &Store) -> Result<Connection> {
+pub(crate) fn database(store: &Store) -> Result<Connection> {
     let dir = state::temporary(&store.0)?;
     let path = dir.join("continuity.sqlite");
     for suffix in ["", "-journal", "-wal", "-shm"] {

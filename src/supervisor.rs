@@ -273,7 +273,9 @@ impl Supervisor {
             local = Config::open(&self.config.path)?;
             ensure!(local.url == self.config.url, "hub changed during login");
         }
-        if local.profiles != self.config.profiles
+        let antigravity = crate::accounts::antigravity::enabled(&local);
+        if antigravity != crate::accounts::antigravity::enabled(&self.config)
+            || local.profiles != self.config.profiles
             || local.default_profile != self.config.default_profile
             || local.integrations["accounts"] != self.config.integrations["accounts"]
         {
@@ -411,6 +413,8 @@ impl Supervisor {
             logins: logins_enabled,
             computer,
             inbox: self.inbox.is_some(),
+            antigravity,
+            grants: self.engine.attempt_grants,
             burst: self.clock.burst_managed(),
         };
         let mut body = json!({"version":"0.5.4","capacity":self.config.capacity,
@@ -651,7 +655,11 @@ impl Supervisor {
             return Ok(false);
         }
         crate::shared::claim(&self.engine.store, id, &attempt)?;
-        if self.closing || self.clock.closed(Instant::now()) || self.active.contains_key(&lane) {
+        if self.closing
+            || *self.engine.burst_fence.borrow()
+            || self.clock.closed(Instant::now())
+            || self.active.contains_key(&lane)
+        {
             self.engine.hand_back(id).await?;
             return Ok(false);
         }
@@ -699,6 +707,7 @@ impl Supervisor {
             self.report_shutdown.subscribe(),
         ));
         tokio::pin!(shutdown);
+        let mut burst_fence = self.engine.burst_fence.subscribe();
         let mut heartbeat = Instant::now();
         let mut prune = heartbeat;
         let mut polls = polling::Polling::new(heartbeat);
@@ -774,6 +783,10 @@ impl Supervisor {
             tokio::select! {
                 biased;
                 _=async{if let Some(at)=deadline {sleep_until(at).await}},if deadline.is_some()=>(),
+                _=burst_fence.wait_for(|closed| *closed), if !self.closing=>{
+                    self.closing = true;
+                    self.clock.stop(Instant::now());
+                },
                 _=&mut shutdown,if !self.closing=>{
                     self.closing=true;
                     self.jobs.close(true);

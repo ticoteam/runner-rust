@@ -50,12 +50,16 @@ fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
 const SCRATCH: &str = "turn-spaces";
 const MARKER: &str = ".fixture-lease";
 
-struct Lease {
+pub(crate) struct Lease {
     _lock: File,
-    dir: TempDir,
+    pub(crate) dir: TempDir,
 }
 
 impl Lease {
+    pub(crate) fn scratch(store: &Store) -> Result<Self> {
+        Self::new(&root(store)?)
+    }
+
     fn new(root: &Path) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("turn-")

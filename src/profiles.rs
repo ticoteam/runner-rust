@@ -1,7 +1,7 @@
 //! Virtual profiles and the loopback login queue. Only booleans and login
 //! revisions change. A reported directory never becomes a filesystem path.
 use crate::{
-    accounts::Accounts,
+    accounts::{Accounts, antigravity},
     hub::{Hub, Refusal, segment},
     state::Config,
 };
@@ -113,6 +113,7 @@ struct Work {
     profile: String,
     synthetic_status: Option<Status>,
     subscription_kind: Option<String>,
+    antigravity_fixture: Option<antigravity::Scenario>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -120,6 +121,8 @@ struct Target {
     binding: String,
     runtime: String,
     removing: bool,
+    plan: Option<antigravity::Scenario>,
+    checked: bool,
     before: Value,
 }
 
@@ -131,6 +134,28 @@ impl Target {
 }
 
 impl Work {
+    fn parse(row: &Value, config: &Config) -> Option<Self> {
+        let work = serde_json::from_value::<Self>(row.clone()).ok()?;
+        if work.runtime == "antigravity"
+            && work.kind == Action::Connect
+            && antigravity::enabled(config)
+            && !row.as_object()?.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "id" | "kind"
+                        | "runtime"
+                        | "profile"
+                        | "subscription_kind"
+                        | "synthetic_status"
+                        | "antigravity_fixture"
+                )
+            })
+        {
+            return None;
+        }
+        Some(work)
+    }
+
     fn target(&self, config: &Config) -> Result<Target> {
         let runtime = self.runtime.as_str();
         let accounts = &config.integrations["accounts"];
@@ -183,10 +208,28 @@ impl Work {
                 "invalid subscription kind"
             );
         }
+        let plan = self.kind == Action::Connect
+            && runtime == "antigravity"
+            && antigravity::enabled(config);
+        ensure!(
+            self.antigravity_fixture.is_none() || plan,
+            "Antigravity fixture unavailable"
+        );
+        if plan {
+            ensure!(
+                matches!(
+                    self.subscription_kind.as_deref(),
+                    None | Some("antigravity_login")
+                ),
+                "invalid subscription kind"
+            );
+        }
         Ok(Target {
             binding: binding.to_owned(),
             runtime: runtime.to_owned(),
             removing: self.kind == Action::Remove,
+            plan: plan.then(|| self.antigravity_fixture.unwrap_or_default()),
+            checked: false,
             before: json!([
                 default,
                 config.profiles.get(name),
@@ -355,7 +398,7 @@ impl Logins {
             }
             let step = match self.steps.remove(id) {
                 Some(Step::Waiting(work, target, since)) => {
-                    if serde_json::from_value::<Work>(row.clone()).ok().as_ref() == Some(&work)
+                    if Work::parse(row, config).as_ref() == Some(&work)
                         && since.elapsed() < Duration::from_secs(30)
                     {
                         Step::Waiting(work, target, since)
@@ -366,8 +409,7 @@ impl Logins {
                 Some(step) => step,
                 None => {
                     let local = current(config)?;
-                    let prepared = serde_json::from_value::<Work>(row.clone())
-                        .ok()
+                    let prepared = Work::parse(row, &local)
                         .and_then(|w| w.target(&local).ok().map(|target| (w, target)));
                     match prepared {
                         Some((work, target))
@@ -383,9 +425,9 @@ impl Logins {
                     }
                 }
             };
-            let next = if let Step::Waiting(work, target, since) = step {
+            let next = if let Step::Waiting(work, mut target, since) = step {
                 held.push(target.clone());
-                match timeout_at(deadline, advance(config, hub, id, &work, &target)).await {
+                match timeout_at(deadline, advance(config, hub, id, &work, &mut target)).await {
                     Ok(Ok((result, edited))) => {
                         changed |= edited;
                         result
@@ -418,9 +460,23 @@ async fn advance(
     hub: &Hub,
     id: &str,
     work: &Work,
-    target: &Target,
+    target: &mut Target,
 ) -> Result<(Step, bool)> {
     if work.kind == Action::Connect {
+        if work.runtime == "antigravity" {
+            let local = current(config)?;
+            ensure!(
+                work.target(&local)?.plan == target.plan,
+                "plan fixture changed"
+            );
+            if let Some(scenario) = target.plan
+                && !target.checked
+            {
+                antigravity::connect(&local, scenario).await?;
+                // Retry a lost hub acknowledgment without another ACP session.
+                target.checked = true;
+            }
+        }
         let reply = hub
             .post(
                 &format!("runner-logins/{id}/subscription"),

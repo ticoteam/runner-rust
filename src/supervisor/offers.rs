@@ -8,7 +8,9 @@ enum Gate {
     Logins,
     Linux,
     Inbox,
+    Grants,
     Computer,
+    Antigravity,
     Burst,
 }
 use Gate::*;
@@ -28,6 +30,7 @@ const OFFERS: &[(&str, Gate, i8)] = &[
     ("model_subscriptions_v1", Base, 29),
     ("inbox_rewrites_v1", Inbox, 5),
     ("inbox_rewrites_v2", Inbox, 4),
+    ("attempt_credentials_v1", Grants, 12),
     ("model_subscription_activation_v1", Base, 27),
     ("threads_v1", Base, 26),
     ("harness_allocation_v1", Base, 25),
@@ -37,9 +40,12 @@ const OFFERS: &[(&str, Gate, i8)] = &[
     ("plan_switch_resume_v1", Base, 18),
     ("voice_sessions_v1", Base, 17),
     ("push_hints_v1", Base, 16),
+    ("voice_session_resume_v1", Base, 15),
     ("voice_inputs_v1", Base, 14),
     ("relay_hints_v1", Base, 13),
+    ("antigravity_plan_v1", Antigravity, 10),
     ("burst_preparation_v1", Base, 7),
+    ("antigravity_acp_v1", Antigravity, 6),
     ("compute_jobs_v1", Linux, 3),
     ("plan_usage_v1", Base, 20),
     ("computer_logins_v1", Computer, 37),
@@ -49,6 +55,8 @@ const OFFERS: &[(&str, Gate, i8)] = &[
 pub(super) struct Enabled {
     pub logins: bool,
     pub inbox: bool,
+    pub grants: bool,
+    pub antigravity: bool,
     pub computer: bool,
     pub burst: bool,
 }
@@ -63,6 +71,8 @@ impl Enabled {
                     Linux => cfg!(target_os = "linux"),
                     Logins => self.logins,
                     Inbox => self.inbox,
+                    Grants => self.grants,
+                    Antigravity => self.antigravity,
                     Computer => self.computer,
                     Burst => self.burst,
                 }

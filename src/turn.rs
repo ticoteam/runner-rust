@@ -1,13 +1,14 @@
 mod authority;
 mod capacity;
 mod capture;
+mod grant;
 mod handoff;
 mod leases;
 mod process;
 mod settlement;
 mod voice;
 use crate::{
-    accounts::{Accounts, Lease},
+    accounts::{Accounts, Lease, antigravity},
     continuity,
     delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
     drain::Gate,
@@ -50,11 +51,21 @@ struct Admission {
     resumable: bool,
 }
 
+#[derive(Debug)]
+struct NotSpawned;
+
+impl std::fmt::Display for NotSpawned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider process was not started")
+    }
+}
+
 struct Worker {
     last_attempt: String,
     capture: Option<capture::Capture>,
     claude: bool,
     child: process::Fixture,
+    plan_home: Option<antigravity::Home>,
     _fixture: Option<tempfile::NamedTempFile>,
     output: process::Output,
     stderr: process::Stderr,
@@ -87,6 +98,7 @@ impl Worker {
         relay: &crate::integrations::Lease,
         python_pi: bool,
         mut adapter: Adapter,
+        plan_home: Option<antigravity::Home>,
     ) -> Result<Self> {
         let root = paths.home.as_path();
         let folder = paths.folder.as_path();
@@ -109,7 +121,14 @@ impl Worker {
             fixture = Some(script);
             cmd
         } else {
-            let mut cmd = Command::new(std::env::current_exe()?);
+            let mut executable = std::env::current_exe()?;
+            if matches!(runtime, "claude" | "claude-code")
+                && settings["synthetic_case"] == "missing-child"
+            {
+                // A regular executable file can never contain a child path.
+                executable.push("missing-child");
+            }
+            let mut cmd = Command::new(executable);
             cmd.args([
                 "__synthetic",
                 runtime,
@@ -121,17 +140,21 @@ impl Worker {
         adapter.configure_mcp(runtime, relay, root, &mut cmd)?;
         cmd.args(adapter.args());
         paths.configure(&mut cmd);
+        if let Some(home) = &plan_home {
+            home.configure(&mut cmd)?;
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = process::Fixture::spawn(&mut cmd)?;
+        let mut child = process::Fixture::spawn(&mut cmd).context(NotSpawned)?;
         let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
             last_attempt: String::new(),
             capture: None,
             claude: matches!(runtime, "claude" | "claude-code"),
             child,
+            plan_home,
             _fixture: fixture,
             output,
             stderr,
@@ -178,7 +201,16 @@ impl Worker {
     // Only the open handshake can run before admission. The batch which
     // establishes the session contains the prompt and stays behind /started.
     async fn prepare(&mut self, prompt: &str, store: &Store, id: &str) -> Result<Vec<Effect>> {
-        let mut batch = self.adapter.begin(prompt);
+        let batch = self.adapter.begin(prompt);
+        self.open_session(batch, store, id).await
+    }
+
+    async fn open_session(
+        &mut self,
+        mut batch: Vec<Effect>,
+        store: &Store,
+        id: &str,
+    ) -> Result<Vec<Effect>> {
         let mut held = Vec::new();
         while self.adapter.opening() {
             ensure!(self.adapter.active(), "provider rejected session");
@@ -367,6 +399,7 @@ struct Report {
     spoke: bool,
     busy: Option<Value>,
     continues: bool,
+    yielded: bool,
     refused: bool,
     undelivered: Vec<(String, String)>,
 }
@@ -392,6 +425,9 @@ impl Report {
         }
         if self.continues {
             body["continues"] = json!(true);
+        }
+        if self.yielded {
+            body["yielded"] = json!(true);
         }
         if self.limit {
             body["limited"] = json!(true);
@@ -429,6 +465,8 @@ pub struct Engine {
     python_pi: bool,
     bot_workspaces: bool,
     synthetic_faults: bool,
+    pub(crate) attempt_grants: bool,
+    pub(crate) burst_fence: watch::Sender<bool>,
     capacity_delay: Duration,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
@@ -452,6 +490,8 @@ impl Engine {
             pressure: Arc::default(),
             leases: Arc::new(leases::Leases::new(&config.url)?),
             renewal: None,
+            attempt_grants: config.integrations["attempt_grants"] == true,
+            burst_fence: watch::Sender::new(false),
             threads: Default::default(),
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
@@ -664,6 +704,7 @@ impl Engine {
         places: bool,
         gate: Gate,
     ) -> Result<()> {
+        grant::sanitize_for_storage(&mut attempt);
         continuity::apply_source(&mut attempt)?;
         let id = segment(attempt["id"].as_str().context("missing attempt id")?)?;
         if shared::finished(&self.store, id)? {
@@ -797,7 +838,11 @@ impl Engine {
                         admission.gate.refused();
                         continue;
                     }
-                    Some("burst_draining") => return Ok(false),
+                    Some("payer_wait") => return Err(LeaseLost.into()),
+                    Some("burst_draining") => {
+                        self.burst_fence.send_replace(true);
+                        return Ok(false);
+                    }
                     _ => return Err(e),
                 },
             }
@@ -806,7 +851,7 @@ impl Engine {
     }
 
     async fn unstarted(&self, id: &str, control: &watch::Receiver<Control>) -> Result<()> {
-        if matches!(*control.borrow(), Control::Drain { .. }) {
+        if *self.burst_fence.borrow() || matches!(*control.borrow(), Control::Drain { .. }) {
             return self.hand_back(id).await;
         }
         let mut body = self.snapshot(json!({"outcome":"interrupted","text":"","last_seq":0}));
@@ -847,6 +892,11 @@ impl Engine {
         gate: Gate,
     ) -> Result<()> {
         let mut control = authority.signal.subscribe();
+        let grant = match grant::bind(attempt) {
+            Ok(None) => None,
+            Ok(Some(value)) if self.attempt_grants => Some(value),
+            _ => return self.unstarted(id, &control).await,
+        };
         let mut start = Start::new(attempt, places);
         if !start.acquire(self, id, &mut control).await? {
             return self.unstarted(id, &control).await;
@@ -888,6 +938,9 @@ impl Engine {
         let mut acknowledged = false;
         let capture = capture::Capture::new(&attempt["config"]);
         let mut providers = choices(&attempt["config"]);
+        if grant.is_some() {
+            providers.truncate(1);
+        }
         let mut skills = crate::services::SkillDelivery::begin(&self.store.0, &self.hub, attempt);
         let mut space = crate::isolation::AttemptSpace::open(
             &self.store,
@@ -956,7 +1009,11 @@ impl Engine {
         );
         let mut options = providers.into_iter().enumerate().peekable();
         while let Some((index, mut settings)) = options.next() {
-            let account = match self.accounts.activate(&self.hub, attempt, &settings).await {
+            let account = match self
+                .accounts
+                .activate(&self.hub, grant.as_ref().unwrap_or(attempt), &settings)
+                .await
+            {
                 Ok(selected) => selected,
                 Err(err) => {
                     report.error = json!(err.to_string());
@@ -993,13 +1050,21 @@ impl Engine {
                     }
                     Err(err) => return Err(err),
                 };
-            admission.resumable = plan.resumable();
+            let mut call = voice::Call::from_attempt(attempt);
+            if let Some(call) = &mut call {
+                call.bind(&self.store, &placed, &mut settings)?;
+            }
+            admission.resumable = plan.resumable() || call.is_some();
             flight::mark(&self.store, id, "placed");
             if !first && !admission.gate.begin(admission.resumable) {
                 report.outcome = "interrupted";
                 break;
             }
-            let keep = plan.keep && !space.disposable() && relay.environment().is_empty();
+            let keep = grant.is_none()
+                && call.is_none()
+                && plan.keep
+                && !space.disposable()
+                && relay.environment().is_empty();
             let key = plan.key.clone();
             flight::mark(&self.store, id, "harness_started");
             let staged = skills.stage().await;
@@ -1024,7 +1089,6 @@ impl Engine {
                 None
             };
             let mut reused = false;
-            let call = voice::Call::from_attempt(attempt);
             let runtime = settings["runtime"].as_str().context("runtime missing")?;
             let maintenance = call.is_none()
                 && settings["compact_first"] == true
@@ -1033,13 +1097,21 @@ impl Engine {
                 && matches!(runtime, "codex" | "pi" | "claude" | "claude-code");
             let mut worker = if let Some(w) = warm.as_mut()
                 && w.skills == skill_dir
+                && w.plan_home.as_ref().map(|h| h.slot) == account.antigravity_slot
                 && w.child.try_wait()?.is_none()
             {
                 w.adapter.refresh_pi_effort(&settings);
                 reused = true;
                 warm.take().unwrap()
             } else {
-                let adapter = Adapter::new(runtime, settings.clone())?;
+                let home = account
+                    .antigravity_slot
+                    .map(|slot| antigravity::Home::new(&self.store, slot))
+                    .transpose()?;
+                let adapter = match &home {
+                    Some(plan) => plan.adapter(settings.clone(), folder)?,
+                    None => Adapter::new(runtime, settings.clone())?,
+                };
                 // Claude already knows its thread ID. Wait for admission before
                 // allocating a cold child unless a maintenance call needs it.
                 if first && !maintenance && matches!(runtime, "claude" | "claude-code") {
@@ -1058,7 +1130,32 @@ impl Engine {
                         break;
                     }
                 }
-                Worker::launch(&paths, &settings, &relay, self.python_pi, adapter)?
+                match Worker::launch(&paths, &settings, &relay, self.python_pi, adapter, home) {
+                    Ok(worker) => worker,
+                    Err(error) if error.is::<NotSpawned>() && acknowledged && first => {
+                        // No prompt reached this provider. Keep the accepted
+                        // admission and never mark a spawn error as a quota hold.
+                        account.finish(&self.hub, id).await?;
+                        report.outcome = "failed";
+                        report.error = json!("Provider process could not be started");
+                        if *control.borrow() != Control::Run
+                            || call.is_some()
+                            || !continuity::may_fallback(attempt, true, false, false)
+                            || options.peek().is_none()
+                        {
+                            break;
+                        }
+                        stream
+                            .append(
+                                "diagnostic",
+                                json!({"text":"Provider did not start. Trying another provider."}),
+                            )
+                            .await?;
+                        first = false;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             };
             worker.attach_capture(&capture, &settings);
             admission.start.allocated();
@@ -1104,8 +1201,14 @@ impl Engine {
                             settings["runtime"].as_str().context("runtime missing")?,
                             settings.clone(),
                         )?;
-                        worker =
-                            Worker::launch(&paths, &settings, &relay, self.python_pi, adapter)?;
+                        worker = Worker::launch(
+                            &paths,
+                            &settings,
+                            &relay,
+                            self.python_pi,
+                            adapter,
+                            None,
+                        )?;
                         worker.attach_capture(&capture, &settings);
                         reused = false;
                     }
@@ -1119,13 +1222,15 @@ impl Engine {
             // Flight facts retain the first observation. Only the child
             // which will receive this prompt determines the warm result.
             flight::fact(&self.store, id, "warm", json!(reused));
-            let prompt = call
-                .as_ref()
-                .map_or_else(|| plan.prompt(&placed), |c| c.primer(worker.claude));
+            let opening = match &call {
+                Some(_) if !worker.claude => worker.adapter.open_voice(),
+                Some(c) => worker.adapter.begin(&c.primer(true)),
+                None => worker.adapter.begin(&plan.prompt(&placed)),
+            };
             let prepared = tokio::select! {
                 biased;
                 _=control.wait_for(|v| *v!=Control::Run)=>None,
-                result=tokio::time::timeout(Duration::from_secs(30),worker.prepare(&prompt,&self.store,id))=>Some(result),
+                result=tokio::time::timeout(Duration::from_secs(30),worker.open_session(opening,&self.store,id))=>Some(result),
             };
             let effects = match prepared {
                 None => {
@@ -1282,7 +1387,9 @@ impl Engine {
                 fallback = Some(settings["harness"].clone());
             }
             session = plan.session(reused);
-            if compacted && session["kind"] == "resumed" {
+            if worker.adapter.voice_resumed() {
+                session = json!({"kind":"resumed","why":null,"detail":null});
+            } else if compacted && session["kind"] == "resumed" {
                 session["why"] = json!("compacted");
             }
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
