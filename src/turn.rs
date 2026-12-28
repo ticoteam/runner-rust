@@ -129,6 +129,7 @@ impl std::fmt::Display for NotSpawned {
 }
 
 struct Worker {
+    directories: crate::isolation::Directories,
     scope: Option<limits::Scope>,
     relay_keys: Vec<String>,
     last_attempt: String,
@@ -236,9 +237,16 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let directories = crate::isolation::Directories::open(paths)?;
         let mut child = process::Fixture::spawn(&mut cmd).context(NotSpawned)?;
+        #[cfg(unix)]
+        ensure!(
+            directories.current(paths),
+            "provider directory changed at spawn"
+        );
         let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
+            directories,
             scope,
             relay_keys: ["SYNTHETIC_RELAY_TOKEN", "TICOAI_GATEWAY_KEY"]
                 .into_iter()
@@ -1479,7 +1487,8 @@ impl Engine {
                 self.keeper.lock().unwrap().resume(&key)
             };
             if let Some(previous) = &mut warm
-                && previous.transcript_missed(&paths.home).await
+                && (!previous.directories.current(&paths)
+                    || previous.transcript_missed(&paths.home).await)
             {
                 if previous.child.try_wait()?.is_none() {
                     previous.child.kill().await?;
@@ -1517,6 +1526,7 @@ impl Engine {
                 && w.adapter.acp_compatible(&settings)
                 && w.adapter.codex_compatible(&settings)
                 && w.adapter.same_claude_release(&settings)
+                && w.directories.current(&paths)
                 && w.child.try_wait()?.is_none()
             {
                 w.adapter.refresh_pi_effort(&settings);

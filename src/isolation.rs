@@ -1,5 +1,8 @@
 //! Working directories for the synthetic providers. All paths live under the
 //! fixture store. The process still runs as the same OS user.
+mod directories;
+pub(crate) use directories::Directories;
+
 use crate::{
     hub::segment,
     jobs::Checkout,

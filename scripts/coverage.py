@@ -2918,6 +2918,29 @@ relate("execute/tests", "tests/fallback_sessions", "expired_gateway_fallback_is_
 relate("execute/tests", "tests/fallback_sessions", "mismatched_harness_never_starts_a_provider_or_fallback",
        "a_harness_on_another_runtime_fails_the_turn_without_starting_any_cli")
 
+relate("follow/tests/fv_trace", "tests/schedules", "update_schedules",
+       "fv_trace_an_update_is_found_launched_once_and_holds_claims")
+relate("follow/tests/fv_trace", "tests/schedules", "update_schedules",
+       "fv_trace_a_check_that_started_before_the_launch_never_undoes_it")
+relate("follow/tests/fv_trace", "tests/schedules", "update_schedules",
+       "fv_trace_a_drain_timeout_defers_the_update_and_gives_claims_back")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_a_released_process_is_taken_by_the_threads_next_turn")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_a_lease_lost_before_release_stops_the_process_and_the_next_turn_starts_fresh")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_a_lease_lost_after_the_handoff_leaves_the_next_turns_process_alone")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_a_lease_lost_after_parking_stops_only_its_own_entry")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_a_turn_still_running_is_never_parked")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_an_interrupted_turn_is_parked_once_it_ends")
+relate("hosts/codex/tests/fv_trace", "tests/schedules", "release_schedules",
+       "fv_trace_an_interrupted_turn_that_never_ends_is_not_parked")
+relate("hosts/claude", "tests/claude_transcript", "a_managed_claude_whose_folder_was_replaced_at_the_same_path_is_replaced",
+       "a_folder_replaced_at_the_same_path_gets_a_new_claude")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

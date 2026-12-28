@@ -165,12 +165,12 @@ async fn release_schedules() {
     for (name, case, script) in [
         ("handoff", "ok", "Park1 ReleaseIf Take2 Park2"),
         ("lost-before-release", "ok", "Lose Park1 Stop1 Fresh2 Park2"),
-        ("lost-kept", "ok", "Park1 LoseKept Take2 Park2 ReleaseIf"),
         (
             "lost-after-park",
             "ok",
-            "Park1 LoseKept ReleaseIf Fresh2 Park2",
+            "Park1 LoseKept Take2 Park2 ReleaseIf",
         ),
+        ("lost-kept", "ok", "Park1 LoseKept ReleaseIf Fresh2 Park2"),
         ("turn-running", "hang", "Refuse1 Stop1 Fresh2 Park2"),
         (
             "interrupt-ends",
@@ -215,7 +215,14 @@ async fn release_case(name: &str, case: &str, script: &str) {
         match step {
             "" => (),
             "Lose" | "LoseKept" => lease.send(Control::Lost).unwrap(),
-            "Interrupt1" => first.as_mut().unwrap().interrupt().await,
+            "Interrupt1" => {
+                let session = first.as_mut().unwrap();
+                session.interrupt().await;
+                assert!(
+                    session.adapter.active(),
+                    "interrupt reply ended the turn early"
+                );
+            }
             "Refuse1" | "GiveUp1" | "Park1" => {
                 let mut session = first.take().unwrap();
                 if step == "GiveUp1" {
@@ -298,7 +305,11 @@ async fn release_case(name: &str, case: &str, script: &str) {
     assert!(!foreign_evicted);
     let survivor = keeper.take("lane").unwrap();
     assert_eq!(survivor.owner, "a2");
-    survivor.live_pid();
+    let survivor_pid = survivor.live_pid();
+    assert_eq!(stopped.len(), usize::from(script.contains("Fresh2")));
+    if script.contains("Take2") {
+        assert_eq!(survivor_pid, pid);
+    }
     let mut child = survivor.child.into_inner();
     child.stdin.take();
     assert!(child.wait().await.unwrap().success());

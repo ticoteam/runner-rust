@@ -335,6 +335,8 @@ fn meanwhile(root: &FsPath, word: &str) -> Result<()> {
             return Ok(());
         }
         "gone" => return Ok(fs::remove_file(transcript(root)?)?),
+        #[cfg(unix)]
+        "refilled" | "replaced" => return refill_home(root, word == "replaced"),
         _ => return Ok(()),
     };
     let mut file = OpenOptions::new().append(true).open(transcript(root)?)?;
@@ -479,5 +481,62 @@ async fn a_managed_claude_goes_on_after_a_stop_row() -> Result<()> {
     let ran = conversation(&["first", "stopped"]).await?;
     ran.completed("first", false, 1);
     ran.completed("stopped", true, 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn refill_home(root: &FsPath, replace: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    fn move_entries(from: &FsPath, to: &FsPath) -> Result<()> {
+        for entry in fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()? {
+            fs::rename(entry.path(), to.join(entry.file_name()))?;
+        }
+        Ok(())
+    }
+
+    let identity = |path: &FsPath| -> Result<(u64, u64)> {
+        let found = fs::metadata(path)?;
+        Ok((found.dev(), found.ino()))
+    };
+    let file = transcript(root)?;
+    let home = file.ancestors().nth(4).context("missing home")?;
+    ensure!(
+        home.parent() == Some(root.join("runner-state/work").as_path()),
+        "unexpected home"
+    );
+    let rows = fs::read(&file)?;
+    let (home_before, file_before) = (identity(home)?, identity(&file)?);
+    let spare = root.join("spare-home");
+    fs::create_dir(&spare)?;
+    fs::set_permissions(&spare, fs::metadata(home)?.permissions())?;
+    move_entries(home, &spare)?;
+    if replace {
+        fs::rename(home, root.join("old-home"))?;
+        fs::rename(&spare, home)?;
+    } else {
+        move_entries(&spare, home)?;
+        fs::remove_dir(&spare)?;
+    }
+    ensure!(
+        (identity(home)? != home_before) == replace,
+        "wrong home identity"
+    );
+    ensure!(
+        transcript(root)? == file && identity(&file)? == file_before,
+        "transcript moved"
+    );
+    ensure!(fs::read(&file)? == rows, "transcript changed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_managed_claude_whose_folder_was_replaced_at_the_same_path_is_replaced() -> Result<()> {
+    let ran = conversation(&["first", "refilled", "replaced", "fourth"]).await?;
+    ran.completed("first", false, 1);
+    ran.completed("refilled", true, 2);
+    ran.completed("replaced", false, 1);
+    ran.completed("fourth", true, 2);
     Ok(())
 }
