@@ -230,9 +230,23 @@ impl Engine {
         self.store.finish(id)
     }
     pub async fn recover(&self) -> Result<()> {
+        let legacy = crate::delivery::compat::import_fixture(&self.store.0)?;
         self.delivery
             .recover(&self.store.0, self.publisher())
             .await?;
+        for saved in legacy {
+            let id = &saved.attempt;
+            match self.delivery.start(&self.store.0, id, self.publisher()) {
+                Err(e) if e.is::<LeaseLost>() => continue,
+                opened => {
+                    opened?.finish().await?;
+                }
+            }
+            self.hub
+                .post(&format!("attempts/{id}/complete"), &saved.body, &saved.key)
+                .await?;
+            crate::delivery::compat::complete(&self.store.0, id)?;
+        }
         for entry in std::fs::read_dir(self.store.0.join("pending"))? {
             let path = entry?.path();
             if path.extension().is_none_or(|x| x != "json") {
@@ -337,6 +351,11 @@ impl Engine {
             let relay = self.integrations.start_turn(id, &settings).await?;
             let keep = !fresh && relay.environment().is_empty();
             let key = state::session(attempt, &settings);
+            if let Ok(Some(dir)) =
+                crate::services::prepare_skills(&self.store.0, &self.hub, attempt).await
+            {
+                settings["skill_roots"] = json!([dir]);
+            }
             let path = self.store.0.join("threads").join(format!("{key}.json"));
             let folder = self.store.0.join("work").join(&key);
             ensure!(!folder.is_symlink());
@@ -378,8 +397,18 @@ impl Engine {
             let prompt = if first && session != "new" {
                 prompt.to_owned()
             } else {
-                format!("{}{}", history(attempt, 8192), prompt)
+                format!(
+                    "{}{}",
+                    history(attempt, 8192),
+                    crate::services::prompt(attempt)
+                )
             };
+            let prompt =
+                if let Some(goal) = crate::services::task_goal(&self.store.0, &key, attempt)? {
+                    format!("{prompt}\n{goal}")
+                } else {
+                    prompt
+                };
             report = Report {
                 account: Some(account),
                 ..Default::default()

@@ -1,0 +1,293 @@
+//! Services consume synthetic assignments and a loopback-only Hub.
+//! Only fixed fixture operations are performed on this machine.
+mod prompts;
+mod skills;
+mod watchers;
+mod workers;
+
+pub use prompts::{PromptState, goal_event, prompt, task_goal, waiting_on};
+pub use skills::{bundle_sha, prepare_skills};
+pub use watchers::{WatchSpec, events, watchers};
+pub use workers::{Searches, broad_search, drain_rewrites, rewrite_result};
+
+use crate::{
+    hub::{Hub, segment},
+    manifest, state,
+};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use tokio::time::Instant;
+
+fn hash(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+fn items(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn rows(assignments: &Value) -> &[Value] {
+    items(assignments.get("assignments").unwrap_or(assignments))
+}
+
+fn subdir(parent: &Path, name: &str) -> Result<PathBuf> {
+    let path = parent.join(segment(name)?);
+    if !path.try_exists()? {
+        match fs::create_dir(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+    }
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "expected a private directory"
+    );
+    Ok(path)
+}
+
+fn config(entry: &Value) -> &Value {
+    entry.get("config").unwrap_or(entry)
+}
+
+fn declared(entry: &Value) -> Result<Value> {
+    match &entry["manifest"] {
+        Value::String(yaml) => manifest::parse(yaml),
+        Value::Object(_) => Ok(entry["manifest"].clone()),
+        Value::Null => Ok(config(entry).clone()),
+        _ => anyhow::bail!("invalid bot manifest"),
+    }
+}
+
+fn eligible(entry: &Value) -> bool {
+    entry["state"].as_str().is_none_or(|s| s == "active")
+        && !matches!(
+            string(&entry["onboarding_state"]),
+            "needs_onboarding" | "needs_setup"
+        )
+        && entry["assigned_here"] != false
+}
+
+pub fn readiness(assignments: &Value) -> Value {
+    let mut bots = BTreeMap::new();
+    let mut runtimes = BTreeMap::new();
+    for entry in rows(assignments) {
+        let Ok(name) = segment(string(&entry["bot"])) else {
+            continue;
+        };
+        let expected = config(entry);
+        let runtime = string(&expected["runtime"]);
+        let supported = matches!(
+            runtime,
+            "claude" | "claude-code" | "codex" | "antigravity" | "agy" | "pi"
+        );
+        let installed = supported && entry["installed"] != false;
+        let account = match string(&entry["sign_in"]) {
+            "missing" if entry["subscribed"] == true => "ready",
+            "missing" => "missing",
+            "failed" | "rejected" => "failed",
+            _ => "ready",
+        };
+        let mut problems = Vec::new();
+        if !installed {
+            problems.push("Runtime unavailable");
+        }
+        if account != "ready" && entry["subscribed"] != true {
+            problems.push("Synthetic sign-in unavailable");
+        }
+        let present = entry["repository_present"] != false;
+        if !present && entry["relationship_worker"] != true {
+            problems.push("Missing checkout");
+        }
+        let valid = declared(entry).is_ok_and(|doc| {
+            ["name", "runtime", "model"]
+                .iter()
+                .all(|k| doc[*k].is_null() || expected[*k].is_null() || doc[*k] == expected[*k])
+                && watchers(&doc["watchers"]).is_ok()
+        });
+        if !valid {
+            problems.push("Invalid configuration or drift");
+        }
+        let mut row = json!({
+            "ready":problems.is_empty(), "runtime":runtime,"model":string(&expected["model"]),
+            "repository":format!("fixtures/{name}"),"repository_present":present,
+            "configuration_valid":valid, "repository_revision":string(&entry["repository_revision"]),
+            "profile":string(&entry["profile"]), "sign_in":account, "problems":problems,"warnings":[]
+        });
+        if !entry["published"].is_null() {
+            row["published"] = entry["published"].clone();
+        }
+        let mut names = BTreeSet::new();
+        let commands = ["commands", "repo_commands", "skill_commands"]
+            .iter()
+            .flat_map(|k| items(&entry[*k]))
+            .filter_map(|cmd| {
+                let name = string(&cmd["name"]);
+                if name.is_empty() || !names.insert(name) {
+                    return None;
+                }
+                Some(json!({"kind":"harness","name":name,
+                    "args":string(&cmd["args"]).chars().take(100).collect::<String>(),
+                    "help":string(&cmd["help"]).chars().take(80).collect::<String>()}))
+            })
+            .take(30)
+            .collect::<Vec<_>>();
+        if !commands.is_empty() {
+            row["commands"] = json!(commands);
+        }
+        if supported {
+            runtimes.entry(runtime).or_insert_with(|| {
+                json!({
+                    "installed":installed, "authenticated":account,
+                    "goals":matches!(runtime, "codex"|"claude"|"claude-code")
+                })
+            });
+        }
+        bots.insert(name, row);
+    }
+    json!({"schema_version":1, "bots":bots, "runtimes":runtimes,
+        "worktrees":true, "worktree_waits":true, "worktree_recovery":true, "isolated":false})
+}
+
+const BEGIN: &str = "<!-- tico:standing";
+const END: &str = "<!-- /tico:standing -->";
+
+pub fn instructions(original: &str, stateless: bool) -> Result<String> {
+    ensure!(original.len() <= 100_000, "instructions too large");
+    let policy = if stateless {
+        "Keep no memory between turns."
+    } else {
+        "Keep durable notes in the bot's own workspace."
+    };
+    let managed = format!(
+        "{BEGIN} -->\nAct on reversible steps. Ask for approval before external actions. {policy}\n{END}"
+    );
+    match (original.find(BEGIN), original.find(END)) {
+        (Some(left), Some(right)) if left < right => {
+            ensure!(
+                original.matches(BEGIN).count() == 1 && original.matches(END).count() == 1,
+                "duplicate managed section"
+            );
+            Ok(format!(
+                "{}{}{}",
+                &original[..left],
+                managed,
+                &original[right + END.len()..]
+            ))
+        }
+        (None, None) => Ok(format!("{}\n\n{managed}\n", original.trim_end())),
+        _ => anyhow::bail!("incomplete managed section"),
+    }
+}
+
+pub struct Services {
+    directory: PathBuf,
+    hub: Hub,
+    due: BTreeMap<(String, String), Instant>,
+    published: BTreeSet<String>,
+    searches: Searches,
+}
+
+impl Services {
+    pub fn new(root: &Path, hub: Hub) -> Result<Self> {
+        Ok(Self {
+            directory: subdir(&state::temporary(root)?, "services")?,
+            hub,
+            due: BTreeMap::new(),
+            published: BTreeSet::new(),
+            searches: Searches::default(),
+        })
+    }
+
+    /// Each assignment supplies its synthetic watcher output, publication
+    /// result and optional instruction text. No repository code is executed.
+    pub async fn tick(&mut self, assignments: &Value) -> Result<Value> {
+        let mut reports = Vec::new();
+        let mut errors = Vec::new();
+        let mut sent = Vec::new();
+        let mut changed = BTreeMap::new();
+        let mut bytes = 0;
+        let mut pending = false;
+        let mut valid = BTreeSet::new();
+        for row in rows(assignments) {
+            let Ok(bot) = segment(string(&row["bot"])) else {
+                continue;
+            };
+            if row["assigned_here"] == false {
+                continue;
+            }
+            let path = row["checkout_id"].as_str().unwrap_or(bot);
+            if row["burst_guest"] != true
+                && row["repository_present"] != false
+                && row["backlog"] == true
+                && row["access_refused"] != true
+                && row["push_ok"] == true
+                && self.published.insert(path.to_owned())
+            {
+                sent.push(bot);
+            }
+            if let Some(raw) = row["instructions"].as_str()
+                && let Ok(content) = instructions(raw, config(row)["stateless"] == true)
+            {
+                let record = self.directory.join(format!("{}.json", hash(bot)));
+                let size = serde_json::to_vec(&content)?.len() + bot.len() + 4;
+                if state::read::<String>(&record).ok().as_ref() != Some(&content) {
+                    if changed.len() >= 100 || bytes + size > 600_000 {
+                        pending = true;
+                    } else {
+                        state::write(&record, &content)?;
+                        bytes += size;
+                        changed.insert(bot, content);
+                    }
+                }
+            }
+            if !eligible(row) || row["repository_present"] == false {
+                continue;
+            }
+            let specs = declared(row).and_then(|doc| watchers(&doc["watchers"]));
+            let Ok(specs) = specs else {
+                errors.push(json!({"bot":bot,"error":"invalid watcher declaration"}));
+                continue;
+            };
+            for spec in specs {
+                let key = (bot.to_owned(), spec.name.clone());
+                valid.insert(key.clone());
+                let now = Instant::now();
+                if self.due.get(&key).is_some_and(|deadline| *deadline > now) {
+                    continue;
+                }
+                self.due
+                    .insert(key, now + std::time::Duration::from_secs(spec.every));
+                let sample = &row["watcher_results"][&spec.name];
+                if !sample.is_object() {
+                    continue;
+                }
+                match self.watch(bot, &spec, sample).await {
+                    Ok(report) => reports.push(report),
+                    Err(_) => errors
+                        .push(json!({"bot":bot,"name":spec.name,"error":"watcher report failed"})),
+                }
+            }
+        }
+        self.due.retain(|key, _| valid.contains(key));
+        let end = self.searches.observe(assignments);
+        let rewrites = if assignments["inbox_rewrites"] == true {
+            drain_rewrites(&self.hub).await?
+        } else {
+            0
+        };
+        Ok(
+            json!({"watchers":reports,"errors":errors,"backlog":sent,"stop_searches":end,
+            "agent_instructions":changed,"more":pending,"rewrites":rewrites}),
+        )
+    }
+}

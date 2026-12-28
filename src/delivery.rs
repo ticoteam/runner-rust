@@ -1,6 +1,7 @@
 //! Disk-backed streams for a synthetic hub. Each attempt has one ordered publisher
 //! and a separate uploader. Only the uploader waits on the network.
 
+pub mod compat;
 mod journal;
 pub mod notices;
 mod pace;

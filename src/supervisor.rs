@@ -1,0 +1,480 @@
+//! One owner for claiming, admission and draining. Workers own their leases.
+use crate::{
+    delivery::notices::{self, Notice, Notices},
+    hub::{Claim, Heartbeat, Hub, Listing, Refusal, segment},
+    jobs::{Jobs, Probes, SideJobs, assignment_key},
+    lifecycle::{Follower, Update},
+    services::{self, Services},
+    state::Config,
+    turn::{Control, Engine},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, mpsc, watch},
+    task::JoinSet,
+    time::{Instant, sleep, sleep_until},
+};
+use uuid::Uuid;
+
+async fn listen(hub: Hub, send: mpsc::Sender<Notice>) {
+    let mut decoder = Notices::default();
+    let mut failures = 0;
+    loop {
+        let start = Instant::now();
+        if let Ok(mut response) = hub.events(decoder.cursor()).await {
+            while let Ok(Some(chunk)) = response.chunk().await {
+                let Ok(messages) = decoder.feed(&chunk) else {
+                    break;
+                };
+                for m in messages {
+                    if send.send(m).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        decoder.disconnect();
+        if start.elapsed() >= Duration::from_secs(30) {
+            failures = 0;
+        }
+        let delay = notices::reconnect(
+            failures,
+            start.elapsed(),
+            None,
+            f64::from(Uuid::new_v4().as_bytes()[0]) / 255.,
+        );
+        failures = failures.saturating_add(1);
+        tokio::select! {_=send.closed()=>return,_=sleep(delay)=>()}
+    }
+}
+
+struct Active {
+    bot: String,
+    wake: Arc<Notify>,
+    control: watch::Sender<Control>,
+}
+struct Supervisor {
+    config: Config,
+    engine: Engine,
+    jobs: Jobs,
+    side: SideJobs,
+    services: Services,
+    active: BTreeMap<String, Active>,
+    turns: JoinSet<(String, Result<()>)>,
+    assigned: BTreeSet<String>,
+    background: JoinSet<(String, Result<()>)>,
+    update: Follower,
+    desired: String,
+    deferred: Option<Instant>,
+    start: Instant,
+    limit: usize,
+    places: bool,
+    lanes: bool,
+    closing: bool,
+    assignments: Value,
+    pending: Option<(String, Value, Instant)>,
+}
+
+async fn compute(jobs: Jobs, hub: Hub, row: Listing) -> Result<()> {
+    let id = segment(&row.id)?;
+    let path = format!("runners/compute/{id}");
+    let input = hub.get(&path).await?;
+    ensure!(
+        input["id"] == id
+            && row
+                .assigned_at
+                .as_deref()
+                .is_none_or(|at| input["assigned_at"] == at),
+        "stale assignment"
+    );
+    let at = input["assigned_at"].as_str().unwrap_or_default();
+    let mut start = json!({"state":"running","log":""});
+    if !at.is_empty() {
+        start["assigned_at"] = json!(at);
+    }
+    if hub
+        .post(&path, &start, &assignment_key("start", id, at))
+        .await?["stop"]
+        == true
+    {
+        return Ok(());
+    }
+    let receipt = jobs.run(&input).await?;
+    hub.post(&path, &receipt, &assignment_key("end", id, at))
+        .await?;
+    jobs.acknowledge(id, at)
+}
+
+impl Supervisor {
+    async fn maintain(&mut self) -> Result<()> {
+        let hub = &self.engine.hub;
+        if let Ok(rows) = hub.get("runners/assignments").await {
+            self.assignments = rows;
+        }
+        let mut readiness = services::readiness(&self.assignments);
+        readiness["runtimes"] = self.engine.accounts.readiness();
+        let work = self.jobs.report();
+        readiness["compute"] = work["readiness"]["compute"].clone();
+        let updates = self.services.tick(&self.assignments).await?;
+        let local = Config::open(&self.config.path)?;
+        self.engine.integrations.set_screen(local.screen);
+        if let Some(screen) = self.engine.integrations.screen_status() {
+            readiness["screen"] = screen;
+        }
+        let mut body = json!({"version":"0.5.4","capacity":self.config.capacity,
+            "platform":std::env::consts::OS,"readiness":readiness,
+            "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":{},
+            "profiles":self.config.profiles.keys().collect::<Vec<_>>(),"compute_running":work["compute_running"],
+            "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
+                "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
+        let started = Instant::now();
+        let mut tries = 0;
+        let heartbeat: Heartbeat = loop {
+            tries += 1;
+            match hub.post("runners/heartbeat", &body, "").await {
+                Ok(value) => break serde_json::from_value(value)?,
+                Err(e) => {
+                    let Some(r) = e.downcast_ref::<Refusal>() else {
+                        return Err(e);
+                    };
+                    if r.status == 413
+                        && let Some(map) = body["agent_instructions"].as_object_mut()
+                        && !map.is_empty()
+                    {
+                        let keep = map.len() / 2;
+                        *map = std::mem::take(map).into_iter().take(keep).collect();
+                        continue;
+                    }
+                    if r.status == 422 {
+                        let mut stripped = false;
+                        for key in [
+                            "isolated",
+                            "screen",
+                            "compute",
+                            "worktree_recovery",
+                            "worktree_waits",
+                            "worktrees",
+                        ] {
+                            if r.detail.contains(key) {
+                                stripped |= body["readiness"]
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove(key)
+                                    .is_some();
+                            }
+                        }
+                        for key in ["profiles", "compute_running", "mail_agent_instructions"] {
+                            if r.detail.contains(key) {
+                                stripped |= body.as_object_mut().unwrap().remove(key).is_some();
+                            }
+                        }
+                        let caps = body["capabilities"].as_array_mut().unwrap();
+                        let old = caps.len();
+                        caps.retain(|v| !r.detail.contains(v.as_str().unwrap()));
+                        if stripped || caps.len() < old {
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        self.engine.store.flight(
+            "runner.heartbeat",
+            json!({"ok":true,"tries":tries,"ms":started.elapsed().as_millis()}),
+        )?;
+        self.engine.integrations.heartbeat(&heartbeat);
+        self.engine
+            .reap(heartbeat.end_kept.as_deref().unwrap_or_default());
+        self.limit = heartbeat
+            .turns_at_once
+            .unwrap_or(self.config.capacity)
+            .min(self.config.capacity);
+        self.places = heartbeat.start_places == Some(true);
+        self.closing |= heartbeat.restart == Some(true)
+            || heartbeat
+                .burst_lease
+                .is_some_and(|b| b.draining || b.run_seconds == 0);
+        if let Some(list) = heartbeat.compute_jobs {
+            self.jobs.reconcile(&json!(list))?;
+            for row in list {
+                if row.stop {
+                    self.jobs.stop(&row.id);
+                    continue;
+                }
+                if self
+                    .jobs
+                    .renew(&row.id, row.assigned_at.as_deref().unwrap_or(""))
+                    || self.closing
+                    || !self.assigned.insert(row.id.clone())
+                {
+                    continue;
+                }
+                let jobs = self.jobs.clone();
+                let client = hub.clone();
+                self.background
+                    .spawn(async move { (row.id.clone(), compute(jobs, client, row).await) });
+            }
+        }
+        for progress in self.jobs.progress() {
+            let id = segment(progress["id"].as_str().context("missing job id")?)?;
+            if let Ok(reply) = hub
+                .post(&format!("runners/compute/{id}"), &progress, "")
+                .await
+                && reply["stop"] == true
+            {
+                self.jobs.stop(id);
+            }
+        }
+        for row in heartbeat.worktree_actions.unwrap_or_default() {
+            let op = row["operation"]
+                .as_str()
+                .or_else(|| row["action"].as_str())
+                .context("missing action")?;
+            let result = self.jobs.worktree(op, &row).await;
+            if let Some(id) = row["id"].as_str() {
+                let id = segment(id)?;
+                let answer = result.unwrap_or_else(|_| json!({"state":"failed"}));
+                hub.post(
+                    &format!("runners/worktrees/{id}"),
+                    &answer,
+                    &format!("worktree:{id}"),
+                )
+                .await?;
+            }
+        }
+        let events = self
+            .side
+            .tick(self.start.elapsed().as_secs(), &self.config.integrations)
+            .await?;
+        for row in events["reports"].as_array().into_iter().flatten() {
+            hub.post(
+                row["path"].as_str().context("invalid service report")?,
+                &row["body"],
+                "",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn claim(&mut self) -> Result<bool> {
+        let mut body = json!({"next_run":true,"busy_bots":[]});
+        if self.lanes {
+            body["busy_lanes"] = json!(self.active.keys().collect::<Vec<_>>());
+        } else {
+            body["busy_bots"] = json!(
+                self.active
+                    .values()
+                    .map(|v| &v.bot)
+                    .collect::<BTreeSet<_>>()
+            );
+        }
+        if self.places {
+            body["start_places"] = json!(true);
+        }
+        let replay = self
+            .pending
+            .take()
+            .filter(|(_, _, t)| t.elapsed() < Duration::from_secs(60));
+        let repeated = replay.is_some();
+        let (key, body, at) =
+            replay.unwrap_or_else(|| (Uuid::new_v4().to_string(), body, Instant::now()));
+        let answer: Claim = match self.engine.hub.post("jobs/claim", &body, &key).await {
+            Ok(v) => serde_json::from_value(v)?,
+            Err(e) => {
+                if let Some(r) = e.downcast_ref::<Refusal>() {
+                    if r.retry() {
+                        self.pending = Some((key, body, at));
+                        return Ok(false);
+                    }
+                    if r.status == 422 && (self.places || self.lanes) {
+                        if self.places && (r.detail.contains("start_places") || !self.lanes) {
+                            self.places = false;
+                        } else {
+                            self.lanes = false;
+                        }
+                        return Ok(true);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if let Some(burst) = answer.burst_lease {
+            self.closing |= burst.draining || burst.run_seconds == 0;
+        }
+        let Some(map) = answer.attempt else {
+            return Ok(false);
+        };
+        let mut attempt = Value::Object(map);
+        if repeated {
+            attempt["start_reserved"] = json!(false);
+        }
+        let bot = segment(attempt["bot"].as_str().context("missing bot")?)?.to_owned();
+        let id = segment(attempt["id"].as_str().context("missing attempt")?)?;
+        let lane = format!("{}|{}", bot, attempt["lane"].as_str().unwrap_or("main"));
+        if self.closing || self.active.contains_key(&lane) {
+            self.engine
+                .hub
+                .post(
+                    &format!("attempts/{id}/complete"),
+                    &json!({"outcome":"interrupted","last_seq":0,"text":""}),
+                    &format!("complete:{id}"),
+                )
+                .await?;
+            return Ok(false);
+        }
+        let (control, _) = watch::channel(Control::Run);
+        let wake = Arc::new(Notify::new());
+        self.active.insert(
+            lane.clone(),
+            Active {
+                bot,
+                control: control.clone(),
+                wake: wake.clone(),
+            },
+        );
+        let engine = self.engine.clone();
+        let places = self.places;
+        self.turns
+            .spawn(async move { (lane, engine.run(attempt, control, wake, places).await) });
+        Ok(true)
+    }
+
+    async fn drive(&mut self, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
+        self.engine.recover().await?;
+        let (tx, mut hints) = mpsc::channel(128);
+        let _listener = tokio::spawn(listen(self.engine.hub.clone(), tx));
+        tokio::pin!(shutdown);
+        let mut heartbeat = Instant::now();
+        let mut next = heartbeat;
+        let mut backoff = Duration::from_millis(250);
+        let mut idle = false;
+        loop {
+            let busy = !self.active.is_empty() || !self.assigned.is_empty();
+            if self.closing && !busy && self.pending.is_none() {
+                break;
+            }
+            if once && idle && !busy && self.pending.is_none() {
+                break;
+            }
+            if self
+                .deferred
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(120))
+                && busy
+            {
+                self.update.defer(self.update.observe());
+                self.deferred = None;
+            }
+            let allow = self.update.allow_claim(busy);
+            if self.update.state == Update::Updating {
+                let result = self
+                    .engine
+                    .hub
+                    .post("synthetic/update", &json!({"release":self.desired}), "")
+                    .await;
+                let accepted = result.is_ok_and(|v| v["accepted"] == true);
+                self.update.finished(accepted);
+                if accepted {
+                    self.closing = true;
+                    continue;
+                }
+            }
+            let capacity = self.active.len() < self.limit;
+            let ask = allow && ((!self.closing && capacity && !idle) || self.pending.is_some());
+            tokio::select! {
+                biased;
+                _=&mut shutdown,if !self.closing=>{
+                    self.closing=true;
+                    self.jobs.close(true);
+                    for active in self.active.values(){active.control.send_replace(Control::Interrupt);}
+                    for id in &self.assigned{self.jobs.stop(id);}
+                },
+                Some(done)=self.turns.join_next()=>{
+                    let (lane,result)=done?;
+                    self.active.remove(&lane);
+                    result?;
+                    next=Instant::now();
+                    idle=false;
+                },
+                Some(done)=self.background.join_next()=>{
+                    let (id,result)=done?;
+                    self.assigned.remove(&id);
+                    result?;
+                },
+                _=sleep_until(heartbeat),if !self.closing=>{
+                    let result=self.maintain().await;
+                    if let Err(e)=result {
+                        if once || !e.downcast_ref::<Refusal>().is_some_and(Refusal::retry){return Err(e)}
+                        heartbeat=Instant::now()+Duration::from_secs(2);
+                        next=heartbeat;
+                    }else{heartbeat=Instant::now()+Duration::from_secs(15);}
+                },
+                _=sleep_until(next),if ask=>{
+                    if self.claim().await?{
+                        backoff=Duration::from_millis(250);
+                        next=Instant::now();
+                    }else{
+                        idle=once && self.pending.is_none();
+                        next=Instant::now()+backoff;
+                        backoff=(backoff*2).min(Duration::from_secs(2));
+                    }
+                },
+                Some(hint)=hints.recv()=>{
+                    self.engine.integrations.notice(&hint).await?;
+                    if hint.channels.contains(&"claim"){next=Instant::now();idle=false;}
+                    if hint.channels.iter().any(|c|*c!="claim"){heartbeat=Instant::now();}
+                    if let Some(release)=hint.data["release"].as_str().filter(|s|!s.is_empty() && *s!="dev" && *s!=self.desired){
+                        self.desired=release.into();
+                        self.update.decide(self.update.observe(),true);
+                        self.deferred=Some(Instant::now());
+                    }
+                    for active in self.active.values(){if hint.wakes_turn(&active.bot){active.wake.notify_one();}}
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>) -> Result<()> {
+    let engine = Engine::new(&config)?;
+    let _lock = engine.store.acquire()?;
+    let jobs = Jobs::new(&engine.store.0)?;
+    jobs.probes(Probes {
+        work_bytes: Some(32 << 30),
+        docker_bytes: None,
+        residue: 0,
+    });
+    let services = Services::new(&engine.store.0, engine.hub.clone())?;
+    let mut runner = Supervisor {
+        limit: config.capacity,
+        config,
+        engine,
+        jobs,
+        services,
+        side: SideJobs::default(),
+        active: BTreeMap::new(),
+        assigned: BTreeSet::new(),
+        turns: JoinSet::new(),
+        background: JoinSet::new(),
+        update: Follower::default(),
+        desired: String::new(),
+        deferred: None,
+        start: Instant::now(),
+        places: false,
+        lanes: true,
+        closing: false,
+        assignments: json!([]),
+        pending: None,
+    };
+    let result = runner.drive(once, shutdown).await;
+    runner.side.shutdown().await;
+    result
+}

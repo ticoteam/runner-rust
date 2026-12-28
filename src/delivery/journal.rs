@@ -18,6 +18,12 @@ pub(super) struct Flight {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Entry {
+    Import {
+        ack: u64,
+        fingerprint: String,
+        rows: Vec<Row>,
+    },
+    Completed,
     Append(Vec<Row>),
     Sending(Flight),
     Ack(u64),
@@ -26,6 +32,8 @@ pub(super) enum Entry {
 
 #[derive(Default)]
 pub(super) struct Replay {
+    pub fingerprint: Option<String>,
+    pub complete: bool,
     pub rows: VecDeque<Row>,
     pub ack: u64,
     pub flight: Option<Flight>,
@@ -40,6 +48,26 @@ impl Replay {
 
     fn apply(&mut self, entry: Entry) -> Result<()> {
         match entry {
+            Entry::Import {
+                ack,
+                fingerprint,
+                rows,
+            } => {
+                ensure!(
+                    self.end() == 0 && self.fingerprint.is_none(),
+                    "repeated import"
+                );
+                self.ack = ack;
+                self.fingerprint = Some(fingerprint);
+                self.apply(Entry::Append(rows))?;
+            }
+            Entry::Completed => {
+                ensure!(
+                    self.fingerprint.is_some() && self.rows.is_empty(),
+                    "premature completion"
+                );
+                self.complete = true;
+            }
             Entry::Append(rows) => {
                 // A local write may have raced with a lease-loss response.
                 for row in rows {

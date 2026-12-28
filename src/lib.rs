@@ -9,3 +9,5 @@ pub mod accounts;
 pub mod integrations;
 pub mod synthetic;
 pub mod turn;
+pub mod services;
+pub mod supervisor;
