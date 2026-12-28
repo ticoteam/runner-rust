@@ -349,6 +349,10 @@ async fn route(
             }
             json!({"accepted":true})
         }
+        ["attempts", "lost", "complete"] => {
+            assert_eq!(body["outcome"], "interrupted");
+            return bad(StatusCode::CONFLICT, "stale_lease");
+        }
         ["attempts", id, "complete"] => {
             assert_eq!(k, format!("complete:{id}"));
             assert_eq!(

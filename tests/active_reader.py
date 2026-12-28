@@ -154,9 +154,9 @@ def runner(*claims, pause_upload=False, expected_exit=0):
             server.join()
 
 
-def wait(hub, path, *, active=True):
+def wait(hub, path, *, active=True, seconds=9):
     # Sample between barriers too. The first claim may still be in transit.
-    deadline = time.monotonic() + 9
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if active:
             assert in_flight(directory) > 0, f"false idle before {path}"
@@ -223,6 +223,10 @@ def lost():
         _, renew = wait(hub, "lost/renew")
         check(1, lost="running")
         renew.put(({"error": {"code": "stale_lease"}}, 409))
+        body, done = wait(hub, "lost/complete", seconds=16)
+        assert body["outcome"] == "interrupted" and body["text"] == ""
+        check(1, lost="running")
+        done.put(({"error": {"code": "stale_lease"}}, 409))
     check(0, lost="historical")
     with runner(pause_upload=True):
         pass

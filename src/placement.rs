@@ -363,6 +363,9 @@ pub async fn renew(hub: Hub, id: String, control: watch::Sender<Control>, lease:
             break;
         }
         sleep((left / 2).min(Duration::from_secs(10))).await;
+        if *control.borrow() == Control::Lost {
+            return;
+        }
         let sent = Instant::now();
         if sent >= deadline {
             break;

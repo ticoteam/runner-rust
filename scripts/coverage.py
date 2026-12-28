@@ -952,6 +952,22 @@ relate("drive", "tests/runner", "overload_can_clear_fall_back_or_end_without_ser
        "a_model_at_capacity_is_a_limit_before_the_bot_acts_and_a_continuation_after")
 
 
+relate("drive", "tests/runner", "a_held_inputs_request_cannot_block_the_first_provider_delta",
+       "a_slow_inputs_read_does_not_hold_back_the_first_text")
+relate("drive", "tests/buffered_finish", "refused_renewal_keeps_the_answer_without_more_goal_or_input_reads",
+       "an_answer_that_finished_while_the_computer_slept_is_handed_in_completed_after_the_renewal_is_refused")
+relate("drive", "tests/buffered_finish", "refused_inputs_stop_polling_and_renewal_while_output_drains",
+       "an_inputs_refusal_heard_before_the_renewer_still_reads_out_the_finished_answer")
+relate("drive", "tests/buffered_finish", "partial_output_alone_expires_and_reports_the_loss",
+       "a_lost_lease_on_a_model_still_working_ends_the_turn_after_a_short_read")
+
+
+LINKS[("lanes.rs", "an_older_server_loses_only_the_field_it_refuses")].extend([
+    ("tests/runner.rs", "heartbeat_retries_only_the_rejected_capabilities_and_capacity"),
+    ("src/supervisor/heartbeat.rs", "backup_stamp_and_capability_holds_expire_independently"),
+])
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

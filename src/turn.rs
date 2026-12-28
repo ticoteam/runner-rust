@@ -1,3 +1,4 @@
+mod authority;
 mod capacity;
 mod handoff;
 mod leases;
@@ -665,7 +666,7 @@ impl Engine {
         if lease <= 0. {
             control.send_replace(Control::Lost);
         }
-        let mut lost = control.subscribe();
+        let authority = authority::Authority::new(control.clone());
         let mut supervisors = tokio::task::JoinSet::new();
         // The handle belongs to this single attempt. No mutable registry
         // or ID lookup can stop a later occupant of the same lane.
@@ -693,7 +694,7 @@ impl Engine {
         // Keep the reservation and its renewal alive while recovering the
         // failed worker. The failed future is dropped before reopening its log.
         let work = async {
-            let run = running.execute(id, &attempt, control.clone(), wake, places, gate);
+            let run = running.execute(id, &attempt, &authority, wake, places, gate);
             match std::panic::AssertUnwindSafe(run).catch_unwind().await {
                 Ok(outcome) => outcome,
                 Err(_) => running.recover_pending(id, true).await,
@@ -701,7 +702,7 @@ impl Engine {
         };
         let result = tokio::select! {
             biased;
-            _=lost.wait_for(|v|*v==Control::Lost)=>Err(LeaseLost.into()),
+            _=authority.revoked()=>Err(LeaseLost.into()),
             result=work=>result,
         };
         supervisors.shutdown().await;
@@ -824,12 +825,12 @@ impl Engine {
         &self,
         id: &str,
         attempt: &Value,
-        signal: watch::Sender<Control>,
+        authority: &authority::Authority,
         wake: Arc<Notify>,
         places: bool,
         gate: Gate,
     ) -> Result<()> {
-        let mut control = signal.subscribe();
+        let mut control = authority.signal.subscribe();
         let mut start = Start::new(attempt, places);
         if !start.acquire(self, id, &mut control).await? {
             return self.unstarted(id, &control).await;
@@ -840,12 +841,16 @@ impl Engine {
             resumable: false,
         };
         let publisher = self.publisher();
+        let refused = authority.refused.clone();
+        let signal = authority.signal.clone();
         let stream = self.delivery.start(&self.store.0, id, move |upload| {
             let value = publisher(upload);
             let tx = signal.clone();
+            let refused = refused.clone();
             async move {
                 let receipt = value.await?;
                 if matches!(receipt, Receipt::Lost) {
+                    refused.notify_one();
                     tx.send_replace(Control::Lost);
                 }
                 Ok(receipt)
@@ -1183,15 +1188,17 @@ impl Engine {
                     &stream,
                     &mut control,
                     &wake,
-                    (id, effects),
+                    (id, effects, authority),
                     &mut report,
                 )
                 .await?;
             }
-            if let Some(handoff) = report.handoff.take() {
+            let lost = *control.borrow() == Control::Lost;
+            if !lost && let Some(handoff) = report.handoff.take() {
                 handoff.finish(&worker.adapter).await?;
             }
-            if report.outcome == "completed"
+            if !lost
+                && report.outcome == "completed"
                 && !space.disposable()
                 && (settings["files"]["publish"].is_array()
                     || settings["synthetic_integrations"]["files"] == true)
@@ -1204,7 +1211,7 @@ impl Engine {
             if after_action {
                 report.limit = false;
             }
-            if let Some(account) = report.account.take() {
+            if !lost && let Some(account) = report.account.take() {
                 if !after_action
                     && report.outcome == "failed"
                     && let Some(busy) = &report.busy
@@ -1237,13 +1244,15 @@ impl Engine {
                 session["why"] = json!("compacted");
             }
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
-            if features.source
+            if !lost
+                && features.source
                 && ((report.limit && (report.used_tool || has_text))
                     || (features.capacity && after_action))
             {
                 source_continuation = plan.source(thread);
             }
-            report.continues = features.capacity
+            report.continues = !lost
+                && features.capacity
                 && after_action
                 && report.outcome == "failed"
                 && thread.is_some()
@@ -1256,7 +1265,8 @@ impl Engine {
                 && report.provider_ended
                 && thread.is_some()
                 && report.undelivered.is_empty();
-            if keep
+            if !lost
+                && keep
                 && (report.outcome == "completed" || ended_interrupt)
                 && worker.adapter.phase() == Phase::Ended
                 && worker.child.try_wait()?.is_none()
@@ -1264,7 +1274,8 @@ impl Engine {
                 worker.last_attempt = id.to_owned();
                 parked = Some((key, worker));
             }
-            if !continuity::may_fallback(attempt, report.limit, report.used_tool, has_text)
+            if lost
+                || !continuity::may_fallback(attempt, report.limit, report.used_tool, has_text)
                 || report.meter.full()
                 || options.peek().is_none()
             {
@@ -1405,10 +1416,10 @@ impl Engine {
         stream: &Stream,
         control: &mut watch::Receiver<Control>,
         wake: &Notify,
-        request: (&str, Vec<Effect>),
+        request: (&str, Vec<Effect>, &authority::Authority),
         report: &mut Report,
     ) -> Result<()> {
-        let (id, mut effects) = request;
+        let (id, mut effects, authority) = request;
         let mut sent = HashSet::new();
         let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
         let mut carrying = false;
@@ -1418,10 +1429,25 @@ impl Engine {
         let mut inputs = FuturesUnordered::new();
         let mut overloads = 0;
         let mut grace = None;
+        let mut started = false;
         loop {
+            if started && *control.borrow() == Control::Lost {
+                return worker
+                    .buffered(stream, report, &self.store, id, effects)
+                    .await;
+            }
             worker
                 .apply(effects, stream, report, &self.store, id)
                 .await?;
+            if !started {
+                started = true;
+                authority.read_started();
+            }
+            if *control.borrow() == Control::Lost {
+                return worker
+                    .buffered(stream, report, &self.store, id, Vec::new())
+                    .await;
+            }
             // A steer response is not proof of delivery. The matching main-thread
             // userMessage may arrive before that response or during interruption.
             let carried = carrying && worker.adapter.turn_id().is_some() && worker.adapter.active();
@@ -1510,7 +1536,13 @@ impl Engine {
                     None=>worker.finish_exit().await?,
                 },
                 _=timer,if grace.is_none()=>Vec::new(),
-                latest=monitor.next(),if watching=>worker.adapter.check_goal(&latest?),
+                latest=monitor.next(),if watching=>match latest {
+                    Err(error) if error.is::<LeaseLost>() => {
+                        authority.signal.send_replace(Control::Lost);
+                        Vec::new()
+                    }
+                    result => worker.adapter.check_goal(&result?),
+                },
                 _=control.changed(),if grace.is_none()=>Vec::new(),
                 _=async{if let Some(t)=grace{sleep_until(t).await}},if grace.is_some()=>{
                     let _=worker.child.kill().await;
@@ -1524,7 +1556,9 @@ impl Engine {
                     Vec::new()
                 },
                 Some(answer)=inputs.next(),if can_poll && !inputs.is_empty()=>{
-                    if let Ok(body)=answer{
+                    if answer.as_ref().is_err_and(|e| e.downcast_ref::<Refusal>().is_some_and(Refusal::lost)) {
+                        authority.signal.send_replace(Control::Lost);
+                    } else if let Ok(body)=answer{
                         for message in body["messages"].as_array().into_iter().flatten(){
                             let mid=segment(message["id"].as_str().context("missing input id")?)?;
                             if report.undelivered.len() >= 100 {break;}
@@ -1547,6 +1581,7 @@ impl Engine {
                 },
             }
         }
+        authority.read_finished();
         if worker.adapter.goal_controlled() {
             report.outcome = "completed";
         }

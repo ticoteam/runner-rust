@@ -110,6 +110,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         continue;
                     }
                 }
+                if case == "buffered-finish" {
+                    send(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"a","delta":"Buffered "}}),
+                    )?;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !std::path::Path::new(".finish-synthetic-turn").is_file() {
+                        anyhow::ensure!(std::time::Instant::now() < until, "fixture marker absent");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
                 if case == "slow-input" {
                     std::thread::sleep(std::time::Duration::from_millis(1800));
                 }
