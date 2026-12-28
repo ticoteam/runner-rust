@@ -31,18 +31,21 @@ enum Stage {
     PausedAfterFinish,
     Restored,
     Drain,
+    Finish,
 }
 
 #[derive(Default)]
 struct Record {
     stage: Stage,
     beats: Vec<(Stage, Value)>,
+    restart: Option<String>,
     claims: Vec<Stage>,
     starts: Vec<String>,
     results: Vec<(String, Value)>,
 }
 
 struct Hub {
+    modern: bool,
     record: Mutex<Record>,
     changed: Notify,
     hint: Notify,
@@ -117,14 +120,29 @@ async fn respond(
                     json!({"turns_at_once":0})
                 }
                 Stage::Restored => json!({}),
-                Stage::Drain => json!({"restart":true}),
+                Stage::Finish => {
+                    assert!(r.restart.is_some());
+                    assert_eq!(body["restart"]["since"].as_str(), r.restart.as_deref());
+                    json!({"turns_at_once":0})
+                }
+                Stage::Drain => {
+                    if let Some(since) = body["restart"]["since"].as_str() {
+                        chrono::DateTime::parse_from_rfc3339(since).unwrap();
+                        let stamp = r.restart.get_or_insert_with(|| since.to_owned());
+                        assert_eq!(stamp.as_str(), since);
+                        json!({})
+                    } else {
+                        assert!(r.restart.is_none());
+                        json!({"restart":true})
+                    }
+                }
             }
         }
         ["jobs", "claim"] => {
             let offered = r.beats.last().expect("heartbeat before admission").0;
             r.claims.push(offered);
             let i = r.claims.len();
-            if i > 4 {
+            if i > 4 + usize::from(!hub.modern) {
                 json!({"attempt":null})
             } else {
                 let id = format!("test-{i}");
@@ -152,8 +170,18 @@ async fn respond(
 
 #[tokio::test]
 async fn a_missing_turn_limit_reopens_all_machine_places_after_a_pause() -> Result<()> {
+    capacity(true).await
+}
+
+#[tokio::test]
+async fn an_old_hub_can_offer_another_turn_during_a_busy_restart() -> Result<()> {
+    capacity(false).await
+}
+
+async fn capacity(modern: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub {
+        modern,
         record: Mutex::default(),
         changed: Notify::new(),
         hint: Notify::new(),
@@ -166,7 +194,7 @@ async fn a_missing_turn_limit_reopens_all_machine_places_after_a_pause() -> Resu
         .route("/api/v2/config", get(|| async { Json(json!({})) }))
         .route(
             "/api/v2/runners/desired",
-            get(|| async { Json(json!({"features":{}})) }),
+            get(move || async move { Json(json!({"features":{"runner_drain":modern}})) }),
         )
         .route(
             "/api/v2/runners/assignments",
@@ -215,24 +243,39 @@ async fn a_missing_turn_limit_reopens_all_machine_places_after_a_pause() -> Resu
     hub.wait("three concurrent results", |r| r.results.len() >= 4)
         .await?;
     hub.advance(Stage::Drain).await?;
-    hub.receipts.add_permits(3);
+    hub.wait("restart acknowledgement", |r| r.restart.is_some())
+        .await?;
+    // One completion opens a machine place while two turns are still held.
+    // Only a hub without immediate drain can fill that place.
+    if modern {
+        hub.receipts.add_permits(3);
+    } else {
+        hub.receipts.add_permits(1);
+        hub.wait("another result before the old-hub window closes", |r| {
+            r.results.len() == 5
+        })
+        .await?;
+        hub.advance(Stage::Finish).await?;
+        hub.receipts.add_permits(3);
+    }
     let exit = timeout(Duration::from_secs(10), runner.wait()).await??;
     server.abort();
     ensure!(exit.success());
     let record = hub.record.lock().unwrap();
-    assert_eq!(
-        record.claims,
-        [
-            Stage::Serial,
-            Stage::Restored,
-            Stage::Restored,
-            Stage::Restored
-        ]
-    );
+    let mut expected = vec![
+        Stage::Serial,
+        Stage::Restored,
+        Stage::Restored,
+        Stage::Restored,
+    ];
+    if !modern {
+        expected.push(Stage::Drain);
+    }
+    assert_eq!(record.claims, expected);
     assert!(record.beats.iter().all(|(_, capacity)| capacity == 3));
-    assert_eq!(record.starts.len(), 4);
-    assert_eq!(record.results.len(), 4);
-    for i in 1..=4 {
+    assert_eq!(record.starts.len(), expected.len());
+    assert_eq!(record.results.len(), expected.len());
+    for i in 1..=expected.len() {
         let id = format!("test-{i}");
         assert!(record.starts.contains(&id));
         assert!(

@@ -81,7 +81,9 @@ async fn heartbeat(State(hub): State<Arc<Hub>>) -> Json<Value> {
     let mut trace = hub.trace.lock().unwrap();
     let restart = trace.notice.is_some();
     if restart {
-        trace.restart = Some(Instant::now());
+        // A later heartbeat can acknowledge the same restart while the
+        // original start decision is pending. Time the first request.
+        trace.restart.get_or_insert_with(Instant::now);
     }
     Json(json!({"turns_at_once":2,"start_places":true,"restart":restart}))
 }

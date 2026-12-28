@@ -106,3 +106,15 @@ deferred busy status reports as waiting to satisfy the request schema.
 Clock changes during a run, two-hour escalation with
 changing causes, and supervisor behavior at every drain boundary remain
 unverified.
+
+## Explicit restart from the heartbeat
+
+The measurement revision 71b658e closed admission immediately. The development follow-up gives an explicit restart its own [state](../src/supervisor/heartbeat.rs). With simulated supervision disabled, the runner keeps serving work. Otherwise it records the first request and exits when its turns finish, after the usual cleanup. While busy it sends the original UTC timestamp as `restart.since`. The ordinary field negotiation can omit that object without discarding the request.
+
+With `runner_drain`, the existing update clock closes claims immediately and returns queued work. Without it, ordinary claims can continue while busy for up to 1,200 monotonic seconds. That deadline closes claims and leaves active turns running. A repeated request cannot extend the window. An idle runner never waits out the window. New maintenance and background jobs pause, and a competing simulated updater launch is suppressed.
+
+* [Heartbeat unit checks](../src/supervisor/heartbeat.rs) exercise the 1,199 and 1,200 second boundaries and rollback for ten minutes.
+* [Capacity checks](../tests/heartbeat_capacity.rs) keep three completions unacknowledged. A legacy hub can fill a freed place while the other two turns remain. The modern hub sees a timestamp and no more claims. [Pending admission](../tests/drain_start.rs) checks two already granted starts and measures from the first restart request.
+* [Idle restart](../tests/runner.rs) toggles simulated supervision while offering identical work. No real supervisor or installer runs.
+
+These tests leave open a main-branch update already running, transitions between old and new drain support while a restart is pending, and a restart while a non-repeatable background job outlives all provider turns.

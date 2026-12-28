@@ -52,6 +52,7 @@ struct Data {
     fail_completion: usize,
     refused_results: Vec<(String, Value)>,
     release: bool,
+    request_restart: bool,
     wait_for_copy: bool,
     check_background: bool,
     ended_background: bool,
@@ -231,7 +232,9 @@ async fn route(
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
             let mut reply = json!({"start_places":!hub.legacy,"performance":hub.performance});
-            if hub.wait_for_copy && body["worktrees"][0]["backed_up"].is_string() {
+            if hub.request_restart
+                || (hub.wait_for_copy && body["worktrees"][0]["backed_up"].is_string())
+            {
                 reply["restart"] = json!(true);
             }
             if hub.check_background {
@@ -591,6 +594,30 @@ impl Fixture {
         );
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn an_idle_runner_only_accepts_a_restart_with_simulated_supervision() -> Result<()> {
+    for supervised in [true, false] {
+        let f = Fixture::new(vec![attempt("waiting", "codex", "ok")]).await?;
+        f.hub.lock().unwrap().request_restart = true;
+        let path = f.root.path().join("runner.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        config["integrations"] = json!({"follow":{"supervised":supervised}});
+        std::fs::write(&path, serde_json::to_vec(&config)?)?;
+        f.run(true).await?;
+        let hub = f.hub.lock().unwrap();
+        assert!(!hub.beats.is_empty());
+        assert!(hub.beats.iter().all(|body| body.get("restart").is_none()));
+        if supervised {
+            assert_eq!(hub.queue.len(), 1);
+            assert!(hub.start_bodies.is_empty());
+        } else {
+            assert_eq!(hub.saved["complete:waiting"]["outcome"], "completed");
+        }
+        assert_eq!(hub.updates, 0);
+    }
+    Ok(())
 }
 
 #[tokio::test]

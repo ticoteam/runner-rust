@@ -2987,6 +2987,13 @@ relate("runner", "src/supervisor/polling", "queued_notices_and_full_claims_alter
 relate("gittests", "src/jobs/worktrees/session", "parking_only_removes_the_unchanged_original",
        "cleanup_keeps_a_replacement_at_the_recorded_parking_path")
 
+relate("runner", "src/supervisor/heartbeat", "repeated_restart_requests_cannot_extend_the_old_hub_claim_window",
+       "old_servers_keep_the_restart_claim_window")
+relate("runner", "src/supervisor/heartbeat", "restart_timestamp_survives_heartbeat_rollback",
+       "a_restart_under_way_rides_on_the_heartbeat_and_an_older_server_gets_it_held_back")
+supplement("runner", "tests/heartbeat_capacity", "an_old_hub_can_offer_another_turn_during_a_busy_restart",
+           "old_servers_keep_the_restart_claim_window")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

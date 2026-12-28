@@ -4,6 +4,49 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
+/// A supervisor restart request survives a missing field on a later beat.
+/// Only the advertised RFC 3339 timestamp uses wall time.
+#[derive(Default)]
+pub(super) struct Restart {
+    request: Option<(Instant, String)>,
+    modern: bool,
+}
+
+impl Restart {
+    pub fn configure(&mut self, features: &Value) {
+        self.modern = features["runner_drain"] == true;
+    }
+
+    pub fn request(&mut self) {
+        self.request.get_or_insert_with(|| {
+            (
+                Instant::now(),
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            )
+        });
+    }
+
+    pub fn pending(&self) -> bool {
+        self.request.is_some()
+    }
+
+    pub fn draining(&self) -> bool {
+        self.pending() && self.modern
+    }
+
+    pub fn blocks_claims(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|(at, _)| self.modern || at.elapsed() >= Duration::from_secs(1200))
+    }
+
+    pub fn describe(&self, body: &mut Value) {
+        if let Some((_, since)) = &self.request {
+            body["restart"] = json!({"since":since});
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Part {
     Capability(String),
@@ -427,6 +470,53 @@ mod tests {
             "readiness":{"isolated":false,"compute":{},"runtimes":{"codex":{"credential_source":"computer","account":{},"five_hour":{},"weekly":{},"model_weekly":{}}}},
             "agent_instructions":{"a":"A","b":"B","c":"C","d":"D"},"mail_agent_instructions":{"a":"A"}})
     }
+    #[tokio::test(start_paused = true)]
+    async fn repeated_restart_requests_cannot_extend_the_old_hub_claim_window() {
+        let mut restart = Restart::default();
+        assert!(!restart.blocks_claims());
+        restart.request();
+        assert!(!restart.blocks_claims());
+        tokio::time::advance(Duration::from_secs(1199)).await;
+        restart.request();
+        assert!(!restart.blocks_claims());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(restart.blocks_claims());
+        assert!(!restart.draining());
+
+        let mut immediate = Restart::default();
+        immediate.configure(&json!({"runner_drain":true}));
+        assert!(!immediate.blocks_claims());
+        immediate.request();
+        assert!(immediate.blocks_claims() && immediate.draining());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_timestamp_survives_heartbeat_rollback() {
+        let mut restart = Restart::default();
+        let mut negotiation = Negotiation::default();
+        let mut body = offer();
+        restart.describe(&mut body);
+        assert!(body.get("restart").is_none());
+        restart.request();
+        restart.describe(&mut body);
+        let stamp = body["restart"].clone();
+        chrono::DateTime::parse_from_rfc3339(stamp["since"].as_str().unwrap()).unwrap();
+        negotiation.prepare(&mut body);
+        assert!(negotiation.adapt(
+            &mut body,
+            &refused("body.restart: Extra inputs are not permitted")
+        ));
+        assert_eq!(body, offer());
+        restart.request();
+        restart.describe(&mut body);
+        negotiation.prepare(&mut body);
+        assert_eq!(body, offer());
+        tokio::time::advance(Duration::from_secs(600)).await;
+        restart.describe(&mut body);
+        negotiation.prepare(&mut body);
+        assert_eq!(body["restart"], stamp);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn indexed_refusals_keep_the_other_features_until_reprobe() {
         let mut negotiation = Negotiation::default();

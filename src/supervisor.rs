@@ -162,6 +162,7 @@ struct Supervisor {
     closing: bool,
     report_shutdown: watch::Sender<bool>,
     negotiation: heartbeat::Negotiation,
+    restart: heartbeat::Restart,
     send_more: bool,
     refreshes: JoinSet<Result<()>>,
     refresh_due: bool,
@@ -260,7 +261,9 @@ impl Supervisor {
         let features = desired
             .as_ref()
             .map_or(&Value::Null, |answer| &answer["features"]);
+        let paused = self.update.draining() || self.restart.pending();
         if desired.is_some() {
+            self.restart.configure(features);
             if self.burst.configure(features) {
                 full = true;
                 polls.hinted(Instant::now());
@@ -291,7 +294,7 @@ impl Supervisor {
         let mut loaded = crate::profiles::reload(&self.config);
         if loaded.fresh
             && loaded.config.integrations["profile_logins"] == true
-            && !self.update.draining()
+            && !paused
             && self.logins.poll(&loaded.config, hub).await?
         {
             loaded = crate::profiles::reload(&loaded.config);
@@ -329,7 +332,7 @@ impl Supervisor {
             false
         };
         let retry_files = self.publications.is_empty();
-        if refreshed && !self.update.draining() {
+        if refreshed && !paused {
             self.engine.catalog.bootstrap(&mut self.assignments).await;
             if self.backlog_pending {
                 self.backlog_pending = false;
@@ -415,7 +418,7 @@ impl Supervisor {
             if local.integrations["departed_sessions"] == true
                 && self.active.is_empty()
                 && !self.engine.has_kept()
-                && !self.update.draining()
+                && !paused
                 && !self.jobs.busy()
                 && reading.mounts.is_empty()
                 && reading.locked.is_empty()
@@ -459,7 +462,7 @@ impl Supervisor {
             readiness["compute"] = work["readiness"]["compute"].clone();
         }
         if let Some(inbox) = &mut self.inbox {
-            inbox.pause(self.update.draining());
+            inbox.pause(paused);
         }
         if local.integrations["claude_login"] != true {
             self.plans = None;
@@ -470,7 +473,7 @@ impl Supervisor {
             )?);
             self.next_plan_poll = Instant::now();
         }
-        if !self.update.draining() {
+        if !paused {
             if let Some(plans) = &mut self.plans {
                 let now = Instant::now();
                 let ask = self.refresh_due || now >= self.next_plan_poll;
@@ -546,6 +549,7 @@ impl Supervisor {
             body["worktrees"] = Value::Array(worktrees);
         }
         self.update.fields(&mut body);
+        self.restart.describe(&mut body);
         self.host
             .update(&self.engine.store.0, &local.integrations, &mut body);
         let kept = self.engine.working();
@@ -602,7 +606,7 @@ impl Supervisor {
             }
         }
         for row in actions {
-            if self.closing || self.update.draining() {
+            if self.closing || self.restart.pending() || self.update.draining() {
                 break;
             }
             if row["action"].is_string() && row["link_id"].is_string() {
@@ -640,7 +644,7 @@ impl Supervisor {
                 .await?;
             }
         }
-        if !self.closing && !self.update.draining() {
+        if !self.closing && !self.restart.pending() && !self.update.draining() {
             if retry_files {
                 if features["run_diagnostics"] == true {
                     let engine = self.engine.clone();
@@ -755,9 +759,14 @@ impl Supervisor {
             .min(256);
         self.engine.slots.set(self.limit);
         self.claims.advertise(heartbeat.start_places);
-        if heartbeat.restart == Some(true) {
-            self.clock.update(Instant::now());
-            self.closing = true;
+        if heartbeat.restart == Some(true)
+            && !self.restart.pending()
+            && self.config.integrations["follow"]["supervised"] != false
+        {
+            self.restart.request();
+            // Give an active turn a chance to report the restart. Repeated
+            // requests must neither reset the clock nor force a busy loop.
+            self.send_more |= !self.active.is_empty();
         }
         if let Some(grant) = heartbeat.burst_lease {
             self.clock.confirm(started, grant);
@@ -766,7 +775,11 @@ impl Supervisor {
         if let Some(list) = heartbeat.compute_jobs {
             self.jobs.reconcile(&json!(list))?;
             for row in list {
-                if self.closing || self.update.draining() || !self.assigned.insert(row.id.clone()) {
+                if self.closing
+                    || self.restart.pending()
+                    || self.update.draining()
+                    || !self.assigned.insert(row.id.clone())
+                {
                     continue;
                 }
                 let jobs = self.jobs.clone();
@@ -782,12 +795,13 @@ impl Supervisor {
 
     fn sync_drain(&mut self, now: Instant) {
         if !self.closing {
-            if self.update.blocks_turns() {
+            if self.restart.draining() || self.update.blocks_turns() {
                 self.clock.update(now);
             } else {
                 self.clock.cancel_update();
             }
-            self.jobs.close(self.update.draining());
+            self.jobs
+                .close(self.restart.pending() || self.update.draining());
         }
     }
 
@@ -826,6 +840,7 @@ impl Supervisor {
         }
         crate::shared::claim(&self.engine.store, id, &attempt)?;
         if self.closing
+            || self.restart.blocks_claims()
             || *self.engine.burst_fence.borrow()
             || self.clock.closed(Instant::now())
             || self.active.contains_key(&lane)
@@ -930,7 +945,8 @@ impl Supervisor {
                 prune = now + Duration::from_secs(15);
             }
             self.engine.diagnostics.set_active(self.active.len());
-            self.closing |= self.clock.burst_closed(now);
+            self.closing |=
+                self.clock.burst_closed(now) || (self.restart.pending() && self.active.is_empty());
             let mut deadline: Option<Instant> = None;
             for active in self.active.values() {
                 match active.gate.poll(&self.clock, now) {
@@ -987,8 +1003,13 @@ impl Supervisor {
             {
                 break;
             }
-            let allow = !self.closing && self.update.allow_claim(busy || self.claims.pending())?;
-            if !self.closing && self.update.launch(&self.engine.hub).await? {
+            let allow = !self.closing
+                && !self.restart.blocks_claims()
+                && self.update.allow_claim(busy || self.claims.pending())?;
+            if !self.closing
+                && !self.restart.pending()
+                && self.update.launch(&self.engine.hub).await?
+            {
                 self.closing = true;
                 continue;
             }
@@ -1082,7 +1103,7 @@ impl Supervisor {
                 _=async {if heartbeat > now {sleep_until(heartbeat).await}},if !self.closing=>{
                     let full = sync || polls.sync_due(Instant::now());
                     let result = self.maintain(&mut polls, full, force || self.send_more).await;
-                    schedule.send_replace(result.is_ok() && !self.update.draining()
+                    schedule.send_replace(result.is_ok() && !self.restart.pending() && !self.update.draining()
                         && !self.closing && !self.clock.closed(Instant::now()));
                     if let Err(e)=result {
                         if once || !e.downcast_ref::<Refusal>().is_some_and(Refusal::retry){return Err(e)}
@@ -1218,6 +1239,7 @@ pub async fn run_with_stops(
         closing: false,
         report_shutdown: watch::Sender::new(false),
         negotiation: heartbeat::Negotiation::default(),
+        restart: heartbeat::Restart::default(),
         send_more: false,
         refreshes: JoinSet::new(),
         refresh_due: false,
