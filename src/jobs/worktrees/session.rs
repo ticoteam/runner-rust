@@ -387,6 +387,9 @@ impl Tree {
         // Never sweep slots found at startup or reuse a recorded name.
         let slots = directory(&self.repo.workspace, ".session-parking")?;
         let slot = slots.join(uuid::Uuid::new_v4().to_string());
+        // Compare across the final capture as well as the move. A writer
+        // with an open file can change it even after the parent is renamed.
+        let before = snapshot::fingerprint(&self.dir, &original).await?;
         ensure!(
             !slot.try_exists()?
                 && identity(&self.dir)? == original
@@ -402,8 +405,16 @@ impl Tree {
         }
         self.finish_park().await?;
         if identity(&slot)? == original {
+            ensure!(
+                snapshot::fingerprint(&slot, &original).await? == before,
+                "session changed during parking, retained in .session-parking"
+            );
             plain_folder(&slot)?;
+            ensure!(identity(&slot)? == original, "parked directory replaced");
             fs::remove_dir_all(&slot)?;
+        } else {
+            // No authority over the replacement or its missing predecessor.
+            ensure!(!prune, "parked directory replaced");
         }
         if prune {
             self.transition("pruning")?;
@@ -527,6 +538,75 @@ impl Tree {
 mod tests {
     use super::*;
     use crate::jobs::{Checkouts, Jobs};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parking_only_removes_the_unchanged_original() -> Result<()> {
+        for change in ["none", "replace", "same-size", "ignored"] {
+            let temporary = tempfile::tempdir()?;
+            let jobs = Jobs::new(temporary.path())?;
+            let row = json!({"repo":"team/project", "task_id":"task",
+                "files":{"a":"original", ".gitignore":"/target/\n"}});
+            for op in ["seed", "sync", "session_open"] {
+                jobs.worktree(op, &row).await?;
+            }
+            let repo = Repository::new(&jobs.root, "team/project")?;
+            let mut session = claim(&jobs.root, repo, "task").await?;
+            let tree = &mut session.tree;
+            let link = fs::read(tree.dir.join(".git"))?;
+            let mut parked = None;
+            let result = tree
+                .park_with(&jobs.root, false, |from, to| {
+                    fs::rename(from, to)?;
+                    match change {
+                        "replace" => {
+                            fs::rename(to, to.with_file_name("aside"))?;
+                            fs::create_dir(to)?;
+                            fs::write(to.join("draft"), "replacement")?;
+                        }
+                        "same-size" => fs::write(to.join("a"), "modified")?,
+                        "ignored" => {
+                            fs::create_dir(to.join("target"))?;
+                            fs::write(to.join("target/late"), "draft")?;
+                        }
+                        _ => {}
+                    }
+                    parked = Some(to.to_path_buf());
+                    Ok(())
+                })
+                .await;
+            let slot = parked.context("checkout did not move")?;
+            assert!(!tree.dir.try_exists()?);
+            assert_eq!(tree.marker.checkout_state, "parked");
+            match change {
+                "none" => {
+                    result?;
+                    assert!(!slot.try_exists()?);
+                }
+                "replace" => {
+                    result?;
+                    assert_eq!(fs::read(slot.with_file_name("aside").join(".git"))?, link);
+                    assert_eq!(fs::read_to_string(slot.join("draft"))?, "replacement");
+                }
+                _ => {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("changed during parking")
+                    );
+                    let (path, expected) = if change == "ignored" {
+                        ("target/late", "draft")
+                    } else {
+                        ("a", "modified")
+                    };
+                    assert_eq!(fs::read_to_string(slot.join(path))?, expected);
+                    tree.check_archive().await?;
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn interrupted_parking_preserves_live_edits_or_restores_a_missing_tree() -> Result<()> {

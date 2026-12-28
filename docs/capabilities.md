@@ -145,7 +145,7 @@ are unknown for this contribution.
 
 ## Admission during heartbeat changes
 
-Follow-up checks awaiting trusted CI on the development branch
+The initial admission sequence and polling checks passed on [x64 at 49dc9b1](https://github.com/ticoteam/runner-rust/actions/runs/52387023551). A separate cleanup test failed. The follow-up also starts with a zero-place limit and repeats each pause across two heartbeat requests. This exercises zero active turns even if settlement of a previous attempt takes longer than expected.
 
 * [The managed capacity fixture](../tests/heartbeat_capacity.rs) exercises the [reference heartbeat sequence](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L2563-L2602). A loopback hub gives a three-place runner one place, pauses admission and omits the limit. It withholds completion receipts and records which heartbeat preceded each claim. The first turn must settle during the pause. Three more must each reach completion before any of their receipts is released. Every heartbeat must still report three places. A final restart request drains the fixture.
 * The [polling tests](../src/supervisor/polling.rs) check that stable bodies omit nested clock and free-space samples, retain array order and serialize keys in order. A separate schedule exercises work availability, a queued hint, a pending claim retry and waking a sleeping poll after a turn finishes.

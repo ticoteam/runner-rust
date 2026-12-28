@@ -126,10 +126,16 @@ fn consecutive() -> Shared {
     // The fixture case selects the provider and belongs to the binding.
     // Vary the message alone so both attempts use the same writer lane.
     let mut first = offer("one", "reaper-sequence");
+    let mut second = offer("two", "reaper-sequence");
+    // Without a task id, task sessions partition by conversation id. The
+    // default for ops instead groups public conversations by bot.
+    for attempt in [&mut first, &mut second] {
+        attempt["config"]["session"] = json!("task");
+    }
     first["message"]["body"] = json!("Exit before replying");
     Arc::new(Mutex::new(Hub {
         offer: Some(first),
-        next: Some(offer("two", "reaper-sequence")),
+        next: Some(second),
         ..Hub::default()
     }))
 }
@@ -325,6 +331,27 @@ async fn an_unconfirmed_exit_refuses_the_next_writer() -> Result<()> {
             .any(|row| row["kind"] == "diagnostic"
                 && row["payload"]["text"]
                     == "Previous provider exit unconfirmed. No replacement started.")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_bot_session_blocks_a_writer_from_another_conversation() -> Result<()> {
+    let hub = consecutive();
+    {
+        let mut state = hub.lock().unwrap();
+        state.offer.as_mut().unwrap()["config"]["session"] = Value::Null;
+        let second = state.next.as_mut().unwrap();
+        second["config"]["session"] = Value::Null;
+        second["conversation"]["id"] = json!("elsewhere");
+    }
+    launch(&hub, "interrupted").await?;
+    let state = hub.lock().unwrap();
+    state.check_slots(true);
+    assert!(state.second_started.is_none());
+    assert_eq!(
+        state.second_result.as_ref().unwrap()["outcome"],
+        "interrupted"
     );
     Ok(())
 }

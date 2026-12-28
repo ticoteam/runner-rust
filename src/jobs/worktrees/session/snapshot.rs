@@ -52,6 +52,46 @@ fn inventory(root: &Path) -> Result<BTreeSet<String>> {
     Ok(files)
 }
 
+// The archive intentionally excludes some build output. Removal needs a
+// separate comparison of *all* files, including ignored ones and the Git link.
+// Never follow a substituted root, open a pipe or read an unbounded cache.
+pub(super) async fn fingerprint(root: &Path, original: &str) -> Result<[u8; 32]> {
+    let root = root.to_owned();
+    let original = original.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        ensure!(super::identity(&root)? == original, "session replaced");
+        let mut names = inventory(&root)?;
+        names.insert(".git".to_owned());
+        let mut remaining = 128 * 1024 * 1024_u64;
+        let mut digest = Sha256::new();
+        for name in names {
+            let path = root.join(&name);
+            let mut options = fs::OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = options.read(true).open(&path)?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.len() <= remaining,
+                "session comparison limit"
+            );
+            digest.update(name.as_bytes());
+            digest.update([0, u8::from(executable(&path)?)]);
+            digest.update(meta.len().to_le_bytes());
+            let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut digest)?;
+            ensure!(copied == meta.len(), "session file changed size");
+            remaining -= copied;
+        }
+        Ok(digest.finalize().into())
+    })
+    .await?
+}
+
 // Feed Git raw bytes and explicit modes. Neither clean filters nor an index
 // stat cache can hide an edit from the final comparison.
 async fn disk_tree(tree: &Tree, names: &[&String]) -> Result<String> {

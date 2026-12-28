@@ -47,9 +47,11 @@ The engine loads a synthetic control at startup. When a Codex child cannot be ke
 
 ## Writer identity during cleanup
 
-The [later managed checks](../tests/codex_reaper.rs) originally switched from one synthetic case to another. That changes the [session identity](../src/state.rs). The [32280c1 run](https://github.com/ticoteam/runner-rust/actions/runs/52380544456) failed both the delayed and unconfirmed replacement checks. Their corrected fixture uses one case with different requests. Before acknowledging each completion the test hub reads the primary slot owned by that attempt from the disposable database in read-only mode. The two attempts must use the same slot for both refusal and delay checks. Changing only the conversation must produce two slots and allow the second start. The observation does not log slot values.
+The [later managed checks](../tests/codex_reaper.rs) originally switched from one synthetic case to another. That changes the [session identity](../src/state.rs). The [32280c1 run](https://github.com/ticoteam/runner-rust/actions/runs/52380544456) failed both the delayed and unconfirmed replacement checks. Their corrected fixture uses one case with different requests. Before acknowledging each completion the test hub reads the primary slot owned by that attempt from the disposable database in read-only mode. The two attempts must use the same slot for both refusal and delay checks. The observation does not log slot values.
 
-These three checks require a new run. Their delay assertion uses the time between starts, so a sufficiently slow claim can satisfy the lower bound by itself. The independent paused-clock keeper tests exercise the wait without relying on wall time.
+[49dc9b1](https://github.com/ticoteam/runner-rust/actions/runs/52387023551) passed both same-slot checks. I expected a change of conversation alone to produce a separate slot. The database showed the same slot twice. The [scope rule](../src/continuity.rs) gives this bot one public session by default. The follow-up tests cover both policies. With task sessions and no task id, the new conversation must have a different slot and start immediately. With the default bot session the second conversation must share the slot and wait for confirmation.
+
+A slow claim could satisfy the time between starts by itself. The [owned child check](../src/turn/process.rs) also polls the actual keeper using the real child's completion watch under paused time. At the six-second diagnostic the same slot must still be pending and an unrelated slot ready. Confirmation must then release the same slot.
 
 ## Limits
 

@@ -2984,6 +2984,9 @@ relate("runner", "src/supervisor/polling", "stable_heartbeat_ignores_clock_and_s
 relate("runner", "src/supervisor/polling", "queued_notices_and_full_claims_alternate_without_idle_delay",
        "a_full_queue_yields_to_maintenance_and_completed_lanes_without_idle_backoff")
 
+relate("gittests", "src/jobs/worktrees/session", "parking_only_removes_the_unchanged_original",
+       "cleanup_keeps_a_replacement_at_the_recorded_parking_path")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

@@ -6,7 +6,9 @@ The follow-up [turn driver](../src/turn.rs) records whole Unix seconds at entry,
 
 The [reader](../src/jobs/worktrees/pushes.rs) matches paths to ready local task registrations, then checks the repository seals, linked checkout and attached branch. It accepts a claimed path alone. A listing must match both the bot owner and the task. Each path contributes at most once. It considers the branch of the checkout under origin and a distinct same-name tracking branch if configured. It counts only Git's exact push update subject at or after entry, up to 1,000 per path. No remote operation is needed to count.
 
-## Evidence pending hosted verification
+## Verification
+
+The checks below passed on [49dc9b1 x64](https://github.com/ticoteam/runner-rust/actions/runs/52387023551). The full run failed a separate cleanup control.
 
 * [Backup fixture](../tests/backup_parity.rs) exercises [a_turn_counts_only_its_own_tasks_pushes](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L2934). A sibling pushes its own branch and main, a second clone advances the task branch, and the original only fetches. Two subsequent local publications should count twice despite duplicate links. A future threshold, wrong owner or task, unsafe path, inconsistent registration and detached checkout must contribute nothing.
 * [Managed tests](../tests/live_features.rs) hold a synthetic Antigravity turn after partial output. The test peer publishes during the turn. A live feature change controls the completion. The loopback hub stores it, holds its reply through another push and feature change, then loses the receipt. The test checks the exact key and bytes on retry. A restart case also refuses the listing, provides only a path on the claim, and stops the first runner while the response is held. The second process must repeat the stored completion without another start or listing. Separate cases exercise disabled and empty results and a mismatched harness without a provider.

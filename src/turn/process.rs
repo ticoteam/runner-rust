@@ -505,6 +505,8 @@ mod tests {
         let start = Instant::now();
         let watch = fixture.watch(ReaperControl::Pending, held);
         let mut reaped = watch.reaped.clone();
+        let pool = Mutex::new(crate::lifecycle::Keeper::<Worker>::default());
+        pool.lock().unwrap().track("slot", reaped.clone());
         assert_eq!(watch.finish().await, Err(reaper::Incomplete::TimedOut));
         assert_eq!(start.elapsed(), reaper::LIMIT);
         assert!(!*reaped.borrow());
@@ -512,8 +514,24 @@ mod tests {
             released.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         );
+        // Poll the real acquisition path without advancing the clock. The
+        // diagnostic must leave only this child's writer slot unavailable.
+        let acquire = |lane| crate::lifecycle::Keeper::acquire(&pool, lane, false);
+        let mut same = std::pin::pin!(acquire("slot"));
+        let mut other = std::pin::pin!(acquire("other"));
+        let context = || TaskContext::from_waker(std::task::Waker::noop());
+        assert!(same.as_mut().poll(&mut context()).is_pending());
+        assert!(matches!(
+            other.as_mut().poll(&mut context()),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(start.elapsed(), reaper::LIMIT);
         // Only a successful wait on the child sets this.
         reaped.wait_for(|gone| *gone).await?;
+        assert!(matches!(
+            same.as_mut().poll(&mut context()),
+            Poll::Ready(Ok(None))
+        ));
         assert!(released.await.is_err(), "resources were released");
         assert_eq!(stdout.read(&mut [0; 1]).await?, 0);
         Ok(())

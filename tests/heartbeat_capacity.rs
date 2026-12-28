@@ -25,6 +25,7 @@ use tokio::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Stage {
     #[default]
+    InitiallyPaused,
     Serial,
     Pause,
     PausedAfterFinish,
@@ -57,6 +58,15 @@ impl Hub {
         })
         .await
         .context(format!("waiting for {label}"))
+    }
+
+    // A heartbeat reaching the hub alone cannot prove its reply was applied.
+    async fn repeat_pause(&self, stage: Stage) -> Result<()> {
+        self.hint.notify_one();
+        self.wait("a second heartbeat while paused", |r| {
+            r.beats.iter().filter(|(s, _)| *s == stage).count() >= 2
+        })
+        .await
     }
 
     async fn advance(&self, stage: Stage) -> Result<()> {
@@ -103,7 +113,9 @@ async fn respond(
             r.beats.push((stage, body["capacity"].clone()));
             match stage {
                 Stage::Serial => json!({"turns_at_once":1}),
-                Stage::Pause | Stage::PausedAfterFinish => json!({"turns_at_once":0}),
+                Stage::InitiallyPaused | Stage::Pause | Stage::PausedAfterFinish => {
+                    json!({"turns_at_once":0})
+                }
                 Stage::Restored => json!({}),
                 Stage::Drain => json!({"restart":true}),
             }
@@ -177,6 +189,13 @@ async fn a_missing_turn_limit_reopens_all_machine_places_after_a_pause() -> Resu
         .arg("run")
         .kill_on_drop(true)
         .spawn()?;
+    // Start empty, so even a one-place admission bug cannot hide behind a
+    // turn whose completion the supervisor has yet to collect.
+    hub.wait("initial pause", |r| !r.beats.is_empty()).await?;
+    hub.repeat_pause(Stage::InitiallyPaused).await?;
+    assert!(hub.record.lock().unwrap().claims.is_empty());
+
+    hub.advance(Stage::Serial).await?;
     hub.wait("first result", |r| !r.results.is_empty()).await?;
     hub.advance(Stage::Pause).await?;
     hub.receipts.add_permits(1);
@@ -189,6 +208,7 @@ async fn a_missing_turn_limit_reopens_all_machine_places_after_a_pause() -> Resu
     .await
     .context("settling the in-flight turn during pause")?;
     hub.advance(Stage::PausedAfterFinish).await?;
+    hub.repeat_pause(Stage::PausedAfterFinish).await?;
     assert_eq!(hub.record.lock().unwrap().claims, [Stage::Serial]);
 
     hub.advance(Stage::Restored).await?;
