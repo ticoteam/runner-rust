@@ -4,6 +4,8 @@
 
 This revision contains explicit lock release and the synthetic effort check. It includes the [heartbeat restart policy](follow.md), [task push attribution](task_pushes.md), [lost upload handling](tool_retry.md), and [managed recovery](managed_restore.md). Treat it as an independent development comparison with a loopback hub and disposable provider processes. Keep [71b658e](review-series.md), 18842cb and later development commits outside its measurements.
 
+**Recommended for the synthetic comparison.** All six verification attempts passed at the recorded revision. The later branch head has separate debug results. Full parity remains unverified.
+
 ## Verification
 
 The tables count each compiled top-level test once per suite. Extra observer invocations, targeted loops and nested child processes do not increase the counts. The x64 workflows check traces against CodexReleaseHost and RunnerUpdateDrain using EveryState and include broken controls. See [what the schedules establish](proof_fidelity.md). The debug workflow also runs lint, formatting and report checks.
@@ -11,8 +13,8 @@ The tables count each compiled top-level test once per suite. Extra observer inv
 | Suite | First attempt | Second attempt |
 | --- | --- | --- |
 | Linux x64 debug | [1,508 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172558/attempts/1) · [phases](results/verify-c10612f-1.json) | [1,508 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172558/attempts/2) · [phases](results/verify-c10612f-2.json) |
-| Linux x64 optimized | [1,508 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172612/attempts/1) · [phases](results/verify-c10612f-optimized-1.json) | [Pending](https://github.com/ticoteam/runner-rust/actions/runs/52396172612/attempts/2) |
-| Linux ARM and macOS 15 | [1,508 and 1,484 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172986/attempts/1) | [Pending](https://github.com/ticoteam/runner-rust/actions/runs/52396172986/attempts/2) |
+| Linux x64 optimized | [1,508 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172612/attempts/1) · [phases](results/verify-c10612f-optimized-1.json) | [1,508 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172612/attempts/2) · [phases](results/verify-c10612f-optimized-2.json) |
+| Linux ARM and macOS 15 | [1,508 and 1,484 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172986/attempts/1) | [1,508 and 1,484 passed](https://github.com/ticoteam/runner-rust/actions/runs/52396172986/attempts/2) |
 
 The macOS suite lacks 24 checks present on Linux ARM. They cover placement and grant timing, synthetic display and compute offers, interpreter-backed Pi, inherited writers and worker termination. These cases remain unverified on macOS. The ARM package-cache loop exercises one selected case 100 additional times per successful workflow attempt.
 
