@@ -322,7 +322,7 @@ def time_cpu():
     return r.ru_utime+r.ru_stime
 
 
-with tempfile.TemporaryDirectory(dir="/tmp") as path, hub() as server:
+with tempfile.TemporaryDirectory(prefix="blood-runner-" if lang=="blood" else "pi-runner-",dir="/tmp") as path, hub() as server:
     # Obtain the build identity before taking per-trial child usage.
     revision=subprocess.check_output(["git","rev-parse","HEAD"],cwd=source,text=True).strip()
     stats=resource.getrusage(resource.RUSAGE_CHILDREN)
