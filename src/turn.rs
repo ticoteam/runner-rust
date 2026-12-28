@@ -889,7 +889,9 @@ impl Engine {
         };
         body["last_seq"] = json!(stream.finish().await?);
         state::write(&path, &body)?;
-        self.complete(id, &body).await.map(drop)
+        self.deliver_result(id, &body, continuity::Receipt::Replayed)
+            .await
+            .map(drop)
     }
 
     pub async fn run(

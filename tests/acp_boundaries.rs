@@ -499,6 +499,14 @@ fn saved(root: &std::path::Path) -> Result<Saved> {
 /// it parks the synthetic login. The case is part of the session's identity,
 /// so every message uses the same one.
 async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
+    managed_schedule(case, bodies, true).await
+}
+
+async fn managed_schedule(
+    case: &str,
+    bodies: &[&str],
+    replay: bool,
+) -> Result<(Record, Vec<Saved>)> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -522,12 +530,22 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
         .with_state(hub.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let pairing = case.starts_with("acp-pair-");
-    hub.record.lock().unwrap().hold = pairing;
+    hub.record.lock().unwrap().hold = pairing && replay;
     let mut sessions = Vec::new();
     for (index, body) in bodies.iter().enumerate() {
         let id = format!("turn-{index}");
+        let history = if pairing && index == 2 {
+            json!([
+                {"id":"turn-0","from_actor":"human:test","body":"Seed boundary"},
+                {"id":"between","from_actor":"human:other","body":"Earlier contribution"},
+                {"id":"turn-1","from_actor":"human:test","body":"Replacement boundary"},
+                {"id":"after","from_actor":"human:other","body":"New contribution"}
+            ])
+        } else {
+            json!([])
+        };
         hub.record.lock().unwrap().queue.push_back(json!({
-            "id":id,"lane":"main","bot":"test","lease_seconds":60,
+            "id":id,"lane":"main","bot":"test","lease_seconds":60,"history":history,
             "config":{"runtime":"antigravity","model":"demo",
                 "reasoning_effort":"medium","synthetic_case":case},
             "message":{"id":id,"from_actor":"human:test","body":body},
@@ -556,7 +574,7 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
                 fs::write(dir.path().join(".finish-synthetic-turn"), b"")?;
             }
         }
-        if pairing && index == 1 {
+        if pairing && replay && index == 1 {
             timeout(Duration::from_secs(15), hub.offered.notified()).await?;
             let conversation = if case == "acp-pair-refusal" {
                 "old-provider"
@@ -572,15 +590,17 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
         let status = timeout(Duration::from_secs(20), runner.wait()).await??;
         ensure!(status.success(), "{case}");
         if pairing && index == 1 {
-            let receipts = hub.completions.lock().unwrap();
-            assert_eq!(receipts.len(), 2);
-            assert_eq!(receipts[0].0, "complete:turn-1");
-            assert_eq!(receipts[0], receipts[1]);
+            if replay {
+                let receipts = hub.completions.lock().unwrap();
+                assert_eq!(receipts.len(), 2);
+                assert_eq!(receipts[0].0, "complete:turn-1");
+                assert_eq!(receipts[0], receipts[1]);
+            }
             let db = Connection::open(root.path().join("runner-state/continuity.sqlite"))?;
             let cursor: String = db.query_row("SELECT cursor FROM bindings", [], |r| r.get(0))?;
             assert_eq!(
                 cursor,
-                if case == "acp-pair-refusal" {
+                if replay || case == "acp-pair-refusal" {
                     "turn-0"
                 } else {
                     "turn-1"
@@ -589,9 +609,14 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
         }
         if pairing {
             let mut prompts = 0;
+            let mut requests = Vec::new();
             for home in fs::read_dir(root.path().join("runner-state/work"))? {
                 for file in fs::read_dir(home?.path())? {
-                    if file?
+                    let file = file?;
+                    if file.file_name() == ".acp-history" {
+                        requests.push(fs::read_to_string(file.path())?);
+                    }
+                    if file
                         .file_name()
                         .to_string_lossy()
                         .starts_with(".acp-prompt-")
@@ -601,6 +626,11 @@ async fn managed(case: &str, bodies: &[&str]) -> Result<(Record, Vec<Saved>)> {
                 }
             }
             assert_eq!(prompts, index + 1, "replayed a provider prompt");
+            if index == 2 {
+                // Counts in the actual provider request, ordered by the four
+                // synthetic history rows in the claim above.
+                assert_eq!(requests, [if replay { "0111" } else { "0001" }]);
+            }
         }
         sessions.push(saved(root.path())?);
     }
@@ -673,6 +703,25 @@ fn check_pairing(root: &std::path::Path, hub: &Hub, expected: &str, proposed: bo
     assert_eq!(cursor, "turn-0");
     assert_eq!(pending, proposed);
     assert_eq!(saved(root)?, vec![(Some(first), Some(expected.into()))]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_next_room_prompt_depends_on_live_acceptance_or_startup_replay() -> Result<()> {
+    for replay in [false, true] {
+        let (record, sessions) = managed_schedule(
+            "acp-pair-work",
+            &[SEED, "Replace conversation", "Read replacement"],
+            replay,
+        )
+        .await?;
+        assert_eq!(record.completed.len(), 3);
+        assert!(record.completed.iter().all(|r| r["outcome"] == "completed"));
+        assert_eq!(record.started.len(), 3);
+        assert!(record.started.iter().all(|key| key == &record.started[0]));
+        assert_eq!(sessions[1], sessions[2]);
+        assert_eq!(sessions[2][0].1.as_deref(), Some("new-provider"));
+    }
     Ok(())
 }
 

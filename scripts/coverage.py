@@ -2776,6 +2776,75 @@ relate("gittests", "src/jobs/worktrees/turn/copying/tests",
        "timeout_after_git_registration_preserves_a_preexisting_private_branch",
        "a_worktree_add_that_runs_out_of_time_leaves_no_locked_checkout_behind")
 
+supplement("gittests", "tests/managed_restore", "a_reopened_task_reports_its_restored_checkout_and_prepare_finishes_it",
+       "a_reopened_task_gets_its_checkout_back_and_keeps_a_leftover_folders_files_beside_it")
+supplement("gittests", "tests/managed_restore", "a_refused_restore_report_is_sent_again_without_moving_the_checkout",
+       "a_restore_retried_after_its_checkout_was_made_keeps_it_and_still_names_the_kept_folder")
+supplement("gittests", "tests/managed_restore", "a_release_keeps_unpublished_work_and_frees_the_checkout_once_pushed",
+       "a_released_tree_with_a_commit_nowhere_upstream_is_kept")
+supplement("worktrees", "tests/managed_restore", "a_release_never_aborts_a_merge",
+       "a_release_tree_mid_merge_is_kept_and_never_aborted")
+supplement("worktrees", "src/supervisor/checkouts/tests", "a_release_waits_for_turns_on_its_task_and_not_for_a_chat",
+       "a_turn_on_the_removed_task_or_on_a_subtask_of_it_holds_its_removal")
+relate("worktrees", "src/supervisor/checkouts/tests", "a_release_waits_for_turns_on_its_task_and_not_for_a_chat",
+       "a_closed_trees_removal_is_not_held_by_another_turn_of_its_bot")
+relate("hosts/claude", "tests/claude_echo", "state_reported_before_each_echo_keeps_the_process",
+       "what_claude_says_of_its_state_before_each_echo_keeps_it_for_every_turn")
+supplement("hosts/claude", "tests/claude_echo", "a_managed_claude_that_echoes_each_prompt_serves_every_turn",
+       "what_claude_says_of_its_state_before_each_echo_keeps_it_for_every_turn")
+relate("hosts/claude", "tests/claude_echo", "work_before_the_echo_is_dropped_and_the_process_is_not_kept",
+       "what_a_kept_claude_says_before_it_reads_the_message_is_not_the_turns_and_it_goes")
+supplement("hosts/claude", "tests/claude_echo", "only_the_main_replay_of_the_written_id_is_an_echo",
+       "what_a_kept_claude_says_before_it_echoes_the_messages_own_id_is_not_the_turns")
+supplement("hosts/claude", "tests/claude_echo", "a_managed_claude_that_spoke_before_its_echo_is_replaced_after_the_turn",
+       "what_a_kept_claude_says_before_it_reads_the_message_is_not_the_turns_and_it_goes")
+supplement("hosts/claude", "tests/claude_echo", "a_managed_claude_that_spoke_before_its_echo_is_replaced_after_the_turn",
+       "what_a_kept_claude_says_before_it_echoes_the_messages_own_id_is_not_the_turns")
+relate("hosts/claude", "tests/claude_echo", "a_first_turn_echoed_without_its_id_completes_but_is_not_kept",
+       "a_claude_that_echoes_a_message_without_its_id_is_not_kept")
+supplement("hosts/claude", "tests/claude_echo", "a_managed_claude_that_echoes_without_the_id_is_replaced_after_the_turn",
+       "a_claude_that_echoes_a_message_without_its_id_is_not_kept")
+relate("hosts/claude", "tests/claude_echo", "another_session_before_or_in_the_echo_fails_the_turn_and_stops_claude",
+       "a_kept_claude_that_names_another_session_fails_the_turn_and_goes")
+supplement("hosts/claude", "tests/claude_echo", "a_managed_claude_in_another_session_fails_the_turn_and_the_next_resumes",
+       "a_kept_claude_that_names_another_session_fails_the_turn_and_goes")
+relate("hosts/claude", "src/providers/claude/echo", "a_prompt_that_is_never_echoed_fails_at_the_bound_however_busy_claude_is",
+       "a_kept_claude_that_never_echoes_the_message_fails_the_turn_in_time_and_goes")
+relate("hosts/claude", "tests/claude_echo", "a_kept_process_that_dies_before_its_echo_fails_without_a_replacement",
+       "a_message_a_kept_claude_took_before_dying_is_never_sent_again")
+supplement("hosts/claude", "tests/claude_echo", "a_managed_claude_that_dies_on_a_prompt_never_gets_it_again",
+       "a_message_a_kept_claude_took_before_dying_is_never_sent_again")
+supplement("profiles", "tests/account_windows", "the_latest_spent_window_within_eight_days_sets_the_hold",
+       "a_spent_window_gives_the_limits_reset")
+supplement("fallback", "tests/account_windows", "a_spent_login_returns_at_its_reset_or_after_a_turn_works",
+       "a_login_out_of_quota_is_ready_again_at_the_providers_reset_or_once_it_works_or_signs_out")
+relate("profiles", "tests/account_windows", "a_spent_model_week_is_kept_beside_the_plan_week_and_holds_nothing_longer",
+       "a_models_own_week_is_kept_beside_the_plans_and_sent_only_to_a_server_that_reads_it")
+relate("accounts", "tests/account_windows", "a_signed_out_read_cannot_clear_a_newer_sign_in",
+       "a_signed_out_read_that_started_before_a_sign_in_leaves_the_new_account")
+supplement("accounts", "tests/account_windows", "a_usage_read_started_before_a_sign_in_change_keeps_nothing",
+       "a_usage_read_that_started_before_a_sign_in_keeps_nothing")
+relate("accounts", "tests/account_windows", "a_usage_read_started_before_a_sign_in_change_keeps_nothing",
+       "a_read_that_started_before_a_sign_out_does_not_keep_its_account")
+supplement("accounts", "tests/account_windows", "only_a_different_account_drops_the_last_ones_windows",
+       "another_account_on_the_same_login_drops_the_last_ones_windows")
+relate("profiles", "tests/account_windows", "signing_out_the_computers_own_login_drops_only_its_windows",
+       "the_computers_own_login_keeps_its_windows_until_it_signs_out")
+supplement("profiles", "tests/account_windows", "a_windows_origin_comes_from_the_login_that_ran_and_not_the_event",
+       "a_window_names_whose_login_it_is_only_as_the_turn_or_the_read_did")
+relate("profiles", "tests/account_windows", "heartbeats_send_origins_and_model_weeks_only_while_the_hub_reads_them",
+       "a_window_is_sent_with_its_origin_only_to_a_server_that_reads_it")
+supplement("profiles", "tests/account_windows", "heartbeats_send_origins_and_model_weeks_only_while_the_hub_reads_them",
+       "a_models_own_week_is_kept_beside_the_plans_and_sent_only_to_a_server_that_reads_it")
+relate("drive", "tests/interrupt_receipt", "an_acknowledged_interruption_is_the_last_durable_row",
+       "an_acknowledged_interruption_is_stored_after_the_rows_drained_before_it")
+relate("drive", "tests/interrupt_receipt", "an_acknowledged_interruption_is_the_last_durable_row",
+       "only_an_acknowledged_interruption_records_the_terminal_recovery_receipt")
+relate("drive", "tests/interrupt_receipt", "a_failed_state_write_keeps_only_the_rows_before_it",
+       "a_failed_drain_write_ends_the_drive_with_the_store_error_and_keeps_only_the_rows_before_it")
+supplement("drive", "tests/interrupt_receipt", "a_joined_text_row_precedes_the_provider_interruption_receipt",
+           "an_acknowledged_interruption_is_stored_after_the_rows_drained_before_it")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

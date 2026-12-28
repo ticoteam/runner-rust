@@ -80,6 +80,16 @@ impl Engine {
 
     /// False means historical only. Do not park a provider for a refused turn.
     pub(super) async fn complete(&self, id: &str, body: &Value) -> Result<bool> {
+        self.deliver_result(id, body, continuity::Receipt::Live)
+            .await
+    }
+
+    pub(super) async fn deliver_result(
+        &self,
+        id: &str,
+        body: &Value,
+        receipt: continuity::Receipt,
+    ) -> Result<bool> {
         // The provisional journal record uses a local crash marker.
         let mut body = std::borrow::Cow::Borrowed(body);
         if body.get("error").is_some() {
@@ -136,7 +146,7 @@ impl Engine {
             return Ok(false);
         }
         flight::mark(&self.store, id, "complete_posted");
-        continuity::settle(&self.store, id, true)?;
+        continuity::finish(&self.store, id, Some(receipt))?;
         shared::finish(&self.store, id)?;
         Ok(true)
     }

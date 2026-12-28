@@ -250,6 +250,23 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
                 )?;
+                if case == "interrupted-fragments" {
+                    let mut batch = Vec::new();
+                    for word in ["first", "second"] {
+                        writeln!(
+                            batch,
+                            "{}",
+                            json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"a","delta":word}})
+                        )?;
+                    }
+                    writeln!(
+                        batch,
+                        "{}",
+                        json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"interrupted"}}})
+                    )?;
+                    std::io::stdout().lock().write_all(&batch)?;
+                    continue;
+                }
                 if matches!(case, "retry-child" | "retry-refused") {
                     let (target, key) = if case == "retry-child" {
                         send(json!({"method":"thread/started","params":{"thread":{
@@ -1092,6 +1109,16 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     anyhow::ensure!(!resumed && thread == "old-provider");
                 } else if body.contains("Read replacement") {
                     anyhow::ensure!(resumed && thread == "new-provider" && resume_calls == 0);
+                    // Keep only marker counts, never the prompt.
+                    let mut history = std::fs::File::create_new(home.join(".acp-history"))?;
+                    for marker in [
+                        "Seed boundary",
+                        "Earlier contribution",
+                        "Replacement boundary",
+                        "New contribution",
+                    ] {
+                        write!(history, "{}", body.matches(marker).count())?;
+                    }
                 } else {
                     anyhow::ensure!(resumed && thread == "new-provider" && resume_calls == 1);
                     if case == "acp-pair-refusal" {

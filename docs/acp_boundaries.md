@@ -158,3 +158,9 @@ Assignment 174 UTC checkpoints on 2026-12-28: source review 18:49:23, call
 sites read 18:50:33, module and hooks drafted 18:53:03, consumers checked
 18:54:39, tests and this document after that. No delegated agents. Token
 use, cost and hosted results are unknown.
+
+## History after an accepted replay
+
+The [live settlement](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/turn.rs#L2319-L2324) records the last completed message. The [startup retry](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L600-L675) marks the attempt synced without writing the cursor. The next [prompt](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/prompt.rs#L771-L781) slices the history included in the claim. There is no additional HTTP history fetch here.
+
+At 50710e8 the rewrite advanced the cursor for both schedules. The follow-up separates accepted replay from live settlement. Both preserve the proved ACP pairing. The managed regression sends the same sequence twice and inspects the next provider request. Four synthetic markers represent the seed, a message between turns, the second turn and a newer contribution. The expected counts in order are 0001 after live acceptance and 0111 after a forced restart and accepted replay. The fixture writes counts only. A failed replay must never launch another provider to redo the turn.

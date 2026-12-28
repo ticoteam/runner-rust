@@ -17,6 +17,7 @@ delivery journal, the saved completion, SQLite and the number of provider proces
 
 | Rewrite test | Exact pinned test |
 | --- | --- |
+| `a_joined_text_row_precedes_the_provider_interruption_receipt` | `an_acknowledged_interruption_is_stored_after_the_rows_drained_before_it` |
 | `an_acknowledged_interruption_is_the_last_durable_row` | `an_acknowledged_interruption_is_stored_after_the_rows_drained_before_it`; positive half of `only_an_acknowledged_interruption_records_the_terminal_recovery_receipt` |
 | `a_stop_never_claims_the_provider_ended_the_turn_itself` | No exact match. Nearest: negative half of `only_an_acknowledged_interruption_records_the_terminal_recovery_receipt`, whose control is a completed turn, not a stop |
 | `a_refused_result_keeps_its_receipt_and_is_never_sent_again` | No exact match. Nearest: `recovery_after_upgrade_skips_finished_history`, which covers only skipping finished history |
@@ -52,8 +53,7 @@ The adapter tracks an outstanding stop request. The driver appends the diagnosti
 
 ## Limits
 
-- The synthetic `unread` case emits only status rows before its end. The pinned check that joined text deltas are
-  stored before the receipt needs a new synthetic case: two deltas, then an interrupted end with no request.
+- The additional `interrupted-fragments` child writes two deltas and the end in one pipe write. The paired test checks one joined text row before the receipt.
 - Voice turns handle their end separately in `src/turn/voice.rs` and are not covered.
 - Only the Codex synthetic protocol is exercised. Process counts use `ps`, so the tests are Unix only.
 

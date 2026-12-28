@@ -1016,10 +1016,19 @@ fn refusal(error: &str, acp: bool) -> Option<&'static str> {
     }
 }
 
-/// Commit all providers of one attempt atomically after the hub accepts its
-/// completion. Losing a lease leaves the old thread with a warning. Replaying
-/// a completion after a crash finds no owners and changes nothing.
+/// Commit all providers of one attempt atomically. Losing a lease leaves
+/// the old thread with a warning. A repeated receipt finds no owners.
 pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
+    finish(store, id, accepted.then_some(Receipt::Live))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Receipt {
+    Live,
+    Replayed,
+}
+
+pub(crate) fn finish(store: &Store, id: &str, receipt: Option<Receipt>) -> Result<()> {
     segment(id)?;
     let mut db = database(store)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1037,12 +1046,15 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
         .collect::<Result<Vec<_>, _>>()?
     };
     for (slot, room, side, proposal) in rows {
-        if let Some(raw) = proposal.filter(|_| accepted) {
+        if let (Some(raw), Some(receipt)) = (proposal, receipt) {
             let next: Proposal = serde_json::from_str(&raw)?;
             let binding = acp::keep(&tx, &next)?;
             let replacement = next.refusal.as_ref().map(|_| Uuid::new_v4().to_string());
+            // Replaying the outbox confirms the stored result and session
+            // identity. Only a live receipt advances the room's read cursor.
             tx.execute(
-                "UPDATE bindings SET owner=NULL,proposal=NULL,thread=?1,cursor=?2,
+                "UPDATE bindings SET owner=NULL,proposal=NULL,thread=?1,
+                 cursor=CASE WHEN ?8 THEN ?2 ELSE cursor END,
                  interrupted=?3,away=0,refusal=?4,nonce=coalesce(?5,nonce),job=?6 WHERE slot=?7",
                 params![
                     binding,
@@ -1051,7 +1063,8 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
                     next.refusal,
                     replacement,
                     next.job,
-                    slot
+                    slot,
+                    receipt == Receipt::Live
                 ],
             )?;
             if side {

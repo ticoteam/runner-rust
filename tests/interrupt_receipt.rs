@@ -632,3 +632,27 @@ async fn a_killed_runner_replays_the_same_receipt_without_a_provider() -> Result
     assert_eq!(lab.turns()?, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_joined_text_row_precedes_the_provider_interruption_receipt() -> Result<()> {
+    let lab = Lab::new("interrupted-fragments", Trace::default()).await?;
+    lab.hub.input.add_permits(1);
+    lab.hub.result.add_permits(1);
+    let mut runner = lab.start(true)?;
+    ensure!(timeout(LIMIT, runner.wait()).await??.success());
+    let rows = lab.with(|trace| trace.rows.clone());
+    check_order(&rows);
+    let deltas = rows
+        .iter()
+        .filter(|row| row["kind"] == "delta")
+        .collect::<Vec<_>>();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0]["payload"]["text"], "firstsecond");
+    let (phase, ack, saved) = lab.saved()?;
+    assert_eq!((phase.as_str(), ack), ("synced", rows.len()));
+    let result = saved.context("no durable completion")?;
+    assert_eq!(result["outcome"], "interrupted");
+    assert_eq!(result["last_seq"], ack);
+    assert_eq!(lab.with(|trace| trace.results.clone()), [result]);
+    Ok(())
+}
