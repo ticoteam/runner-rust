@@ -1,5 +1,6 @@
 use super::*;
 
+mod failures;
 #[cfg(test)]
 mod frames;
 mod retry;
@@ -8,7 +9,9 @@ pub(crate) use windows::CodexPlan;
 
 #[derive(Default)]
 pub(super) struct Session {
-    children: HashSet<String>,
+    // Each subagent belongs to the parent turn that first named it, even if
+    // a later turn waits for it.
+    children: HashMap<String, Option<String>>,
     pub(super) ended: HashSet<String>,
     retries: retry::Retries,
     tokens: Option<[u64; 3]>,
@@ -503,18 +506,18 @@ impl Adapter {
                     .and_then(Value::as_str)
             });
             if let Some(key) = thread["id"].as_str().filter(|s| !s.trim().is_empty()) {
-                if parent
-                    .is_some_and(|v| self.thread_id() == Some(v) || self.codex.children.contains(v))
-                    && self.thread_id() != Some(key)
+                if parent.is_some_and(|v| {
+                    self.thread_id() == Some(v) || self.codex.children.contains_key(v)
+                }) && self.thread_id() != Some(key)
                 {
-                    self.codex.children.insert(key.to_owned());
+                    self.codex_adopt(parent, key);
                 } else if self.thread.is_none() && parent.is_none() {
                     self.thread = Some(key.to_owned());
                 }
             }
             return;
         }
-        let child = tid.filter(|v| self.codex.children.contains(*v));
+        let child = tid.filter(|v| self.codex.children.contains_key(*v));
         if let Some(thread) = child {
             if let Some(key) = turn {
                 self.observe_codex_retry(thread, key, method, p);
@@ -680,6 +683,17 @@ impl Adapter {
         }
     }
 
+    fn codex_adopt(&mut self, parent: Option<&str>, child: &str) {
+        if child.trim().is_empty() || self.thread_id() == Some(child) {
+            return;
+        }
+        let owner = match parent.and_then(|key| self.codex.children.get(key)) {
+            Some(turn) => turn.clone(),
+            None => self.turn.id.clone(),
+        };
+        self.codex.children.entry(child.to_owned()).or_insert(owner);
+    }
+
     fn codex_item(&mut self, item: &Value, done: bool, parent: Option<&str>) {
         let kind = string(&item["type"]);
         if kind == "userMessage" {
@@ -718,7 +732,7 @@ impl Adapter {
             if child.trim().is_empty() || self.thread_id() == Some(child) {
                 return;
             }
-            self.codex.children.insert(child.to_owned());
+            self.codex_adopt(parent, child);
             let status = &item["kind"];
             self.emit("tool",json!({"item_id":format!("agent:{child}"),"parent_id":parent,"tool":"subagent","status":status,
                 "subagent":{"id":child,"parent_id":parent,"type":item["agentPath"],"model":item["model"],"status":status}}));
@@ -734,14 +748,21 @@ impl Adapter {
                 string(&item["tool"])
             ),
             "collabAgentToolCall" => {
-                self.codex.children.extend(
-                    list(&item["receiverThreadIds"])
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned),
-                );
+                for child in list(&item["receiverThreadIds"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                {
+                    self.codex_adopt(parent, child);
+                }
                 string(&item["tool"]).to_owned()
             }
+            "dynamicToolCall" => item["tool"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(kind)
+                .to_owned(),
+            "webSearch" => "web_search".to_owned(),
+            "imageView" => "view_image".to_owned(),
             "functionCall" | "functionCallOutput" => {
                 let name = string(&item["name"]);
                 item["namespace"]
@@ -777,10 +798,33 @@ impl Adapter {
                     .filter_map(|v| v["path"].as_str())
                     .collect();
                 json!(paths.join(" ").chars().take(120).collect::<String>())
+            } else if kind == "imageView" {
+                json!(tool_summary(&json!({"path":item["path"]})))
             } else {
                 json!("")
             };
         }
-        self.emit("tool", fields);
+        let owner = parent
+            .and_then(|key| self.codex.children.get(key))
+            .cloned()
+            .flatten();
+        // A subagent can outlive its turn. Its late failure says nothing
+        // about the attempt that happens to be reading the stream now.
+        let earlier = owner
+            .as_ref()
+            .is_some_and(|turn| self.codex.ended.contains(turn));
+        let failed =
+            status == "failed" || done && item["exitCode"].as_i64().is_some_and(|n| n != 0);
+        let detail = (failed && !earlier).then(|| self.codex_failure(item, &tool));
+        let turn = owner.or_else(|| self.turn.id.clone());
+        self.out.push(event(
+            "tool",
+            self.thread.as_deref(),
+            turn.as_deref(),
+            fields,
+        ));
+        if let Some(detail) = detail {
+            self.emit("diagnostic", json!({"failed_tool":detail}));
+        }
     }
 }

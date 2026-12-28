@@ -13,6 +13,8 @@ pub(super) struct Features {
     pub thread: bool,
     pub source: bool,
     pub capacity: bool,
+    pub run_failure: bool,
+    pub limit_resets_at: bool,
 }
 
 pub(super) struct Handoff {

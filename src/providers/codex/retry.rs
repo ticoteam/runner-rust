@@ -43,7 +43,9 @@ fn model_output(method: &str, params: &Value) -> bool {
 
 impl Adapter {
     pub(crate) fn codex_child_event(&self, event: &Value) -> bool {
-        self.codex.children.contains(string(&event["thread_id"]))
+        self.codex
+            .children
+            .contains_key(string(&event["thread_id"]))
     }
 
     pub(crate) fn accelerate_codex_retry_fixture(&mut self) {
@@ -99,7 +101,7 @@ impl Adapter {
             }
         } else if method == "turn/completed" || (method == "error" && !retry) {
             retries.pending.remove(turn);
-            if self.codex.children.contains(thread) {
+            if self.codex.children.contains_key(thread) {
                 self.codex.ended.insert(turn.into());
             }
         } else if model_output(method, p) {
@@ -133,7 +135,7 @@ impl Adapter {
         due.sort_unstable_by(|(a, x), (b, y)| x.until.cmp(&y.until).then(a.cmp(b)));
         for (turn, notice) in due {
             let thread = notice.thread;
-            let child = self.codex.children.contains(&thread);
+            let child = self.codex.children.contains_key(&thread);
             if !child
                 && (self.thread_id() != Some(thread.as_str())
                     || self.turn_id() != Some(turn.as_str()))

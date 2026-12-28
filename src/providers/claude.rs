@@ -4,6 +4,7 @@ use tokio::time::Instant;
 
 mod errors;
 mod failures;
+mod windows;
 
 pub(crate) use errors::ClaudeStderr;
 
@@ -23,9 +24,17 @@ pub(super) struct Stream {
     read_by: Option<Instant>,
     limit_by: Option<Instant>,
     last_message: Option<(String, String)>,
-    rejected: bool,
+    limited: Option<Limit>,
     auth_failed: bool,
     usage: Usage,
+}
+
+/// A structured refusal proves the quota is spent. Claude's own notice also
+/// ends the turn, but its words and any status still decide the failure class.
+#[derive(Clone, Copy, PartialEq)]
+enum Limit {
+    Notice,
+    Rejected,
 }
 
 struct Answer {
@@ -490,10 +499,13 @@ impl Adapter {
             state.read_by = Some(Instant::now() + READ_WAIT);
         }
         if state.echo_by.is_some() && self.turn.interrupt.is_none() {
-            if !main || frame["type"] != "user" || frame["uuid"] != state.sent[0] {
+            if main && frame["type"] == "user" && frame["uuid"] == state.sent[0] {
+                state.echo_by = None;
+            } else if !main || frame["type"] != "rate_limit_event" {
+                // A quota reading describes the login, not a turn's output.
+                // Claude may not repeat one it sent ahead of the echo.
                 return;
             }
-            state.echo_by = None;
         }
         if main
             && matches!(string(&frame["type"]), "assistant" | "stream_event")
@@ -567,7 +579,7 @@ impl Adapter {
                             && is_limit(&text));
                     self.turn.claude.limit_by = notice.then(|| Instant::now() + LIMIT_WAIT);
                     if notice {
-                        self.turn.claude.rejected = true;
+                        self.turn.claude.limited.get_or_insert(Limit::Notice);
                     }
                     if !text.is_empty() {
                         let key = (string(&msg["id"]).to_owned(), text.clone());
@@ -582,7 +594,7 @@ impl Adapter {
                             self.emit("message", fields);
                         }
                         if notice || !error.is_empty() {
-                            self.turn.error = Some(failure(&text));
+                            self.turn.error = Some(failure(text.trim()));
                         }
                     }
                 }
@@ -897,34 +909,15 @@ impl Adapter {
     }
 
     fn claude_limits(&mut self, info: &Value) {
-        if info["status"] == "rejected"
-            && info["isUsingOverage"] != true
-            && info["overageInUse"] != true
-            && !matches!(
-                string(&info["overageStatus"]),
-                "allowed" | "allowed_warning"
-            )
-        {
-            self.turn.claude.rejected = true;
-            self.turn
-                .claude
+        if windows::exhausted(info) {
+            let state = &mut self.turn.claude;
+            state.limited = Some(Limit::Rejected);
+            state
                 .limit_by
                 .get_or_insert_with(|| Instant::now() + LIMIT_WAIT);
         }
-        for (window, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
-            let named = info["rateLimitType"] == window;
-            let limits = &info["unifiedWindows"][window];
-            if !named && !limits.is_object() {
-                continue;
-            }
-            let own = if named { info } else { &Value::Null };
-            let used = limits["utilization"]
-                .as_f64()
-                .or_else(|| own["utilization"].as_f64())
-                .filter(|n| (0.0..=1.0).contains(n))
-                .map(|n| (n * 10000.0).round() / 100.0);
-            self.emit("rate_limits",json!({"status":own["status"],"window_minutes":minutes,
-                "used_percent":used,"resets_at":iso(limits.get("resetsAt").unwrap_or(&own["resetsAt"]))}));
+        for row in windows::readings(info) {
+            self.emit("rate_limits", row);
         }
     }
 
@@ -946,7 +939,8 @@ impl Adapter {
         state.unread.remove(first);
         state.usage.bill(result, &mut self.claude_meter);
         if result["is_error"] == true || string(&result["subtype"]).starts_with("error") {
-            self.turn.error = Some(errors::result_failure(result));
+            let rejected = state.limited == Some(Limit::Rejected);
+            self.turn.error = Some(errors::result_failure(result, rejected));
         } else if self.turn.interrupt.is_none() {
             self.turn.error = None;
             if !state.unread.is_empty() {
@@ -1034,7 +1028,7 @@ impl Adapter {
     }
 
     pub(super) fn claude_exit(&mut self, code: i32, evidence: ClaudeStderr) {
-        if self.turn.error.is_none() && self.turn.claude.rejected {
+        if self.turn.error.is_none() && self.turn.claude.limited.is_some() {
             self.turn.error = Some(failure("Claude usage limit reached"));
         } else if self.turn.error.is_none()
             && self
@@ -1051,6 +1045,12 @@ impl Adapter {
         }
         if self.turn.error.is_none() {
             self.turn.error = Some(evidence.failure(code));
+        } else if self.turn.claude.limited == Some(Limit::Rejected)
+            && let Some(error) = &self.turn.error
+        {
+            // No result means no status, so the refusal itself decides.
+            let result = json!({"result":error["error"]});
+            self.turn.error = Some(errors::result_failure(&result, true));
         }
         self.claude_settle(None);
     }
@@ -1062,13 +1062,8 @@ impl Adapter {
         if self.turn.interrupt.is_some() {
             self.finish(json!({"status":"interrupted"}));
         } else if let Some(mut error) = self.turn.error.take() {
-            if self.turn.claude.rejected && error["retryable"] != false {
-                error["class"] = json!("usage_limit");
+            if self.turn.claude.limited.is_some() && error["retryable"] != false {
                 error["limit"] = json!(true);
-                error["retryable"] = json!(true);
-                if error["code"].is_null() {
-                    error["code"] = json!("api_error_429");
-                }
             }
             let installed = string(&self.settings["synthetic_integrations"]["claude_version"]);
             errors::annotate(&mut error, installed, self.turn.claude.auth_failed);

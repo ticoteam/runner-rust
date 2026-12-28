@@ -1,6 +1,6 @@
 # Development staffing after the comparison freeze
 
-The GPT-6.3 Astra high lead retained responsibility for shared interfaces, review, tests, CI and the review branch. New implementation assignments from 17:27 UTC on 2026-12-28 used Claude Opus 5.6 medium. All ten handoffs below reported the requested admitted model and effort. Earlier frozen samples precede this change. The counts are assignments, including independent investigations and revisions. They are unsuitable for inferring the number of distinct contributors.
+The GPT-6.3 Astra high lead retained responsibility for shared interfaces, review, tests, CI and the review branch. New implementation assignments from 17:27 UTC on 2026-12-28 used Claude Opus 5.6 medium. All thirteen handoffs below reported the requested admitted model and effort. Earlier frozen samples precede this change. The counts are assignments, including independent investigations and revisions. They are unsuitable for inferring the number of distinct contributors.
 
 | Assignment | Scope | Launch UTC | Handoff UTC | Worker elapsed s |
 | ---: | --- | --- | --- | ---: |
@@ -14,8 +14,11 @@ The GPT-6.3 Astra high lead retained responsibility for shared interfaces, revie
 | 147 | [Voice inputs](voice_hints.md) | 17:41:37 | 17:46:25 | 288 |
 | 148 | [Fallback selection](fallback_parity.md) | 17:41:37 | 17:46:10 | 274 |
 | 149 | [Gateway relay](gateway_parity.md) | 17:41:37 | 17:47:41 | 364 |
+| 150 | [Codex diagnostics](codex_diagnostics.md) | 17:47:22 | 17:51:51 | 269 |
+| 151 | [Claude limits](claude_windows.md) | 17:47:22 | 17:51:31 | 250 |
+| 152 | [Antigravity interruptions](acp_interruptions.md) | 17:47:22 | 17:55:53 | 512 |
 
-Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these ten yields 3,196 worker seconds (about 0.89 worker hours) across 1,225 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
+Start times come from command dispatch and end times from the completion record. Seconds in the last column are independently rounded. Summing these thirteen yields 4,227 worker seconds (about 1.17 worker hours) across 1,718 elapsed seconds. These elapsed times include handoff and waiting. They exclude lead time, later review and CI. They cannot isolate model execution time.
 
 The first cohort entered [d69811f](https://github.com/ticoteam/runner-rust/commit/d69811f). The [development log](development.md) records subsequent integration and results. Handoff means code was written. Testing is centralized and reported separately.
 

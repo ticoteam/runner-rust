@@ -2143,6 +2143,90 @@ relate("gateway_relay", "tests/gateway_parity", "unread_answers_allow_bursts_but
 supplement("gateway_relay", "src/turn/authority", "changing_providers_never_extends_an_attempt",
        "primary_and_fallback_share_one_deadline_inside_the_rotation_grace")
 
+relate("hosts/codex", "tests/codex_diagnostics", "pinned_codex_failure_details_follow_the_two_failed_calls",
+       "a_failed_call_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing")
+supplement("hosts/codex", "tests/codex_diagnostics", "only_a_finished_failure_adds_one_diagnostic",
+       "a_failed_call_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing")
+supplement("hosts/codex", "tests/codex_diagnostics", "credentials_are_masked_before_character_line_and_byte_bounds",
+       "a_failed_call_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing")
+supplement("hosts/codex", "tests/codex_diagnostics", "each_kind_of_call_keeps_its_input_and_its_own_error_text",
+       "a_failed_call_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing")
+relate("hosts/codex", "tests/codex_diagnostics", "a_late_failure_is_not_charged_to_the_next_turn",
+       "an_earlier_turns_failed_call_is_not_the_next_turns_diagnostic")
+relate("hosts/codex", "tests/codex_diagnostics", "a_waiting_turn_does_not_take_over_an_earlier_subagent",
+       "a_later_turn_waiting_on_an_earlier_turns_subagent_leaves_its_tool_on_the_earlier_turn")
+supplement("hosts/codex", "tests/codex_diagnostics", "managed_codex_uploads_the_failure_but_not_the_successful_call",
+       "a_failed_call_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing")
+relate("hosts/claude", "tests/claude_windows", "both_plan_windows_report_their_own_share_reset_and_status",
+       "both_usage_windows_carry_their_percentage")
+supplement("hosts/claude", "tests/claude_windows", "unreadable_shares_are_unknown_and_unlisted_windows_are_left_out",
+       "both_usage_windows_carry_their_percentage")
+relate("hosts/claude", "tests/claude_windows", "unreadable_shares_are_unknown_and_unlisted_windows_are_left_out",
+       "the_named_window_takes_the_events_own_utilization")
+supplement("hosts/claude", "tests/claude_windows", "outer_fields_fill_only_gaps_in_the_named_window",
+       "the_named_window_takes_the_events_own_utilization")
+relate("hosts/claude", "tests/claude_windows", "a_model_week_is_marked_and_an_unknown_window_stays_unknown",
+       "a_models_own_week_carries_its_percentage_and_says_it_is_one_models")
+relate("hosts/claude", "tests/claude_windows", "a_model_week_never_replaces_or_holds_the_plan_week",
+       "a_model_scoped_week_is_never_the_plans_week")
+relate("hosts/claude", "tests/claude_windows", "an_almost_full_window_does_not_extend_the_hold_past_the_spent_one",
+       "a_window_just_short_of_full_is_never_read_as_spent")
+relate("hosts/claude", "tests/claude_windows", "a_refused_window_holds_the_login_until_its_own_reset",
+       "a_refused_turns_event_gives_the_reset")
+relate("hosts/claude", "tests/claude_windows", "only_a_refusal_extra_usage_does_not_cover_ends_the_turn",
+       "a_rejection_extra_usage_pays_for_is_no_limit")
+relate("hosts/claude", "tests/claude_windows", "only_a_refusal_extra_usage_does_not_cover_ends_the_turn",
+       "a_limit_paid_by_overage_keeps_the_turn_running")
+relate("hosts/claude", "tests/claude_windows", "a_blocked_reply_reports_the_window_without_a_separate_event",
+       "a_reply_the_limit_blocked_marks_the_limit_and_its_reset_with_no_rate_limit_event")
+relate("hosts/claude", "tests/claude_windows", "only_claudes_own_words_count_as_a_limit_notice",
+       "only_claudes_own_notice_is_a_limit")
+supplement("hosts/claude", "tests/claude_windows", "only_claudes_own_words_count_as_a_limit_notice",
+       "a_steer_after_a_limit_notice_waits_for_the_next_turn")
+
+relate("hosts/antigravity", "tests/acp_interruptions", "the_sign_in_prompt_ends_a_google_account_turn_at_any_stage",
+       "a_sign_in_agy_has_not_got_fails_the_turn_as_one")
+relate("hosts/antigravity", "tests/acp_interruptions", "ordinary_links_and_other_sign_in_methods_do_not_end_the_turn",
+       "a_key_or_google_cloud_turn_keeps_its_method_and_a_sign_in_link_does_not_end_it")
+supplement("hosts/antigravity", "tests/acp_interruptions", "refused_requests_name_a_missing_sign_in_but_not_a_network_fault",
+       "a_sign_in_agy_has_not_got_fails_the_turn_as_one")
+supplement("hosts/antigravity", "tests/acp_interruptions", "refused_requests_name_a_missing_sign_in_but_not_a_network_fault",
+       "signed_out_ignores_oauth_network_and_dns_errors")
+supplement("hosts/antigravity", "tests/acp_interruptions", "the_last_recorded_step_can_fail_a_normal_end",
+       "an_error_the_session_log_records_fails_the_turn_agy_ended_as_an_answer")
+relate("hosts/antigravity", "tests/acp_interruptions", "an_account_to_verify_keeps_its_link_in_a_separate_field",
+       "a_google_account_to_verify_fails_the_turn_as_a_sign_in_with_its_link")
+relate("hosts/antigravity", "src/providers/acp/outcome", "only_a_google_host_is_passed_on_for_verification",
+       "a_validation_required_refusal_is_read_with_its_link")
+relate("hosts/antigravity", "tests/acp_interruptions", "an_answer_lost_to_a_404_is_continued_once",
+       "a_404_after_the_model_answered_is_continued_in_the_same_conversation_and_one_before_fails")
+relate("hosts/antigravity", "tests/acp_interruptions", "a_continued_turn_reports_the_usage_of_both_prompts_once",
+       "a_continued_turn_counts_both_prompts_tokens_however_it_ends")
+relate("hosts/antigravity", "tests/acp_interruptions", "a_requested_stop_is_neither_continued_nor_turned_into_a_failure",
+       "a_stop_before_the_continuation_ends_the_turn_without_sending_it")
+supplement("hosts/antigravity", "tests/acp_interruptions", "a_requested_stop_is_neither_continued_nor_turned_into_a_failure",
+       "a_stopped_turn_is_cancelled_in_agy_and_its_process_kept")
+relate("hosts/antigravity", "tests/acp_interruptions", "a_recorded_quota_keeps_the_most_specific_reset",
+       "a_quota_failure_keeps_the_reset_agy_named")
+supplement("hosts/antigravity", "tests/acp_interruptions", "a_recorded_quota_keeps_the_most_specific_reset",
+       "a_quota_error_sent_as_json_keeps_its_reset")
+supplement("hosts/antigravity", "tests/acp_interruptions", "a_typed_refusal_yields_only_to_a_specific_other_cause",
+       "a_quota_failure_keeps_the_reset_agy_named")
+supplement("hosts/antigravity", "tests/acp_interruptions", "a_typed_refusal_yields_only_to_a_specific_other_cause",
+       "agys_quota_notice_as_reply_text_fails_the_turn_on_its_usage_limit")
+relate("hosts/antigravity", "tests/acp_interruptions", "an_answer_cut_short_is_a_failure_whatever_the_step_says",
+       "a_turn_cut_short_fails_and_a_tool_seen_only_in_an_update_still_ran")
+relate("hosts/antigravity", "tests/acp_interruptions", "a_refused_prompt_separates_capacity_from_the_logins_quota",
+       "antigravity_429_quota_and_auth_refusals_emit_structured_failure_codes")
+supplement("hosts/antigravity", "src/providers/acp/outcome", "capacity_words_yield_to_a_quota_or_reset",
+       "antigravity_429_quota_and_auth_refusals_emit_structured_failure_codes")
+relate("hosts/antigravity", "tests/acp_interruptions", "only_the_clis_own_error_line_classifies_an_exit",
+       "a_quota_body_after_agy_exits_keeps_its_reset")
+supplement("hosts/antigravity", "tests/acp_interruptions", "only_the_clis_own_error_line_classifies_an_exit",
+       "antigravity_429_quota_and_auth_refusals_emit_structured_failure_codes")
+supplement("hosts/antigravity", "tests/acp_interruptions", "a_silent_prompt_reports_its_recorded_cause",
+       "a_prompt_agy_goes_silent_on_fails_and_its_process_goes")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

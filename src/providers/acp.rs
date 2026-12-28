@@ -4,6 +4,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 mod diagnostics;
+mod outcome;
 mod steps;
 mod watch;
 
@@ -28,6 +29,7 @@ enum Selection {
 #[derive(Default)]
 pub(super) struct Stream {
     pub(super) junk: String,
+    skipped: usize,
     capabilities: Value,
     options: Value,
     selection: Selection,
@@ -40,6 +42,9 @@ pub(super) struct Stream {
     questions: Vec<String>,
     notice: Option<String>,
     spent: [u64; 3],
+    // Usage of the prompt before a continuation, until it is reported.
+    owed: [u64; 3],
+    continued: bool,
     last: Option<Answer>,
     log: Option<steps::Log>,
     broken: bool,
@@ -47,12 +52,21 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    // Keep the last lines. An exiting CLI prints its reason at the end.
     fn note(&mut self, text: &str) {
-        if self.junk.len() < 2048 {
-            if !self.junk.is_empty() {
-                self.junk.push('\n');
-            }
-            self.junk.extend(text.trim().chars().take(1024));
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if !self.junk.is_empty() {
+            self.junk.push('\n');
+        }
+        self.junk.extend(text.chars().take(1024));
+        let extra = self.junk.lines().count().saturating_sub(5);
+        if let Some(last) = extra.checked_sub(1)
+            && let Some((end, _)) = self.junk.match_indices('\n').nth(last)
+        {
+            self.junk.drain(..=end);
         }
     }
 }
@@ -177,7 +191,7 @@ fn refused(reason: &str) -> Value {
         if error["capacity"] == true {
             error["code"] = json!("api_error_529");
         } else if let Some(t) = reset_time(reason) {
-            error["resets_at"] = json!(t.to_rfc3339());
+            error["resets_at"] = json!(outcome::stamp(t));
         }
     }
     error
@@ -194,16 +208,16 @@ impl Adapter {
         diagnostics::safe(text, &self.settings["env"])
     }
 
-    pub(super) fn acp_banner(&mut self, line: &str) {
-        if self.turn.acp.junk.len() < 2048 {
-            let safe = self.acp_diagnostic(line);
-            self.turn.acp.note(&safe);
-        }
-    }
-
     // The new id is provisional through setup and prompt submission. Only
     // an update showing work, or a successful result, commits the switch.
     pub(super) fn acp_settle(&mut self) {
+        // A continuation can fail or stop without a result of its own. The
+        // first prompt's usage still belongs to the turn.
+        let owed = std::mem::take(&mut self.turn.acp.owed);
+        if owed != [0; 3] {
+            self.turn.acp.spent = owed;
+            self.acp_emit_spend();
+        }
         if !self.confirmed && self.turn.acp.saved.is_some() {
             self.connected = false;
             self.thread = self.turn.acp.saved.take();
@@ -615,7 +629,7 @@ impl Adapter {
         match string(&update["sessionUpdate"]) {
             "fixture_step" => {
                 if let Some(log) = &mut self.turn.acp.log
-                    && log.record_error().is_err()
+                    && log.append(update).is_err()
                 {
                     self.fail(failure("Antigravity fixture step unavailable"));
                 } else if self.settings["synthetic_case"] == "acp-broken-silent" {
@@ -725,6 +739,7 @@ impl Adapter {
     }
 
     pub(crate) fn acp_emit_spend(&mut self) {
+        self.turn.acp.owed = [0; 3];
         let [plain, cached, output] = self.turn.acp.spent;
         let input = plain.saturating_add(cached);
         let total = input.saturating_add(output);
@@ -738,17 +753,32 @@ impl Adapter {
     }
 
     fn acp_complete(&mut self, stop: &str) {
+        let cut = match stop {
+            "max_tokens" => Some("the answer reached the model's output token limit"),
+            "max_turn_requests" => Some("the turn reached its limit of model requests"),
+            "error" => Some("error"),
+            _ => None,
+        };
+        // A stop someone asked for is never turned into a failure. A
+        // cancellation agy reports on its own can still have a cause.
+        let asked = self.turn.interrupt.is_some();
+        let step = if cut.is_some() || asked {
+            None
+        } else {
+            self.acp_step()
+        };
+        if !matches!(stop, "cancelled" | "refusal")
+            && step.as_ref().is_some_and(outcome::lost_answer)
+            && self.acp_continue()
+        {
+            return;
+        }
         self.acp_emit_spend();
-        if matches!(stop, "error" | "max_tokens" | "max_turn_requests") {
-            let reason = match stop {
-                "max_tokens" => "the answer reached the model's output token limit",
-                "max_turn_requests" => "the turn reached its limit of model requests",
-                _ => "error",
-            };
+        if let Some(reason) = cut {
             self.fail(failure(&format!("Antigravity stopped: {reason}")));
-        } else if stop != "cancelled" && self.acp_broken_step() {
-            self.acp_forget();
-        } else if self.turn.acp.notice.is_some() || stop == "refusal" {
+        } else if let Some(step) = step {
+            self.acp_step_failed(&step, stop == "refusal");
+        } else if !asked && self.turn.acp.notice.is_some() || stop == "refusal" {
             self.acp_quota_failure();
         } else {
             self.confirmed = true;
@@ -765,12 +795,7 @@ impl Adapter {
     }
 
     fn acp_quota_failure(&mut self) {
-        let mut fields = refused(
-            "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)",
-        );
-        if let Some(reset) = self.turn.acp.notice.as_deref().and_then(reset_time) {
-            fields["resets_at"] = json!(reset.to_rfc3339());
-        }
-        self.fail(fields);
+        let reset = self.turn.acp.notice.as_deref().and_then(reset_time);
+        self.fail(outcome::quota(reset));
     }
 }

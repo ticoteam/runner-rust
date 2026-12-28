@@ -412,6 +412,7 @@ impl Adapter {
             Err(_) => {
                 if self.runtime == Runtime::Antigravity && self.active() {
                     self.acp_banner(line);
+                    return self.drain();
                 }
                 vec![]
             }
@@ -545,17 +546,10 @@ impl Adapter {
             }
             if self.active() && self.turn.interrupt.is_some() {
                 self.finish(json!({"status":"interrupted"}));
+            } else if self.active() && self.runtime == Runtime::Antigravity {
+                self.fail(self.acp_exit(code, stderr));
             } else if self.active() {
-                let safe;
-                let detail =
-                    if self.runtime == Runtime::Antigravity && self.turn.acp.junk.is_empty() {
-                        safe = self.acp_diagnostic(stderr);
-                        safe.trim()
-                    } else if self.turn.acp.junk.is_empty() {
-                        stderr.trim()
-                    } else {
-                        self.turn.acp.junk.trim()
-                    };
+                let detail = stderr.trim();
                 let mut reason = format!("Process exited (exit code {code})");
                 if !detail.is_empty() {
                     reason.push_str(": ");

@@ -346,6 +346,29 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     )?;
                     continue;
                 }
+                if case == "codex-failed-tool" {
+                    for (key, command, status, exit, output) in [
+                        ("good", "ls", "completed", 0, "All quiet"),
+                        (
+                            "bad",
+                            "DEMO_TOKEN=paper-label cargo test",
+                            "failed",
+                            2,
+                            "Bearer paper-label\nOne case failed",
+                        ),
+                    ] {
+                        let mut item = json!({"type":"commandExecution","id":key,"command":command,"status":"inProgress"});
+                        send(
+                            json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":item}}),
+                        )?;
+                        item["status"] = json!(status);
+                        item["exitCode"] = json!(exit);
+                        item["aggregatedOutput"] = json!(output);
+                        send(
+                            json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item}}),
+                        )?;
+                    }
+                }
                 // Report only fixed fixture labels. Never return a host path.
                 let text = if case == "checkout" {
                     let dir = std::env::current_dir()?;
@@ -738,6 +761,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 );
                 waiting_for_cancel = false;
                 approval_cancelled = true;
+            }
+            ("antigravity" | "agy", "session/prompt") if case == "acp-limited" => {
+                send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,
+                    "message":"RESOURCE_EXHAUSTED (code 429): Slow down. retryDelay:30s"}}))?;
             }
             ("antigravity" | "agy", "session/prompt") => {
                 anyhow::ensure!(!waiting_for_cancel, "unanswered idle permission");

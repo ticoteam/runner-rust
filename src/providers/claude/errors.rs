@@ -164,7 +164,9 @@ fn reset_seconds(text: &str) -> Option<i64> {
     (1..=8 * 86400).contains(&seconds).then_some(seconds)
 }
 
-pub(super) fn result_failure(result: &Value) -> Value {
+/// `rejected` is a structured quota refusal seen earlier in the turn. It only
+/// decides the class when the result reports no status of its own.
+pub(super) fn result_failure(result: &Value, rejected: bool) -> Value {
     let error = message(result);
     let text = result["result"]
         .as_str()
@@ -184,7 +186,11 @@ pub(super) fn result_failure(result: &Value) -> Value {
         return json!({"error":error,"class":"validation_error","code":"request_too_large",
             "limit":false,"retryable":false});
     }
-    let limit_status = if gateway { Some(429) } else { status };
+    let limit_status = if gateway || (rejected && status.is_none()) {
+        Some(429)
+    } else {
+        status
+    };
     if let Some(status @ (402 | 429 | 529)) = limit_status {
         fields = json!({"error":error,"class":"usage_limit","code":format!("api_error_{status}"),
             "limit":true,"retryable":true});

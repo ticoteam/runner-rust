@@ -170,11 +170,14 @@ impl Trace {
             match effect {
                 Effect::Write(frame) => self.writes.push_back(frame),
                 Effect::Event(mut ev) => {
-                    if !text.is_empty()
-                        && (ev["kind"] == "thread_confirmed"
-                            || ev.get("failed_tool").is_some()
-                            || ev.get("stderr_tail").is_some()
-                            || ev["process_exit"] == true)
+                    // Failed call details go to the separate diagnostic queue.
+                    // The pinned Codex Python projection excludes them too.
+                    // tests/codex_diagnostics.rs checks their exact shape and order.
+                    if (runtime == "codex" || !text.is_empty()) && ev.get("failed_tool").is_some()
+                        || !text.is_empty()
+                            && (ev["kind"] == "thread_confirmed"
+                                || ev.get("stderr_tail").is_some()
+                                || ev["process_exit"] == true)
                     {
                         continue;
                     }

@@ -234,7 +234,8 @@ impl Worker {
             // A resumed ACP conversation can open and then refuse a required
             // selection. Preserve that terminal batch, including its cause.
             if !self.adapter.active() && self.adapter.acp_selection_failed() {
-                break;
+                held.extend(batch);
+                return Ok(held);
             }
             ensure!(self.adapter.active(), "provider rejected session");
             for effect in batch {
@@ -351,6 +352,17 @@ impl Worker {
                         "turn_failed" => {
                             report.outcome = "failed";
                             report.limit = event["limit"] == true;
+                            report.failure = event["class"].as_str().map(|kind| {
+                                json!({
+                                    "kind":kind,"code":event["code"],"retryable":event["retryable"],
+                                    "capacity":report.limit && event["capacity"]==true
+                                })
+                            });
+                            report.auth_retry = event["auth_retry"] == true
+                                && !event["verify_url"].is_string()
+                                && !report.used_tool
+                                && !report.spoke;
+                            report.resets_at = event["resets_at"].as_str().map(str::to_owned);
                             report.error = event["error"].clone();
                             continue;
                         }
@@ -434,7 +446,9 @@ struct Report {
     partial: String,
     error: Value,
     limit: bool,
-    resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    resets_at: Option<String>,
+    failure: Option<Value>,
+    auth_retry: bool,
     used_tool: bool,
     spoke: bool,
     busy: Option<Value>,
@@ -446,7 +460,7 @@ struct Report {
     inputs_seen: HashSet<String>,
 }
 impl Report {
-    fn completion(self) -> Value {
+    fn completion(self, features: handoff::Features) -> Value {
         let mut text = if self.text.is_empty() {
             self.partial
         } else {
@@ -473,9 +487,19 @@ impl Report {
         }
         if self.limit {
             body["limited"] = json!(true);
-            if let Some(reset) = self.resets_at {
-                body["resets_at"] = json!(reset);
+            if features.limit_resets_at
+                && let Some(reset) = self.resets_at
+            {
+                body["limit_resets_at"] = json!(reset);
             }
+        } else if self.auth_retry && self.outcome == "failed" {
+            body["retryable"] = json!(true);
+        }
+        if features.run_failure
+            && self.outcome == "failed"
+            && let Some(fields) = self.failure
+        {
+            body["failure"] = fields;
         }
         if !self.undelivered.is_empty() {
             body["undelivered"] = json!(
@@ -564,6 +588,8 @@ impl Engine {
             thread: flags["attempt_thread"] == true,
             source: flags["source_continue"] == true,
             capacity: flags["capacity_continue"] == true,
+            run_failure: flags["run_failure"] == true,
+            limit_resets_at: flags["limit_resets_at"] == true,
         };
     }
 
@@ -1534,7 +1560,9 @@ impl Engine {
                     .as_str()
                     .is_some_and(|model| model.starts_with("tico-"))
             {
-                report.resets_at = relay.limit_reset();
+                report.resets_at = report
+                    .resets_at
+                    .or_else(|| relay.limit_reset().map(|t| t.to_rfc3339()));
             }
             if !lost && let Some(account) = report.account.take() {
                 if !after_action
@@ -1679,7 +1707,7 @@ impl Engine {
             }
         }
         let usage = std::mem::take(&mut report.meter).finish(*self.usage_features.lock().unwrap());
-        let mut body = report.completion();
+        let mut body = report.completion(*self.threads.lock().unwrap());
         if held.is_some() {
             body["primary_held"] = json!(true);
         }

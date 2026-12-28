@@ -221,7 +221,7 @@ impl Entry {
                                 || v["status"] == "rejected")
                     })
                     .filter_map(|(_, v)| epoch(&v["resets_at"]))
-                    .filter(|t| *t > now)
+                    .filter(|t| *t > now && *t <= now.saturating_add(8 * 86400))
                     .max();
                 state.limited_until = if event["capacity"] == true {
                     now.saturating_add(120)

@@ -55,16 +55,21 @@ fn markers(env: &Value) -> Option<Vec<String>> {
     Some(values)
 }
 
-pub(super) fn safe(text: &str, env: &Value) -> String {
+/// Mask configured values only. A link a person must follow would not
+/// survive the patterns for unknown credentials.
+pub(super) fn known(text: &str, env: &Value) -> String {
     let Some(values) = markers(env) else {
         return MASK.to_owned();
     };
-    let clean = crate::redaction::mask_fixture(
+    crate::redaction::mask_fixture(
         text.as_bytes(),
         values.iter().map(String::as_str),
         text.len(),
-    );
-    CREDENTIAL.replace_all(&clean, MASK).into_owned()
+    )
+}
+
+pub(super) fn safe(text: &str, env: &Value) -> String {
+    CREDENTIAL.replace_all(&known(text, env), MASK).into_owned()
 }
 
 fn google_unreachable(body: &str) -> bool {
@@ -107,7 +112,7 @@ impl Adapter {
         let mut fields = if sign_in {
             failure("Authentication failed")
         } else {
-            refused(&body)
+            outcome::refusal(&body).unwrap_or_else(|| refused(&body))
         };
         let safe = self.acp_diagnostic(message);
         let safe = if safe.is_empty() {
@@ -115,11 +120,7 @@ impl Adapter {
         } else {
             &safe
         };
-        let label = if sign_in
-            && !safe
-                .to_ascii_lowercase()
-                .contains("authentication required")
-        {
+        let label = if (sign_in || outcome::names_sign_in(&body)) && !outcome::names_sign_in(safe) {
             "Authentication required: "
         } else if fields["limit"] == true && !is_limit(safe) {
             "Antigravity usage limit: "

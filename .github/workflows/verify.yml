@@ -55,6 +55,7 @@ jobs:
           path: reports/*.md
           if-no-files-found: error
       - name: Locked build
+        id: build
         run: python3 scripts/sample.py build cargo build --locked
       - name: Synthetic tests
         shell: bash
@@ -64,7 +65,7 @@ jobs:
           export DRAIN_START_METRICS="$RUNNER_TEMP/start-drain.json"
           python3 scripts/sample.py tests cargo test --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
       - name: Retain managed drain timing samples
-        if: always()
+        if: always() && steps.build.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: update-drain
@@ -92,6 +93,7 @@ jobs:
         if: always()
         run: python3 scripts/sample.py report_checks python3 scripts/test_ci_report.py
       - name: Clippy
+        if: always() && steps.build.outcome == 'success'
         run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets -- -D warnings
       - name: Formatting
         if: always() && hashFiles('Cargo.toml') != ''

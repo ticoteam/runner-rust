@@ -242,8 +242,8 @@ impl Adapter {
         if self.acp_holding() {
             self.acp_finish_hold(false);
         } else {
-            if self.acp_broken_step() {
-                self.acp_forget();
+            if let Some(step) = self.acp_step() {
+                self.acp_step_failed(&step, false);
             } else if self.turn.acp.notice.is_some() {
                 self.acp_quota_failure();
             } else {

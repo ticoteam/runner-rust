@@ -586,6 +586,40 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn failure_details_and_limit_resets_are_negotiated_separately() -> Result<()> {
+    for (details, reset) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new(vec![attempt("limit", "antigravity", "acp-limited")]).await?;
+        fixture.hub.lock().unwrap().desired = json!({"features":{
+            "run_failure":details,"limit_resets_at":reset}});
+        let before = chrono::Utc::now().timestamp();
+        fixture.run(true).await?;
+        let hub = fixture.hub.lock().unwrap();
+        let body = &hub.saved["complete:limit"];
+        assert_eq!(body["outcome"], "failed");
+        assert_eq!(body["limited"], true);
+        assert!(!body.as_object().unwrap().contains_key("resets_at"));
+        assert!(body.get("retryable").is_none());
+        assert_eq!(body.get("failure").is_some(), details);
+        if details {
+            assert_eq!(
+                body["failure"],
+                json!({"kind":"usage_limit","code":"api_error_429",
+                "capacity":false,"retryable":true})
+            );
+        }
+        assert_eq!(body.get("limit_resets_at").is_some(), reset);
+        if reset {
+            let stamp =
+                chrono::DateTime::parse_from_rfc3339(body["limit_resets_at"].as_str().unwrap())?;
+            assert!(
+                (before + 30..=chrono::Utc::now().timestamp() + 31).contains(&stamp.timestamp())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
     let fixture = Fixture::new(vec![
         attempt("retry", "codex", "ok"),
