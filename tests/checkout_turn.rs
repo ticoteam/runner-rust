@@ -1,0 +1,176 @@
+//! Exercise one runner process so checkout changes can catch stale warm hosts.
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    routing::{get, post},
+};
+use runner_rust::{jobs::Jobs, state::Config};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{process::Command, time::timeout};
+
+#[derive(Default)]
+struct Hub {
+    queue: VecDeque<Value>,
+    complete: BTreeMap<String, Value>,
+    starts: BTreeMap<String, Value>,
+    events: BTreeMap<String, Vec<Value>>,
+}
+
+async fn reply(
+    State(shared): State<Arc<Mutex<Hub>>>,
+    Path(route): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut hub = shared.lock().unwrap();
+    let parts: Vec<_> = route.split('/').collect();
+    Json(match parts.as_slice() {
+        ["runners", "heartbeat"] => json!({"turns_at_once":1}),
+        ["jobs", "claim"] => {
+            let row = body["busy_lanes"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+                .then(|| hub.queue.pop_front())
+                .flatten();
+            json!({"attempt":row})
+        }
+        ["attempts", _, "start-place"] => json!({"reserved":true}),
+        ["attempts", id, "started"] => {
+            hub.starts.insert((*id).into(), body);
+            json!({"started":true})
+        }
+        ["attempts", id, "events"] => {
+            let events = hub.events.entry((*id).into()).or_default();
+            events.extend_from_slice(body["events"].as_array().unwrap());
+            json!({"ack_seq":events.len()})
+        }
+        ["attempts", id, "complete"] => {
+            hub.complete.insert((*id).into(), body);
+            json!({"accepted":true})
+        }
+        ["attempts", _, "renew"] => json!({"lease_seconds":60}),
+        ["attempts", _, "inputs"] => json!({"messages":[]}),
+        _ => json!({}),
+    })
+}
+
+#[tokio::test]
+async fn provider_uses_selected_directory_and_rejects_a_bad_registration_before_launch()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let config = root.path().join("runner.json");
+    fs::write(
+        &config,
+        json!({"synthetic":true,"url":url,"capacity":1}).to_string(),
+    )?;
+    let store = Config::open(&config)?.store()?;
+    let jobs = Jobs::new(&store.0)?;
+    let tree = json!({"repo":"acme/demo","link_id":"link","task_id":"issue",
+        "branch":"feature","path":"tasks/issue"});
+    let seed = |text: &str| json!({"repo":"acme/demo","files":{"file":text}});
+    jobs.worktree("seed", &seed("original")).await?;
+    jobs.worktree("sync", &tree).await?;
+    jobs.worktree("add", &tree).await?;
+    jobs.worktree("seed", &seed("new")).await?;
+    let file = store.0.join("jobs/workspace/repos/acme__demo/file");
+    fs::write(&file, "local")?;
+    let mut queue = VecDeque::new();
+    for id in ["ordinary", "base", "again", "linked", "invalid", "unseeded"] {
+        let mut row = json!({"id":id,"bot":"demo","generation":1,"lane":"main",
+            "config":{"runtime":"codex","synthetic_case":"checkout","model":"synthetic"},
+            "conversation":{"id":"room"},"message":{"id":id,"body":"hello","from_actor":"human:test"}});
+        if id != "ordinary" {
+            row["config"]["repo"] = json!("acme/demo");
+        }
+        if matches!(id, "linked" | "invalid") {
+            row["worktree"] = tree.clone();
+        }
+        if id == "invalid" {
+            row["worktree"]["path"] = json!("../outside");
+            row["config"]["fallback"] = json!({"runtime":"claude","model":"fixture"});
+        }
+        if id == "unseeded" {
+            row["config"]["repo"] = json!("acme/unseeded");
+        }
+        queue.push_back(row);
+    }
+    let shared = Arc::new(Mutex::new(Hub {
+        queue,
+        ..Default::default()
+    }));
+    let app = Router::new()
+        .route("/api/v2/{*path}", post(reply))
+        .route(
+            "/api/v2/runners/desired",
+            get(|| async { Json(json!({"features":{"run_session":true,"run_timings":true}})) }),
+        )
+        .route(
+            "/api/v2/runners/assignments",
+            get(|| async { Json(json!([])) }),
+        )
+        .route("/api/v2/runners/me/events", get(|| async { "" }))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_tico-runner"))
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .current_dir(root.path())
+            .kill_on_drop(true)
+            .arg("--config")
+            .arg(config)
+            .args(["run", "--once"])
+            .output(),
+    )
+    .await??;
+    server.abort();
+    ensure!(
+        output.status.success(),
+        "runner failed with {:?}",
+        output.status.code()
+    );
+    let hub = shared.lock().unwrap();
+    assert_eq!(hub.complete.len(), 6);
+    for (id, label) in [
+        ("ordinary", "absent"),
+        ("base", "base"),
+        ("again", "base"),
+        ("linked", "task"),
+    ] {
+        assert_eq!(hub.complete[id]["outcome"], "completed");
+        assert_eq!(hub.complete[id]["text"], label);
+    }
+    assert_eq!(hub.complete["base"]["session"]["kind"], "new");
+    assert_eq!(hub.complete["again"]["session"]["kind"], "resumed");
+    assert_eq!(hub.complete["again"]["timings"]["warm"], true);
+    assert_eq!(hub.complete["linked"]["session"]["kind"], "new");
+    for id in ["base", "again"] {
+        assert!(
+            hub.events[id]
+                .iter()
+                .any(|e| e.to_string().contains("uncommitted changes"))
+        );
+    }
+    for id in ["invalid", "unseeded"] {
+        assert_eq!(hub.complete[id]["outcome"], "interrupted");
+        assert!(
+            hub.complete[id]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Checkout preparation failed")
+        );
+        assert!(!hub.starts.contains_key(id));
+        assert_eq!(hub.complete[id]["last_seq"], 0);
+    }
+    assert_eq!(fs::read_to_string(file)?, "local");
+    Ok(())
+}

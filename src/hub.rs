@@ -134,6 +134,12 @@ impl Hub {
     pub async fn get(&self, path: &str) -> Result<Value> {
         self.send(path, None).await
     }
+    pub(crate) async fn subscription_activation(&self, runtime: &str) -> Result<Value> {
+        let request = self
+            .request("credential-runtime", None)?
+            .query(&[("subscription_runtime", segment(runtime)?)]);
+        Self::response(request).await
+    }
     pub async fn post(&self, path: &str, body: &Value, key: &str) -> Result<Value> {
         let identity = if key.is_empty() {
             Uuid::new_v4().to_string()
@@ -143,7 +149,10 @@ impl Hub {
         self.send(path, Some((body, &identity))).await
     }
     async fn send(&self, path: &str, post: Option<(&Value, &str)>) -> Result<Value> {
-        let req = self.request(path, post)?.timeout(Duration::from_secs(10));
+        Self::response(self.request(path, post)?).await
+    }
+    async fn response(request: reqwest::RequestBuilder) -> Result<Value> {
+        let req = request.timeout(Duration::from_secs(10));
         let Ok(mut response) = req.send().await else {
             return Err(Refusal::parse(0, json!({})).into());
         };

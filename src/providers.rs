@@ -156,6 +156,10 @@ impl Adapter {
         self.turn.id.as_deref()
     }
 
+    pub(crate) fn opening(&self) -> bool {
+        matches!(self.runtime, Runtime::Codex | Runtime::Antigravity) && !self.connected
+    }
+
     pub fn active(&self) -> bool {
         self.turn.active
     }

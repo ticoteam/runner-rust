@@ -142,6 +142,9 @@ impl Claims {
             bots.insert(&lane.bot);
             lanes.insert(lane.key());
         }
+        // Do not truncate a set of exclusions and risk a conflicting claim.
+        // A prior unanswered claim still has to be resolved verbatim.
+        let open = open && bots.len() <= 32 && lanes.len() <= 256;
         let legacy = json!({"next_run":true, "busy_bots":bots});
         if self.lanes_enabled() {
             body["busy_lanes"] = json!(lanes);

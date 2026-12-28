@@ -42,6 +42,8 @@ struct Data {
     start_bodies: Vec<Value>,
     beats: Vec<Value>,
     reject_indices: bool,
+    claim_seen: Arc<tokio::sync::Notify>,
+    import_unblocked: bool,
     paused: bool,
     serial: bool,
     burst: bool,
@@ -110,6 +112,7 @@ async fn route(
             reply
         }
         ["jobs", "claim"] => {
+            hub.claim_seen.notify_one();
             hub.claims.push((k.clone(), body.clone()));
             if hub.legacy && body.get("busy_lanes").is_some() {
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "busy_lanes");
@@ -234,12 +237,19 @@ impl Fixture {
         let root = tempfile::tempdir()?;
         let hub = Arc::new(Mutex::new(Data {
             queue: queue.into(),
+            desired: json!({"features":{"run_session":true,"run_timings":true}}),
             ..Default::default()
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let app = Router::new()
             .route("/api/v2/{*path}", post(route))
+            .route("/api/v2/runners/importers",get(|State(shared):State<Shared>|async move{
+                let observed=shared.lock().unwrap().claim_seen.clone();
+                let ok=timeout(Duration::from_secs(3),observed.notified()).await.is_ok();
+                shared.lock().unwrap().import_unblocked=ok;
+                Json(json!({"importers":[]}))
+            }))
             .route("/api/v2/runners/desired",get(|State(shared): State<Shared>, axum::extract::Query(params): axum::extract::Query<BTreeMap<String,String>>|async move{
                 assert_eq!(params["kind"], if cfg!(target_os="macos") {"mac"} else {"linux"});
                 Json(shared.lock().unwrap().desired.clone())
@@ -396,7 +406,8 @@ async fn idle_old_server_claim_replay_and_session_fencing() -> Result<()> {
     {
         let h = f.hub.lock().unwrap();
         assert_eq!(h.claims[0], h.claims[1]);
-        assert_eq!(h.saved["complete:b"]["session"]["kind"], "kept");
+        assert_eq!(h.saved["complete:b"]["session"]["kind"], "resumed");
+        assert_eq!(h.saved["complete:b"]["timings"]["warm"], true);
         for id in ["a", "c", "d"] {
             assert_eq!(h.saved[&format!("complete:{id}")]["session"]["kind"], "new");
         }
@@ -430,7 +441,7 @@ async fn stop_lease_loss_steer_and_failed_process() -> Result<()> {
     let h = f.hub.lock().unwrap();
     assert!(h.renewals >= 2);
     assert_eq!(h.saved["complete:stop"]["outcome"], "interrupted");
-    assert_eq!(h.saved["complete:stop"]["error"], "operator requested");
+    assert_eq!(h.saved["complete:stop"]["text"], "operator requested");
     assert!(!h.saved.contains_key("complete:lost"));
     assert_eq!(h.saved["complete:steer"]["outcome"], "completed");
     assert_eq!(h.saved["complete:crash"]["outcome"], "failed");
@@ -490,7 +501,8 @@ async fn pi_compaction_finishes_on_the_kept_session() -> Result<()> {
     f.run(true).await?;
     let hub = f.hub.lock().unwrap();
     let result = &hub.saved["complete:compact"];
-    assert_eq!(result["session"]["kind"], "kept");
+    assert_eq!(result["session"]["kind"], "resumed");
+    assert_eq!(result["timings"]["warm"], true);
     assert_eq!(result["outcome"], "completed");
     assert_eq!(result["text"], "");
     Ok(())
@@ -682,7 +694,7 @@ async fn burst_cutoff_yields_only_a_resumable_primary_turn() -> Result<()> {
     assert_eq!(h.saved["complete:ongoing"]["text"], "");
     assert!(h.saved["complete:scratch"]["yielded"].is_null());
     assert!(
-        h.saved["complete:scratch"]["error"]
+        h.saved["complete:scratch"]["text"]
             .as_str()
             .unwrap()
             .contains("review")
@@ -797,7 +809,7 @@ async fn desired_and_heartbeat_gate_timing_and_snapshot_fields() -> Result<()> {
 
 #[tokio::test]
 async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<()> {
-    for (scenario, expected) in [("hang-first", "kept"), ("hang-interrupt", "resumed")] {
+    for (scenario, warm) in [("hang-first", true), ("hang-interrupt", false)] {
         let mut first = attempt("stop", "codex", scenario);
         first["lane"] = json!("main");
         first["lease_seconds"] = json!(1);
@@ -810,11 +822,28 @@ async fn a_codex_interrupt_needs_a_terminal_frame_before_warm_reuse() -> Result<
         let h = f.hub.lock().unwrap();
         assert_eq!(h.saved["complete:stop"]["outcome"], "interrupted");
         let after = &h.saved["complete:another"];
-        assert_eq!(after["session"]["kind"], expected);
-        if expected == "kept" {
+        assert_eq!(after["session"]["kind"], "resumed");
+        assert_eq!(after["timings"]["warm"], warm);
+        if warm {
             assert_eq!(after["outcome"], "completed");
             assert_eq!(after["text"], "Synthetic reply");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delayed_importer_poll_does_not_block_claims() -> Result<()> {
+    let f = Fixture::new(vec![attempt("work", "pi", "ok")]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    config.integrations = json!({"side_commands":{}});
+    config.save()?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert!(
+        h.import_unblocked,
+        "side poll timed out waiting for the claim"
+    );
+    assert_eq!(h.saved["complete:work"]["outcome"], "completed");
     Ok(())
 }

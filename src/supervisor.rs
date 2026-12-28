@@ -1,5 +1,6 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
 mod heartbeat;
+mod side;
 use crate::{
     delivery::notices::{self, Notice, Notices},
     drain::{Clock, Gate, Wake},
@@ -68,7 +69,7 @@ struct Supervisor {
     config: Config,
     engine: Engine,
     jobs: Jobs,
-    side: SideJobs,
+    side: side::Imports,
     services: Services,
     active: BTreeMap<String, Active>,
     turns: JoinSet<(String, Result<()>)>,
@@ -76,6 +77,7 @@ struct Supervisor {
     background: JoinSet<(String, Result<()>)>,
     update: Follower,
     desired: String,
+    report_compute: bool,
     clock: Clock,
     start: Instant,
     limit: usize,
@@ -84,6 +86,8 @@ struct Supervisor {
     report_shutdown: watch::Sender<bool>,
     negotiation: heartbeat::Negotiation,
     send_more: bool,
+    refreshes: JoinSet<Result<()>>,
+    refresh_due: bool,
     assignments: Value,
 }
 
@@ -188,7 +192,12 @@ impl Supervisor {
         let hub = &self.engine.hub;
         if let Ok(answer) = hub.get("runners/desired").await {
             let features = &answer["features"];
+            self.report_compute = features["readiness_compute_jobs"] == true;
             crate::state::flight::set_timings(&self.engine.store, features["run_timings"] == true);
+            self.engine.session_enabled.store(
+                features["run_session"] == true,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             self.engine.snapshot_enabled.store(
                 features["load_snapshot"] == true,
                 std::sync::atomic::Ordering::Relaxed,
@@ -214,6 +223,15 @@ impl Supervisor {
             false
         };
         let mut readiness = services::readiness(&self.assignments);
+        if let Some(bots) = readiness["bots"].as_object_mut() {
+            for (bot, row) in bots {
+                if let Some(warning) = self.engine.checkout_warning(bot)
+                    && let Some(warnings) = row["warnings"].as_array_mut()
+                {
+                    warnings.push(json!(warning));
+                }
+            }
+        }
         readiness["runtimes"] = self.engine.accounts.readiness();
         let profiles = heartbeat::profiles(
             &mut readiness["runtimes"],
@@ -232,7 +250,9 @@ impl Supervisor {
             readiness["harnesses"] = manager.report(&readiness["runtimes"], now);
         }
         let work = self.jobs.report();
-        readiness["compute"] = work["readiness"]["compute"].clone();
+        if self.report_compute {
+            readiness["compute"] = work["readiness"]["compute"].clone();
+        }
         let updates = self.services.tick(&self.assignments).await?;
         self.engine.integrations.set_screen(local.screen);
         if let Some(screen) = self.engine.integrations.screen_status() {
@@ -241,9 +261,12 @@ impl Supervisor {
         let mut body = json!({"version":"0.5.4","capacity":self.config.capacity,
             "platform":std::env::consts::OS,"readiness":readiness,
             "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
-            "profiles":profiles,"compute_running":work["compute_running"],
+            "profiles":profiles,
             "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
                 "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","harness_allocation_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
+        if self.report_compute {
+            body["compute_running"] = work["compute_running"].clone();
+        }
         self.negotiation.prepare(&mut body);
         let offered = body["agent_instructions"]
             .as_object()
@@ -336,6 +359,14 @@ impl Supervisor {
             }
         }
         for row in heartbeat.worktree_actions.unwrap_or_default() {
+            if let Some(bot) = row["bot"].as_str()
+                && self.active.values().any(|turn| {
+                    turn.lane
+                        .blocks(bot, row["task_id"].as_str().unwrap_or_default())
+                })
+            {
+                continue;
+            }
             let op = row["operation"]
                 .as_str()
                 .or_else(|| row["action"].as_str())
@@ -352,18 +383,25 @@ impl Supervisor {
                 .await?;
             }
         }
-        let events = self
-            .side
-            .tick_hub(self.start.elapsed().as_secs(), &local.integrations, hub)
-            .await?;
-        for row in events["reports"].as_array().into_iter().flatten() {
-            let _ = hub
-                .post(
-                    row["path"].as_str().context("invalid service report")?,
-                    &row["body"],
-                    "",
-                )
-                .await;
+        if !self.closing {
+            if self.refreshes.is_empty() {
+                self.refresh_due = false;
+                let accounts = self.engine.accounts.clone();
+                let hub = hub.clone();
+                let mut shutdown = self.report_shutdown.subscribe();
+                self.refreshes.spawn(async move {
+                    tokio::select! {
+                        _=shutdown.wait_for(|closed|*closed)=>Ok(()),
+                        result=accounts.poll_refreshes(&hub,true)=>result
+                    }
+                });
+            }
+            self.side.schedule(
+                hub,
+                local.integrations,
+                self.start.elapsed().as_secs(),
+                self.report_shutdown.subscribe(),
+            );
         }
         Ok(())
     }
@@ -474,7 +512,9 @@ impl Supervisor {
             }
             let busy = !self.active.is_empty()
                 || !self.assigned.is_empty()
-                || self.services.watchers_busy();
+                || self.services.watchers_busy()
+                || self.side.busy()
+                || !self.refreshes.is_empty();
             if self.closing && !busy && !self.claims.pending() {
                 break;
             }
@@ -523,6 +563,15 @@ impl Supervisor {
                     idle=false;
                 },
                 _=self.services.watcher_finished(),if self.services.watchers_busy()=>(),
+                Some(result)=self.refreshes.join_next()=>{
+                    // Status refresh is advisory. Keep the next periodic retry
+                    // available when an old hub lacks the endpoint.
+                    let _=result?;
+                    if self.refresh_due {heartbeat=Instant::now();idle=false;}
+                },
+                result=self.side.finished(),if self.side.busy()=>{
+                    if result? {heartbeat=Instant::now();idle=false;}
+                },
                 Some(done)=self.background.join_next()=>{
                     let (id,result)=done?;
                     self.assigned.remove(&id);
@@ -554,6 +603,7 @@ impl Supervisor {
                 },
                 Some(hint)=hints.recv()=>{
                     self.engine.integrations.notice(&hint).await?;
+                    if hint.channels.contains(&"refresh") {self.refresh_due=true;}
                     if hint.channels.contains(&"importers") {self.side.hint();}
                     if hint.channels.contains(&"claim"){
                         crate::state::flight::mark(&self.engine.store, "-", "heard");
@@ -594,13 +644,14 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         engine,
         jobs,
         services,
-        side,
+        side: side::Imports::new(side),
         active: BTreeMap::new(),
         assigned: BTreeSet::new(),
         turns: JoinSet::new(),
         background: JoinSet::new(),
         update: Follower::default(),
         desired: String::new(),
+        report_compute: false,
         clock: Clock::default(),
         start: Instant::now(),
         claims: placement::Claims::default(),
@@ -608,9 +659,12 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         report_shutdown: watch::Sender::new(false),
         negotiation: heartbeat::Negotiation::default(),
         send_more: false,
+        refreshes: JoinSet::new(),
+        refresh_due: false,
         assignments: json!([]),
     };
     let result = runner.drive(once, shutdown).await;
-    runner.side.shutdown().await;
+    runner.report_shutdown.send_replace(true);
+    runner.side.stop().await;
     result
 }

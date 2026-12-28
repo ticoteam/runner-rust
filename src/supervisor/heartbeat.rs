@@ -22,6 +22,7 @@ const ROOT: &[&str] = &[
     "mail_agent_instructions",
 ];
 const READINESS: &[&str] = &[
+    "harnesses",
     "isolated",
     "screen",
     "compute",
@@ -83,6 +84,8 @@ pub(super) struct Negotiation {
     accounts: bool,
     source: bool,
     models: bool,
+    origins: bool,
+    attempts: bool,
 }
 
 fn filter(body: &mut Value, fields: &[&str]) -> bool {
@@ -105,6 +108,23 @@ impl Negotiation {
         self.accounts = answer.subscription_accounts == Some(true);
         self.source = answer.runtime_credential_source == Some(true);
         self.models = answer.subscription_usage_models == Some(true);
+        self.origins = answer.subscription_usage_sources == Some(true);
+        self.attempts = self.origins && answer.subscription_usage_attempts == Some(true);
+    }
+
+    fn trim_usage(&self, runtime: &mut Value) {
+        for key in ["five_hour", "weekly", "model_weekly"] {
+            let Some(window) = runtime.get_mut(key) else {
+                continue;
+            };
+            if !self.origins {
+                remove(window, "origin");
+                remove(window, "subscription_id");
+            }
+            if !self.attempts {
+                remove(window, "attempt_id");
+            }
+        }
     }
 
     pub(super) fn prepare(&mut self, body: &mut Value) {
@@ -124,6 +144,18 @@ impl Negotiation {
         }
         if !self.models {
             filter(body, &["model_weekly"]);
+        }
+        for runtime in runtimes(&mut body["readiness"]) {
+            self.trim_usage(runtime);
+        }
+        for runtime in body
+            .get_mut("profiles")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .flat_map(runtimes)
+        {
+            self.trim_usage(runtime);
         }
     }
 
@@ -275,6 +307,8 @@ pub(super) fn profiles(rows: &mut Value, names: impl Iterator<Item = String>) ->
         .flat_map(|m| m.values_mut())
     {
         remove(row, "profiles");
+        remove(row, "key_source");
+        remove(row, "limited_until");
     }
     Value::Array(result)
 }
@@ -368,6 +402,33 @@ mod tests {
         assert_eq!(body["mail_agent_instructions"], json!({}));
         assert!(!negotiation.adapt(&mut body, &refusal));
     }
+    #[test]
+    fn attempt_usage_requires_explicit_support_for_both_sources_and_attempts() {
+        let mut negotiation = Negotiation::default();
+        for (sources, attempts) in [(true, true), (false, true), (true, false), (false, false)] {
+            negotiation.accepted(&Heartbeat {
+                subscription_accounts: Some(true),
+                subscription_usage_sources: Some(sources),
+                subscription_usage_attempts: Some(attempts),
+                ..Default::default()
+            });
+            let mut body = offer();
+            let window = json!({"used_percent":15,"origin":"subscription","subscription_id":"s","attempt_id":"a"});
+            body["profiles"][0]["runtimes"]["claude"]["weekly"] = window.clone();
+            body["readiness"]["runtimes"]["codex"]["five_hour"] = window;
+            negotiation.prepare(&mut body);
+            for sample in [
+                &body["profiles"][0]["runtimes"]["claude"]["weekly"],
+                &body["readiness"]["runtimes"]["codex"]["five_hour"],
+            ] {
+                assert_eq!(sample["used_percent"], 15);
+                assert_eq!(sample.get("origin").is_some(), sources);
+                assert_eq!(sample.get("subscription_id").is_some(), sources);
+                assert_eq!(sample.get("attempt_id").is_some(), sources && attempts);
+            }
+        }
+    }
+
     #[test]
     fn registry_projects_separate_profile_rows_without_leaking_nested_metadata() {
         let mut rows = json!({"claude":{"profiles":{"a":{"authenticated":"ready","weekly":{"used_percent":8},"private":"discard"}}},

@@ -1,1 +1,1 @@
-Verify due heartbeats precede claims while instruction files are pending.
+Exercise provider handshake and validity against pinned contracts, checkout placement and account refresh.

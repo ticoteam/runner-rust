@@ -1,5 +1,5 @@
 //! A line-oriented child of the development executable. It has no network or
-//! filesystem operations, never evaluates a prompt and receives no operator environment.
+//! file access, never evaluates a prompt and receives no operator environment.
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -69,13 +69,38 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 if case == "crash" {
                     std::process::exit(7);
                 }
+                if case == "limits-then-ok" {
+                    send(
+                        json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+                            "limitId":"codex","primary":{"usedPercent":17,"windowDurationMins":300}
+                        }}}),
+                    )?;
+                }
                 if case == "limit" {
                     send(
                         json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":{"message":"Usage limit reached","codexErrorInfo":"usageLimitExceeded"}}}}),
                     )?;
                     continue;
                 }
-                for word in ["Synthetic ", "reply"] {
+                // Report only fixed fixture labels. Never return a host path.
+                let text = if case == "checkout" {
+                    let dir = std::env::current_dir()?;
+                    if dir.ends_with("workspace/repos/acme__demo") {
+                        "base"
+                    } else if dir.ends_with("workspace/tasks/issue") {
+                        "task"
+                    } else {
+                        "absent"
+                    }
+                } else {
+                    text
+                };
+                let words = if case == "checkout" {
+                    std::slice::from_ref(&text)
+                } else {
+                    &["Synthetic ", "reply"]
+                };
+                for word in words {
                     send(
                         json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"a","delta":word}}),
                     )?;

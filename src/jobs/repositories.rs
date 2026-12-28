@@ -254,6 +254,74 @@ impl Repository {
         self.check_config(&self.base, false)
     }
 
+    pub(super) fn verify_base(&self) -> Result<()> {
+        self.check_config(&self.base, false)
+    }
+
+    /// The managed base follows only the sealed fixture's main branch.
+    /// Recheck seals before deciding whether a fetch failure is recoverable.
+    pub(super) async fn catch_up(&self) -> Result<CatchUp> {
+        if !self.base.try_exists()? {
+            self.sync()
+                .await
+                .context("could not initialize local checkout")?;
+            return Ok(CatchUp::Current);
+        }
+        self.verify_base()?;
+        let (status, branch) = git_status(&self.base, &["symbolic-ref", "-q", "HEAD"]).await?;
+        ensure!(
+            matches!(status.code(), Some(0 | 1)),
+            "cannot inspect checkout branch"
+        );
+        if branch != "refs/heads/main" {
+            return Ok(CatchUp::Current);
+        }
+        if !self.source.try_exists()? {
+            return Ok(CatchUp::Retry);
+        }
+        self.check_config(&self.source, false)?;
+        if self.mirror.try_exists()? {
+            self.check_config(&self.mirror, false)?;
+        }
+        if self.fill(&self.mirror, &self.source, true).await.is_err()
+            || self.fill(&self.base, &self.mirror, false).await.is_err()
+        {
+            return Ok(CatchUp::Retry);
+        }
+        let upstream = "refs/remotes/origin/main";
+        if self.ancestor(upstream, "HEAD").await? {
+            return Ok(CatchUp::Current);
+        }
+        if !self.ancestor("HEAD", upstream).await? {
+            return Ok(CatchUp::Kept("local and source commits have diverged"));
+        }
+        let metadata = self.base.join(".git");
+        if other_operation(&metadata)? || inside(&metadata, "MERGE_HEAD")?.try_exists()? {
+            return Ok(CatchUp::Kept("a Git operation is in progress"));
+        }
+        if !git(
+            &self.base,
+            &["status", "--porcelain", "--untracked-files=no", "-z"],
+        )
+        .await?
+        .is_empty()
+        {
+            return Ok(CatchUp::Kept("it has uncommitted changes"));
+        }
+        // Let Git check untracked and ignored paths for collisions. Unrelated
+        // local files do not prevent a safe update.
+        let (status, _) = git_status(
+            &self.base,
+            &["merge", "--ff-only", "--no-overwrite-ignore", upstream],
+        )
+        .await?;
+        Ok(if status.success() {
+            CatchUp::Current
+        } else {
+            CatchUp::Kept("the fast-forward failed")
+        })
+    }
+
     pub async fn seed(&self, input: &Value) -> Result<Value> {
         if self.source.exists() {
             self.check_config(&self.source, false)?;
@@ -349,6 +417,12 @@ impl Repository {
         );
         Ok(status.success())
     }
+}
+
+pub(super) enum CatchUp {
+    Current,
+    Kept(&'static str),
+    Retry,
 }
 
 pub(super) fn other_operation(git_dir: &Path) -> Result<bool> {

@@ -376,14 +376,8 @@ impl Plan {
     }
 
     pub fn session(&self, reused: bool) -> Value {
-        let kind = if self.why.is_some() {
-            "new"
-        } else if reused {
-            "kept"
-        } else {
-            "resumed"
-        };
-        json!({"kind":kind, "why":self.why, "detail":Value::Null})
+        let kind = if self.why.is_some() { "new" } else { "resumed" };
+        json!({"kind":kind, "why":self.why, "detail":reused.then_some("kept")})
     }
 
     pub fn source(&self, confirmed: Option<&str>) -> Option<Value> {

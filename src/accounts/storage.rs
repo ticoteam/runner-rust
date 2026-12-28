@@ -126,9 +126,20 @@ impl Store {
             let subscription = row.login.binding.strip_prefix("subscription:");
             for (field, saved) in &row.state.windows {
                 ensure!(
-                    matches!(field.as_str(), "weekly" | "five_hour" | "model_weekly")
-                        && super::window(saved, subscription, i64::MIN).as_ref() == Some(saved),
+                    super::subscriptions::valid_window(field, saved, subscription),
                     "invalid account window"
+                );
+            }
+            for (field, reading) in &row.state.projections {
+                ensure!(
+                    subscription.is_none()
+                        && super::label(&reading.subscription)
+                        && super::subscriptions::valid_window(
+                            field,
+                            &reading.window,
+                            Some(&reading.subscription)
+                        ),
+                    "invalid subscription report"
                 );
             }
         }

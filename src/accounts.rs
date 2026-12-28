@@ -1,5 +1,5 @@
-//! Synthetic account metadata and admission. No provider homes, environment,
-//! key material or network clients enter this module. A revision invalidates
+//! Synthetic account metadata and admission. No provider homes, environment
+//! or key material enter this module. A revision invalidates
 //! late observations from every lease that used the previous sign-in.
 use crate::state::Config;
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,8 @@ use std::{
 use uuid::Uuid;
 
 mod storage;
+mod subscriptions;
+use subscriptions::{Grant, Pending, Projection, RefreshPoll};
 
 const RUNTIMES: [&str; 4] = ["codex", "claude", "antigravity", "pi"];
 
@@ -93,6 +95,7 @@ struct Entry {
     account: Option<Value>,
     models: Option<Vec<Value>>,
     state: LoginState,
+    pending: Option<Pending>,
 }
 
 // Discovery responses stay local. The fingerprint detects a change of
@@ -108,6 +111,8 @@ struct LoginState {
     refused_until: i64,
     limited_until: i64,
     windows: BTreeMap<String, Value>,
+    #[serde(default)]
+    projections: BTreeMap<String, Projection>,
     usage: [u64; 5],
 }
 
@@ -122,6 +127,7 @@ impl Default for LoginState {
             refused_until: 0,
             limited_until: 0,
             windows: BTreeMap::new(),
+            projections: BTreeMap::new(),
             usage: [0; 5],
         }
     }
@@ -162,7 +168,7 @@ impl Entry {
         row
     }
 
-    fn observe(&mut self, event: &Value, subscription: Option<&str>, now: i64) {
+    fn observe(&mut self, event: &Value, now: i64) {
         let state = &mut self.state;
         state
             .windows
@@ -177,21 +183,6 @@ impl Entry {
                     "output",
                 ]) {
                     *sum = sum.saturating_add(event["usage"][key].as_u64().unwrap_or_default());
-                }
-            }
-            Some("rate_limits") => {
-                let field = match event["window_minutes"].as_u64() {
-                    Some(300) => "five_hour",
-                    Some(10080) => "weekly",
-                    None if event["scope"] == "model" => "model_weekly",
-                    _ => return,
-                };
-                let Some(row) = window(event, subscription, now) else {
-                    return;
-                };
-                state.windows.insert(field.into(), row);
-                if let Some(plan) = plan_name(&event["plan_type"]) {
-                    self.account.get_or_insert_with(|| json!({}))["plan"] = json!(plan);
                 }
             }
             Some("turn_failed")
@@ -236,7 +227,8 @@ fn window(event: &Value, subscription: Option<&str>, now: i64) -> Option<Value> 
     if !reset.is_null() && epoch(reset).is_none_or(|t| t <= now) {
         return None;
     }
-    let mut row = json!({"used_percent":percent,"resets_at":reset,"origin":"computer"});
+    let mut row = json!({"used_percent":percent,"resets_at":reset,"origin":"login",
+        "subscription_id":null,"status":null});
     if let Some(id) = subscription {
         row["origin"] = json!("subscription");
         row["subscription_id"] = json!(id);
@@ -281,6 +273,7 @@ struct Registry {
 pub struct Accounts {
     registry: Arc<Mutex<Registry>>,
     storage: Option<Arc<storage::Store>>,
+    poll: Arc<tokio::sync::Mutex<RefreshPoll>>,
 }
 
 pub struct Lease {
@@ -289,6 +282,9 @@ pub struct Lease {
     pub subscription: Option<String>,
     login: Login,
     id: Uuid,
+    revision: u64,
+    attempt: Option<String>,
+    synthetic_refresh: bool,
     generation: AtomicU64,
     reservation: Option<storage::Reservation>,
     accounts: Accounts,
@@ -411,6 +407,7 @@ impl Accounts {
                 entries,
             })),
             storage: None,
+            poll: Arc::default(),
         })
     }
 
@@ -444,13 +441,13 @@ impl Accounts {
                 result[runtime] = json!({"installed":false,"authenticated":"missing"});
                 continue;
             };
-            let mut row = primary.row(now);
+            let mut row = reg.project(primary, runtime, now);
             for (name, binding) in &reg.profiles {
                 if name.is_empty() {
                     continue;
                 }
                 if let Some(entry) = reg.entries.get(&Login::new(runtime, binding)) {
-                    let mut detail = entry.row(now);
+                    let mut detail = reg.project(entry, runtime, now);
                     if binding.is_empty() {
                         detail["shared_login"] = json!(true);
                     }
@@ -467,19 +464,22 @@ impl Accounts {
     }
 
     pub fn choose_at(&self, attempt: &Value, hop: &Value, now: i64) -> Result<Lease> {
-        self.access(false, |reg| self.admit(reg, attempt, hop, now))
+        let runtime = subscriptions::runtime(hop)?;
+        let grant = Grant::select(attempt, runtime)?;
+        self.access(false, |reg| {
+            self.admit(reg, attempt, hop, grant.as_ref(), now)
+        })
     }
 
-    fn admit(&self, reg: &mut Registry, attempt: &Value, hop: &Value, now: i64) -> Result<Lease> {
-        let runtime = hop["runtime"]
-            .as_str()
-            .or_else(|| hop["harness"].as_str())
-            .context("missing provider")?;
-        let runtime = if runtime == "claude-code" {
-            "claude"
-        } else {
-            runtime
-        };
+    fn admit(
+        &self,
+        reg: &mut Registry,
+        attempt: &Value,
+        hop: &Value,
+        grant: Option<&Grant>,
+        now: i64,
+    ) -> Result<Lease> {
+        let runtime = subscriptions::runtime(hop)?;
         let bot = attempt["bot"].as_str().unwrap_or_default();
         let requested = attempt["profile"]
             .as_str()
@@ -492,22 +492,13 @@ impl Accounts {
             requested.unwrap_or(&reg.default).to_owned()
         };
         let binding = reg.profiles.get(&profile).context("unknown profile")?;
-        let delivered = attempt["subscriptions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|s| s["runtime"] == runtime);
         let bot_login = Login::new(runtime, &format!("bot:{bot}"));
-        let (login, subscription) = if let Some(sub) = delivered {
-            ensure!(sub.get("value").is_none(), "synthetic metadata only");
-            let id = sub["id"]
-                .as_str()
-                .filter(|s| label(s))
-                .context("missing subscription id")?;
+        let (login, subscription) = if let Some(sub) = grant {
+            let id = &sub.id;
             let login = Login::new(runtime, &format!("subscription:{id}"));
             let entry = reg.entries.get(&login).context("unknown subscription")?;
             ensure!(
-                sub["revision"].as_u64() == Some(entry.state.revision),
+                sub.revision == Some(entry.state.revision),
                 "stale subscription"
             );
             (login, Some(id.to_owned()))
@@ -533,6 +524,12 @@ impl Accounts {
             subscription,
             source: entry.source.unwrap().to_owned(),
             id: entry.state.id,
+            revision: entry.state.revision,
+            attempt: attempt["id"]
+                .as_str()
+                .and_then(|s| crate::hub::segment(s).ok())
+                .map(str::to_owned),
+            synthetic_refresh: grant.is_some_and(|s| s.synthetic_refresh),
             generation: AtomicU64::new(entry.state.generation),
             reservation,
             login,
@@ -556,6 +553,7 @@ impl Accounts {
                 ..Default::default()
             };
             entry.busy = 0;
+            entry.pending = None;
             entry.account = None;
             entry.models = None;
             Ok(())
@@ -591,6 +589,7 @@ impl Lease {
     fn matches(&self, entry: &Entry) -> bool {
         entry.state.id == self.id
             && entry.state.active
+            && entry.state.revision == self.revision
             && entry.state.generation == self.generation.load(Ordering::Relaxed)
     }
 
@@ -629,10 +628,14 @@ impl Lease {
             return Ok(());
         }
         self.accounts.access(true, |reg| {
+            if event["kind"] == "rate_limits" {
+                self.record_window(reg, event, now);
+                return Ok(());
+            }
             if let Some(entry) = reg.entries.get_mut(&self.login)
                 && self.matches(entry)
             {
-                entry.observe(event, self.subscription.as_deref(), now);
+                entry.observe(event, now);
             }
             Ok(())
         })

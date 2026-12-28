@@ -50,7 +50,12 @@ struct Worker {
     adapter: Adapter,
 }
 impl Worker {
-    fn launch(root: &Path, settings: &Value, relay: &crate::integrations::Lease) -> Result<Self> {
+    fn launch(
+        root: &Path,
+        folder: &Path,
+        settings: &Value,
+        relay: &crate::integrations::Lease,
+    ) -> Result<Self> {
         let runtime = settings["runtime"].as_str().context("runtime missing")?;
         let adapter = Adapter::new(runtime, settings.clone())?;
         let mut cmd = Command::new(std::env::current_exe()?);
@@ -64,7 +69,7 @@ impl Worker {
         .envs(relay.environment())
         .env("HOME", root)
         .env("TMPDIR", root)
-        .current_dir(root)
+        .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -96,6 +101,42 @@ impl Worker {
         self.adapter.receive(frame)
     }
 
+    async fn send(&mut self, frame: &Value) -> Result<()> {
+        let input = self.child.stdin.as_mut().context("closed child input")?;
+        input.write_all(format!("{frame}\n").as_bytes()).await?;
+        Ok(())
+    }
+
+    // Only the open handshake can run before admission. The batch which
+    // establishes the session contains the prompt and stays behind /started.
+    async fn prepare(&mut self, prompt: &str, store: &Store, id: &str) -> Result<Vec<Effect>> {
+        let mut batch = self.adapter.begin(prompt);
+        let mut held = Vec::new();
+        while self.adapter.opening() {
+            ensure!(self.adapter.active(), "provider rejected session");
+            for effect in batch {
+                match effect {
+                    Effect::Write(frame) => self.send(&frame).await?,
+                    other => held.push(other),
+                }
+            }
+            let line = self
+                .output
+                .next_line()
+                .await?
+                .context("provider closed during session setup")?;
+            batch = self.line(store, id, &line);
+        }
+        ensure!(
+            self.adapter
+                .thread_id()
+                .is_some_and(|t| (1..=200).contains(&t.chars().count())),
+            "invalid provider thread"
+        );
+        held.extend(batch);
+        Ok(held)
+    }
+
     async fn apply(
         &mut self,
         effects: Vec<Effect>,
@@ -106,10 +147,7 @@ impl Worker {
     ) -> Result<()> {
         for effect in effects {
             match effect {
-                Effect::Write(frame) => {
-                    let input = self.child.stdin.as_mut().context("closed child input")?;
-                    input.write_all(format!("{frame}\n").as_bytes()).await?;
-                }
+                Effect::Write(frame) => self.send(&frame).await?,
                 Effect::Close => {
                     self.child.stdin.take();
                 }
@@ -159,7 +197,7 @@ impl Worker {
                             report.error = event["error"].clone();
                             continue;
                         }
-                        "thread_confirmed" => continue,
+                        "thread_confirmed" | "rate_limits" => continue,
                         "message" => {
                             if let Some(text) = event["text"].as_str() {
                                 report.text = text.into();
@@ -204,11 +242,21 @@ struct Report {
     undelivered: Vec<(String, String)>,
 }
 impl Report {
-    fn completion(self, session: Value) -> Value {
-        let mut body = json!({"outcome":self.outcome,"text":if self.text.is_empty(){self.partial}else{self.text},
-            "session":session});
-        if self.error.is_string() {
-            body["error"] = self.error;
+    fn completion(self) -> Value {
+        let mut text = if self.text.is_empty() {
+            self.partial
+        } else {
+            self.text
+        };
+        if let Some(error) = self.error.as_str()
+            && (text.is_empty() || self.outcome == "interrupted")
+        {
+            text = error.into();
+        }
+        let mut body =
+            json!({"outcome":self.outcome,"text":text.chars().take(200_000).collect::<String>()});
+        if self.limit {
+            body["limited"] = json!(true);
         }
         if !self.undelivered.is_empty() {
             body["undelivered"] = json!(
@@ -225,6 +273,7 @@ impl Report {
 #[derive(Clone)]
 pub struct Engine {
     pub diagnostics: crate::perf::Diagnostics,
+    pub session_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub snapshot_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub hub: Hub,
     pub store: Store,
@@ -232,6 +281,7 @@ pub struct Engine {
     pub integrations: Integrations,
     pub slots: crate::admission::Slots,
     pub pressure: Arc<Pressure>,
+    checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
     keeper: Arc<Mutex<Keeper<Worker>>>,
 }
@@ -245,9 +295,11 @@ impl Engine {
         slots.set(config.capacity);
         Ok(Self {
             diagnostics: Default::default(),
+            session_enabled: Default::default(),
             snapshot_enabled: Default::default(),
             slots,
             pressure: Arc::default(),
+            checkouts: Arc::default(),
             hub,
             store,
             accounts: Accounts::open(config)?,
@@ -255,6 +307,9 @@ impl Engine {
             delivery: Delivery::with_retry_ms(config.upload_retry_ms),
             keeper: Arc::default(),
         })
+    }
+    pub fn checkout_warning(&self, bot: &str) -> Option<String> {
+        self.checkouts.warning(bot)
     }
     fn snapshot(&self, body: Value) -> Value {
         self.diagnostics.with_snapshot(
@@ -310,11 +365,25 @@ impl Engine {
         }
     }
     async fn complete(&self, id: &str, body: &Value) -> Result<()> {
+        // The provisional journal record uses a local crash marker.
+        let mut body = std::borrow::Cow::Borrowed(body);
+        if body.get("error").is_some() {
+            let saved = body
+                .to_mut()
+                .as_object_mut()
+                .context("invalid completion")?;
+            if let Some(reason) = saved.remove("error")
+                && reason.is_string()
+                && saved.get("text").is_none_or(|s| s == "")
+            {
+                saved.insert("text".into(), reason);
+            }
+        }
         match self
             .hub
             .post(
                 &format!("attempts/{id}/complete"),
-                body,
+                &body,
                 &format!("complete:{id}"),
             )
             .await
@@ -483,6 +552,12 @@ impl Engine {
         admission: &mut Admission,
         control: &mut watch::Receiver<Control>,
     ) -> Result<bool> {
+        ensure!(
+            body["thread_id"]
+                .as_str()
+                .is_some_and(|s| (1..=200).contains(&s.chars().count())),
+            "invalid start thread"
+        );
         let mut body = self.snapshot(body.clone());
         admission.start.decorate(&mut body);
         for pass in 0..5 {
@@ -536,7 +611,7 @@ impl Engine {
         }
         let mut body = self.snapshot(json!({"outcome":"interrupted","text":"","last_seq":0}));
         if let Control::Stop(reason) = &*control.borrow() {
-            body["error"] = json!(reason);
+            body["text"] = json!(reason);
         }
         state::write(&self.store.pending(id)?, &body)?;
         self.complete(id, &body).await
@@ -595,10 +670,6 @@ impl Engine {
         })?;
         let mut parked = None;
         let mut source_continuation = None;
-        let mut options = choices(&attempt["config"])
-            .into_iter()
-            .enumerate()
-            .peekable();
         let mut report = Report {
             outcome: "failed",
             error: json!("no available provider"),
@@ -606,8 +677,25 @@ impl Engine {
         };
         let mut session = json!({"kind":"new","why":"first"});
         let mut first = true;
+        let mut acknowledged = false;
+        let mut providers = choices(&attempt["config"]);
+        let checkout = match self.checkouts.prepare(&self.store.0, attempt).await {
+            Ok(placement) => placement,
+            Err(error) => {
+                report.error = json!(format!("Checkout preparation failed: {error}"));
+                providers.clear();
+                None
+            }
+        };
+        // Bind both warm hosts and persisted threads to the selected directory.
+        // A fallback changes provider, never the turn's working directory.
+        let mut placed = std::borrow::Cow::Borrowed(attempt);
+        if let Some(selected) = &checkout {
+            placed.to_mut()["worktree"] = selected.binding.clone();
+        }
+        let mut options = providers.into_iter().enumerate().peekable();
         while let Some((index, mut settings)) = options.next() {
-            let account = match self.accounts.choose(attempt, &settings) {
+            let account = match self.accounts.activate(&self.hub, attempt, &settings).await {
                 Ok(selected) => selected,
                 Err(err) => {
                     report.error = json!(err.to_string());
@@ -623,7 +711,7 @@ impl Engine {
             let relay = self.integrations.start_turn(id, &settings).await?;
             flight::mark(&self.store, id, "prepared");
             let mut plan =
-                match continuity::Plan::open(&self.store, attempt, &mut settings, index > 0) {
+                match continuity::Plan::open(&self.store, &placed, &mut settings, index > 0) {
                     Ok(value) => value,
                     Err(err) if err.is::<continuity::LostThread>() => {
                         if !self
@@ -636,6 +724,8 @@ impl Engine {
                             .await?
                         {
                             report.outcome = "interrupted";
+                        } else {
+                            acknowledged = true;
                         }
                         report.error = json!("continuation thread unavailable");
                         break;
@@ -661,9 +751,12 @@ impl Engine {
                 stream.abort().await;
                 return self.unstarted(id, &control).await;
             }
-            let folder = self.store.0.join("work").join(&key);
-            ensure!(!folder.is_symlink());
-            std::fs::create_dir_all(&folder)?;
+            let home = self.store.0.join("work").join(&key);
+            ensure!(!home.is_symlink());
+            std::fs::create_dir_all(&home)?;
+            let folder = checkout
+                .as_ref()
+                .map_or(&home, |selected| &selected.directory);
             let mut warm = if keep {
                 self.keeper.lock().unwrap().take(&key)
             } else {
@@ -676,7 +769,7 @@ impl Engine {
                 reused = true;
                 warm.take().unwrap()
             } else {
-                Worker::launch(&folder, &settings, &relay)?
+                Worker::launch(&home, folder, &settings, &relay)?
             };
             admission.start.allocated();
             if worker.claude && !reused {
@@ -685,6 +778,28 @@ impl Engine {
             flight::mark(&self.store, id, "harness_spawned");
             flight::fact(&self.store, id, "warm", json!(reused));
             flight::fact(&self.store, id, "runtime", settings["runtime"].clone());
+            let mut prompt = plan.prompt(attempt);
+            if let Some(goal) = crate::services::task_goal(&self.store.0, &key, attempt)? {
+                prompt.push('\n');
+                prompt.push_str(&goal);
+            }
+            let prepared = tokio::select! {
+                biased;
+                _=control.wait_for(|v| *v!=Control::Run)=>None,
+                result=tokio::time::timeout(Duration::from_secs(30),worker.prepare(&prompt,&self.store,id))=>Some(result),
+            };
+            let effects = match prepared {
+                None => {
+                    stream.abort().await;
+                    return self.unstarted(id, &control).await;
+                }
+                Some(Ok(Ok(effects))) => effects,
+                Some(_) => {
+                    report.outcome = "failed";
+                    report.error = json!("Provider session could not be opened");
+                    break;
+                }
+            };
             if first {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
                 if !self
@@ -694,15 +809,12 @@ impl Engine {
                     stream.abort().await;
                     return self.unstarted(id, &control).await;
                 }
+                acknowledged = true;
                 stream.append("status", json!({"waiting":""})).await?;
+                if let Some(note) = checkout.as_ref().and_then(|c| c.warning.as_ref()) {
+                    stream.append("diagnostic", json!({"text": note})).await?;
+                }
             }
-            let prompt = plan.prompt(attempt);
-            let prompt =
-                if let Some(goal) = crate::services::task_goal(&self.store.0, &key, attempt)? {
-                    format!("{prompt}\n{goal}")
-                } else {
-                    prompt
-                };
             report = Report {
                 account: Some(account),
                 undelivered: std::mem::take(&mut report.undelivered),
@@ -713,7 +825,7 @@ impl Engine {
                 &stream,
                 &mut control,
                 &wake,
-                (id, &prompt),
+                (id, effects),
                 &mut report,
             )
             .await?;
@@ -723,10 +835,12 @@ impl Engine {
                     || settings["synthetic_integrations"]["files"] == true)
             {
                 self.integrations
-                    .publish_turn(bot, id, &folder, &settings)
+                    .publish_turn(bot, id, folder, &settings)
                     .await?;
             }
-            report.account.take();
+            if let Some(account) = report.account.take() {
+                account.finish(&self.hub, id).await?;
+            }
             let thread = worker
                 .adapter
                 .thread_id()
@@ -764,7 +878,18 @@ impl Engine {
             first = false;
         }
         flight::mark(&self.store, id, "model_done");
-        let mut body = report.completion(session);
+        // Ordinary preparation failures return the unstarted grant.
+        if !acknowledged {
+            report.outcome = "interrupted";
+        }
+        let mut body = report.completion();
+        if self
+            .session_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && acknowledged
+        {
+            body["session"] = session;
+        }
         let stopped = control.borrow().clone();
         if let Control::Drain { safe } = stopped
             && body["outcome"] == "interrupted"
@@ -776,11 +901,11 @@ impl Engine {
                 body["yielded"] = json!(true);
                 body["text"] = json!("");
             } else {
-                body["error"] = json!(
+                body["text"] = json!(
                     "Interrupted during drain. This session requires review before continuing."
                 );
                 stream
-                    .append("diagnostic", json!({"text":body["error"]}))
+                    .append("diagnostic", json!({"text":body["text"]}))
                     .await?;
             }
         }
@@ -824,13 +949,12 @@ impl Engine {
         stream: &Stream,
         control: &mut watch::Receiver<Control>,
         wake: &Notify,
-        request: (&str, &str),
+        request: (&str, Vec<Effect>),
         report: &mut Report,
     ) -> Result<()> {
-        let (id, prompt) = request;
+        let (id, mut effects) = request;
         let mut sent = HashSet::new();
         let mut carrying = false;
-        let mut effects = worker.adapter.begin(prompt);
         let mut poll = Instant::now() + Duration::from_secs(1);
         let mut grace = None;
         loop {
@@ -903,6 +1027,7 @@ impl Engine {
                     if let Ok(body)=self.hub.post(&format!("attempts/{id}/inputs"),&json!({}),"").await{
                         for message in body["messages"].as_array().into_iter().flatten(){
                             let mid=segment(message["id"].as_str().context("missing input id")?)?;
+                            if report.undelivered.len() >= 100 {break;}
                             if sent.contains(mid){continue;}
                             if *control.borrow() != Control::Run {break;}
                             let text = message["body"].as_str().unwrap_or_default();

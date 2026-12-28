@@ -9,9 +9,11 @@ Do not install, enroll, deploy or point this program at an existing Tico directo
 1. [The supervisor](src/supervisor.rs) advertises readiness, listens for events, negotiates server capabilities, and retries an unanswered claim with its original key and body. The [admission controller](src/admission.rs) separates reserved work from local execution capacity.
 2. [The turn driver](src/turn.rs) renews the lease and manages the child process. [Continuity](docs/continuity.md) isolates conversations, login changes, clear operations and fallback threads. [Provider adapters](docs/providers.md) implement Codex, Claude Code, Antigravity ACP and Pi. [Additional frame tests](docs/frames.md) cover ACP negotiation and Pi queue handling.
 3. [Delivery](docs/delivery.md) journals ordered events before upload, preserves the transmitted range across retries and waits for acknowledgments before completion. [Pressure tests](docs/pressure.md) cover partial receipts, blocked producers and malformed replies. [Shared state](docs/shared.md) documents the marked SQLite fixture adapter. The [pinned read-only observer](docs/reader.md) checks active claims in the new database. [Side-job compatibility](docs/side_compat.md) covers import cursors and pending Close transcripts.
-4. [Drain decisions](src/drain.rs) distinguish queued work, resumable turns and unsafe continuations. [Keeper and update traces](tests/schedules.rs) exercise ownership transfer and update races against two EveryState models.
+4. [Drain decisions](src/drain.rs) distinguish queued work, resumable turns and unsafe continuations. [Keeper and update traces](docs/proof_fidelity.md) exercise ownership transfer and update races against two EveryState models.
 
 The runner also includes [operator commands](docs/commands.md), [accounts and holds](docs/accounts.md), [compute, repositories and worktrees](docs/jobs.md), [instructions, watchers and skills](docs/services.md) and [optional integrations](docs/integrations.md). The linked guides describe which effects are simulated and which assertions remain open.
+
+Since the measurement freeze, [lane admission](docs/placement.md), [harness management](docs/harnesses.md), [watcher children](docs/watchers.md), [compute replay](docs/compute_recovery.md), [meeting imports](docs/side_service.md) and [browser actions](docs/browser.md) have additional synthetic tests. [Local diagnostics](docs/flight.md) and [opt-in load reports](docs/perf.md) use independent feature switches.
 
 ## Reproduce the evidence
 
