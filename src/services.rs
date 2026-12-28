@@ -194,6 +194,7 @@ pub struct Services {
     hub: Hub,
     due: BTreeMap<(String, String), Instant>,
     published: BTreeSet<String>,
+    accepted: BTreeMap<String, String>,
     searches: Searches,
 }
 
@@ -204,8 +205,19 @@ impl Services {
             hub,
             due: BTreeMap::new(),
             published: BTreeSet::new(),
+            accepted: BTreeMap::new(),
             searches: Searches::default(),
         })
+    }
+
+    /// Record only the subset actually accepted after any size retries.
+    pub fn acknowledge_instructions(&mut self, sent: &Value) -> Result<()> {
+        for (bot, content) in sent.as_object().into_iter().flatten() {
+            ensure!(content.is_string(), "invalid instruction acknowledgment");
+            self.accepted
+                .insert(segment(bot)?.to_owned(), hash(string(content)));
+        }
+        Ok(())
     }
 
     /// Each assignment supplies its synthetic watcher output, publication
@@ -215,6 +227,8 @@ impl Services {
         let mut errors = Vec::new();
         let mut sent = Vec::new();
         let mut changed = BTreeMap::new();
+        let mut mail = BTreeMap::new();
+        let mut mail_bytes = 0;
         let mut bytes = 0;
         let mut pending = false;
         let mut valid = BTreeSet::new();
@@ -235,16 +249,23 @@ impl Services {
             {
                 sent.push(bot);
             }
-            if let Some(raw) = row["instructions"].as_str()
-                && let Ok(content) = instructions(raw, config(row)["stateless"] == true)
-            {
-                let record = self.directory.join(format!("{}.json", hash(bot)));
+            let content = match row.get("instructions") {
+                Some(Value::String(raw)) => {
+                    instructions(raw, config(row)["stateless"] == true).ok()
+                }
+                Some(Value::Null) => Some(String::new()),
+                _ => None,
+            };
+            if let Some(content) = content.filter(|s| s.len() <= 100_000) {
                 let size = serde_json::to_vec(&content)?.len() + bot.len() + 4;
-                if state::read::<String>(&record).ok().as_ref() != Some(&content) {
+                if row["mail_agent"] == true && mail.len() < 20 && mail_bytes + size <= 600_000 {
+                    mail.insert(bot, content.clone());
+                    mail_bytes += size;
+                }
+                if self.accepted.get(bot) != Some(&hash(&content)) {
                     if changed.len() >= 100 || bytes + size > 600_000 {
                         pending = true;
                     } else {
-                        state::write(&record, &content)?;
                         bytes += size;
                         changed.insert(bot, content);
                     }
@@ -287,7 +308,7 @@ impl Services {
         };
         Ok(
             json!({"watchers":reports,"errors":errors,"backlog":sent,"stop_searches":end,
-            "agent_instructions":changed,"more":pending,"rewrites":rewrites}),
+            "agent_instructions":changed,"mail_agent_instructions":mail,"more":pending,"rewrites":rewrites}),
         )
     }
 }

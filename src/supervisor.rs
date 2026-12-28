@@ -94,7 +94,7 @@ async fn compute(jobs: Jobs, hub: Hub, row: Listing) -> Result<()> {
         "stale assignment"
     );
     let at = input["assigned_at"].as_str().unwrap_or_default();
-    let mut start = json!({"state":"running","log":""});
+    let mut start = json!({"state":"running","starting":true});
     if !at.is_empty() {
         start["assigned_at"] = json!(at);
     }
@@ -129,7 +129,7 @@ impl Supervisor {
         }
         let mut body = json!({"version":"0.5.4","capacity":self.config.capacity,
             "platform":std::env::consts::OS,"readiness":readiness,
-            "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":{},
+            "agent_instructions":updates["agent_instructions"],"mail_agent_instructions":updates["mail_agent_instructions"],
             "profiles":self.config.profiles.keys().collect::<Vec<_>>(),"compute_running":work["compute_running"],
             "capabilities":["task_lanes_v2","session_roots_v1","task_goals_v1","capacity_continue_v1",
                 "turns_at_once_v1","private_lanes_v1","model_subscriptions_v1","threads_v1","fresh_session_v1","relay_hints_v1"]});
@@ -185,6 +185,8 @@ impl Supervisor {
                 }
             }
         };
+        self.services
+            .acknowledge_instructions(&body["agent_instructions"])?;
         self.engine.store.flight(
             "runner.heartbeat",
             json!({"ok":true,"tries":tries,"ms":started.elapsed().as_millis()}),
@@ -208,12 +210,7 @@ impl Supervisor {
                     self.jobs.stop(&row.id);
                     continue;
                 }
-                if self
-                    .jobs
-                    .renew(&row.id, row.assigned_at.as_deref().unwrap_or(""))
-                    || self.closing
-                    || !self.assigned.insert(row.id.clone())
-                {
+                if self.closing || !self.assigned.insert(row.id.clone()) {
                     continue;
                 }
                 let jobs = self.jobs.clone();
@@ -222,14 +219,23 @@ impl Supervisor {
                     .spawn(async move { (row.id.clone(), compute(jobs, client, row).await) });
             }
         }
-        for progress in self.jobs.progress() {
-            let id = segment(progress["id"].as_str().context("missing job id")?)?;
+        for mut progress in self.jobs.progress() {
+            let raw = progress
+                .as_object_mut()
+                .unwrap()
+                .remove("id")
+                .context("missing job id")?;
+            let id = segment(raw.as_str().context("missing job id")?)?;
             if let Ok(reply) = hub
                 .post(&format!("runners/compute/{id}"), &progress, "")
                 .await
-                && reply["stop"] == true
             {
-                self.jobs.stop(id);
+                if reply["stop"] == true {
+                    self.jobs.stop(id);
+                } else {
+                    self.jobs
+                        .renew(id, progress["assigned_at"].as_str().unwrap_or_default());
+                }
             }
         }
         for row in heartbeat.worktree_actions.unwrap_or_default() {

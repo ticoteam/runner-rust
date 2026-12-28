@@ -423,7 +423,9 @@ impl Engine {
             )
             .await?;
             if let Some(bot) = attempt["bot"].as_str()
-                && settings["files"]["publish"].is_array()
+                && report.outcome == "completed"
+                && (settings["files"]["publish"].is_array()
+                    || settings["synthetic_integrations"]["files"] == true)
             {
                 self.integrations
                     .publish_turn(bot, id, &folder, &settings)

@@ -316,8 +316,13 @@ impl Integrations {
                     .hub
                     .request("files/uploads", Some((&Value::Null, &key)))
                     .map(|r| {
+                        let mut headers = reqwest::header::HeaderMap::new();
+                        headers.insert(
+                            reqwest::header::CONTENT_TYPE,
+                            reqwest::header::HeaderValue::from_static("application/octet-stream"),
+                        );
                         r.query(&fields)
-                            .header("content-type", "application/octet-stream")
+                            .headers(headers)
                             .timeout(Duration::from_secs(120))
                     })
             };

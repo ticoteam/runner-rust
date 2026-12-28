@@ -184,3 +184,22 @@ pub(super) fn pack(out: &Path) -> Result<String> {
     ensure!(bytes.len() as u64 <= MAX_BYTES, "output exceeds limit");
     Ok(STANDARD.encode(bytes))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inherited_descriptor_does_not_extend_ownership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let guard = lock(dir.path(), "fixture")?;
+        let inherited = guard.0.try_clone()?;
+        assert!(lock(dir.path(), "fixture").is_err());
+        drop(guard);
+        let next = lock(dir.path(), "fixture")?;
+        drop(inherited);
+        assert!(lock(dir.path(), "fixture").is_err());
+        drop(next);
+        Ok(())
+    }
+}

@@ -27,7 +27,8 @@ struct Options {
     screen: bool,
     tools: Vec<String>,
     voice: Option<String>,
-    files: bool,
+    #[serde(rename = "files")]
+    _files: bool,
 }
 
 struct Turn {
@@ -114,6 +115,31 @@ impl Integrations {
         }
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}", listener.local_addr()?);
+        if let Some(tools) = config["tools"].as_array() {
+            let declarations: Vec<_> = tools
+                .iter()
+                .filter(|tool| {
+                    options
+                        .tools
+                        .iter()
+                        .any(|name| tool["service"].as_str() == Some(name.as_str()))
+                })
+                .cloned()
+                .collect();
+            // Only explicit synthetic tool grants get a route. Never inspect
+            // the parent environment for values named in a declaration.
+            let granted = declarations
+                .iter()
+                .filter_map(|entry| entry["env"].as_str().map(str::to_owned))
+                .collect();
+            let plan = super::mcp::plan(&declarations, &granted, &["http"], &url)?;
+            if !plan.servers.is_empty() {
+                lease.env.insert(
+                    "SYNTHETIC_MCP_SERVERS".into(),
+                    serde_json::to_string(&plan.servers)?,
+                );
+            }
+        }
         let wake = Arc::new(Notify::new());
         let display = {
             let mut state = self.0.state.lock().unwrap();

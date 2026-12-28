@@ -30,3 +30,7 @@ axum = "0.8"
 
 [profile.release]
 strip = "debuginfo"
+
+[[bin]]
+name = "tico-runner"
+path = "src/main.rs"

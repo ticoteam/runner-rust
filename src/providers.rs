@@ -5,11 +5,13 @@ mod acp;
 mod claude;
 mod codex;
 mod failure;
+mod models;
 mod pi;
 mod routing;
 mod tools;
 
 pub use failure::{failure, is_limit};
+pub use models::listed_models;
 pub use routing::{Cooldowns, choices, history};
 pub use tools::{shell_fields, tool_summary};
 

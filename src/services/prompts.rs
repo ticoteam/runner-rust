@@ -166,13 +166,17 @@ impl PromptState {
             }
         }
         let history = items(&attempt["history"]);
-        let start = attempt["after"]
-            .as_str()
-            .and_then(|cursor| history.iter().position(|v| v["id"] == cursor))
-            .map_or(0, |n| n + 1);
+        let start = match string(&attempt["after"]) {
+            "" => history.len(),
+            _ if bot == "assistant" && conversation["scope"] == "personal" => history.len(),
+            cursor => history
+                .iter()
+                .position(|v| v["id"] == cursor)
+                .map_or(0, |n| n + 1),
+        };
         for earlier in &history[start..] {
             if earlier["id"] == msg["id"]
-                || earlier["audience_limited"] == true
+                || visible(&earlier["audience_limited"])
                 || (duplicate(earlier, bot)
                     && attempt["_replaced"] != true
                     && attempt["_side_ran"] != true)

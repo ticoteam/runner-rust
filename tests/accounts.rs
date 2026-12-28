@@ -157,3 +157,53 @@ fn account_projection_filters_private_fields_and_invalid_windows() {
     lease.identity(&json!({"loggedIn":true,"email":"next@example.test","subscriptionType":"max"}));
     assert!(accounts.readiness()["claude"]["weekly"].is_null());
 }
+
+#[test]
+fn model_catalogs_are_complete_scoped_and_bounded() {
+    let accounts = registry(json!({}));
+    let lease = accounts
+        .choose(&json!({}), &json!({"runtime":"codex"}))
+        .unwrap();
+    lease
+        .list_models(&json!([
+        {"data":[{"id":"a","supportedReasoningEfforts":[{"reasoningEffort":"low"}]},
+            {"id":"hidden","hidden":true}],"nextCursor":"next"},
+        {"data":[{"model":"a"},{"model":"b","displayName":"Model B"}]}]))
+        .unwrap();
+    assert!(
+        lease
+            .list_models(&json!({"data":[],"nextCursor":"lost"}))
+            .is_err()
+    );
+    let row = &accounts.readiness()["codex"]["listed_models"];
+    assert_eq!(row.as_array().unwrap().len(), 2);
+    assert_eq!(row[0]["efforts"], json!(["low"]));
+    assert_eq!(row[1]["display_name"], "Model B");
+    let claude = accounts
+        .choose(&json!({}), &json!({"runtime":"claude"}))
+        .unwrap();
+    claude.list_models(&json!({"models":[
+        {"resolvedModel":"claude-haiku-4-5-20251001","overflow":true,"value":"default","displayName":"Default"},
+        {"resolvedModel":"claude-haiku-4-5","displayName":"Haiku","supportedEffortLevels":["low","bogus","max"]}
+    ]})).unwrap();
+    let model = &accounts.readiness()["claude"]["listed_models"][0];
+    assert_eq!(model["display_name"], "Haiku");
+    assert_eq!(model["efforts"], json!(["low", "max"]));
+    assert!(model.get("legacy").is_none());
+    let acp = accounts
+        .choose(&json!({}), &json!({"runtime":"antigravity"}))
+        .unwrap();
+    acp.list_models(&json!("demo-high Demo (High)\ndemo-low Demo (Low)"))
+        .unwrap();
+    let model = &accounts.readiness()["antigravity"]["listed_models"][0];
+    assert_eq!(model["display_name"], "Demo");
+    assert_eq!(model["efforts"], json!(["low", "high"]));
+    assert_eq!(model["default_effort"], "high");
+    let pi = accounts
+        .choose(&json!({}), &json!({"runtime":"pi"}))
+        .unwrap();
+    let rows = (0..101)
+        .map(|n| json!({"id":format!("model-{n}")}))
+        .collect::<Vec<_>>();
+    assert!(pi.list_models(&json!(rows)).is_err());
+}

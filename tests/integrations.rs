@@ -75,8 +75,14 @@ fn reply(path: &str, body: &[u8], headers: HeaderMap) -> Response {
         }
         "/api/v2/tool-proxy/calendar" => json!({"events":[]}),
         "/api/v2/runners/me/browser-exit/tunnels/one/v1/messages" => json!({"text":"ok"}),
+        "/api/v2/runners/me/browser-exit/tunnels/one/backend-api/codex/responses" => {
+            json!({"response":"ok"})
+        }
         "/api/v2/files/dates" => json!({"known":["reports/already.md"]}),
         "/api/v2/files/uploads" => {
+            if !body.is_empty() {
+                assert_eq!(headers["content-type"], "application/octet-stream");
+            }
             assert!(
                 headers["idempotency-key"]
                     .to_str()
@@ -102,7 +108,8 @@ async fn relay_allowlist_streaming_redirect_denial_and_revocation() -> Result<()
     let (services, log) = fixture(temp.path()).await?;
     let blank = services.start_turn("idle", &json!({})).await?;
     assert!(blank.environment().is_empty());
-    let options = json!({"synthetic_integrations":{
+    let options = json!({"tools":[{"service":"calendar","env":"CALENDAR",
+        "mcp":{"url":"https://calendar.invalid/mcp"}}], "synthetic_integrations":{
         "gateway":true, "tools":["calendar","redirect"], "model":"claude",
         "voice":"call-1","generation":3
     }});
@@ -110,6 +117,9 @@ async fn relay_allowlist_streaming_redirect_denial_and_revocation() -> Result<()
     let env = lease.environment();
     let base = env["SYNTHETIC_RELAY_URL"].clone();
     let token = env["SYNTHETIC_RELAY_TOKEN"].clone();
+    let servers: Value = serde_json::from_str(&env["SYNTHETIC_MCP_SERVERS"])?;
+    assert_eq!(servers["calendar"]["url"], format!("{base}/tools/calendar"));
+    assert!(!env["SYNTHETIC_MCP_SERVERS"].contains(&token));
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -344,5 +354,52 @@ fn voice_dedup_interrupt_screen_policy_and_mcp_placeholders() -> Result<()> {
     let mut invalid = tool;
     invalid["mcp"]["headers"]["Authorization"] = json!("Bearer ${OTHER}");
     assert!(mcp::plan(&[invalid], &granted, &["http"], url).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn synthetic_child_reaches_codex_only_while_the_lease_is_live() -> Result<()> {
+    // Use the compiled test binary itself as a fake CLI. It inherits only the
+    // synthetic lease values, with no external helper or real account needed.
+    if std::env::var_os("SYNTHETIC_RELAY_TEST_CHILD").is_some() {
+        let url = std::env::var("SYNTHETIC_RELAY_URL")?;
+        Hub::new(&url)?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let reply: Value = client
+            .post(format!("{url}/backend-api/codex/responses"))
+            .bearer_auth(std::env::var("SYNTHETIC_RELAY_TOKEN")?)
+            .json(&json!({"input":"synthetic"}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(reply["response"], "ok");
+        return Ok(());
+    }
+    let temp = tempdir()?;
+    let (services, log) = fixture(temp.path()).await?;
+    let config = json!({"synthetic_integrations":{"model":"codex"}});
+    let lease = services.start_turn("turn", &config).await?;
+    let status = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "synthetic_child_reaches_codex_only_while_the_lease_is_live",
+            "--test-threads=1",
+        ])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("SYNTHETIC_RELAY_TEST_CHILD", "1")
+        .envs(lease.environment())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    drop(lease);
+    assert!(status.success());
+    assert_eq!(log.lock().unwrap().len(), 2);
     Ok(())
 }

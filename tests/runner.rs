@@ -1,0 +1,383 @@
+//! Execute the shipped development command with a real loopback HTTP server
+//! and separate provider processes. All bodies and identities are synthetic.
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{process::Command, time::timeout};
+
+#[derive(Default)]
+struct Data {
+    queue: VecDeque<Value>,
+    saved: BTreeMap<String, Value>,
+    events: BTreeMap<String, Vec<Value>>,
+    claims: Vec<(String, Value)>,
+    starts: Vec<String>,
+    completed: Vec<String>,
+    acks: usize,
+    renewals: usize,
+    failures: usize,
+    updates: usize,
+    active: usize,
+    peak: usize,
+    legacy: bool,
+    lose_claim: bool,
+    fail_completion: bool,
+    release: bool,
+}
+type Shared = Arc<Mutex<Data>>;
+struct Fixture {
+    root: TempDir,
+    hub: Shared,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+fn bad(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({"error":{"code":code,"detail":code}}))).into_response()
+}
+fn key(headers: &HeaderMap) -> String {
+    assert_eq!(headers["authorization"], "Bearer synthetic-runner");
+    headers["idempotency-key"].to_str().unwrap().into()
+}
+
+async fn route(
+    State(shared): State<Shared>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut hub = shared.lock().unwrap();
+    let k = key(&headers);
+    let parts: Vec<_> = path.split('/').collect();
+    let reply = match parts.as_slice() {
+        ["runners", "heartbeat"] => {
+            if hub.legacy && body["readiness"]["isolated"].is_boolean() {
+                return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
+            }
+            json!({"start_places":!hub.legacy})
+        }
+        ["jobs", "claim"] => {
+            hub.claims.push((k.clone(), body.clone()));
+            if hub.legacy && body.get("busy_lanes").is_some() {
+                return bad(StatusCode::UNPROCESSABLE_ENTITY, "busy_lanes");
+            }
+            if hub.lose_claim {
+                hub.lose_claim = false;
+                return bad(StatusCode::SERVICE_UNAVAILABLE, "offline");
+            }
+            let available = hub.queue.front().is_some_and(|a| {
+                !body["busy_lanes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|lane| {
+                        lane == &format!(
+                            "{}|{}",
+                            a["bot"].as_str().unwrap(),
+                            a["lane"].as_str().unwrap()
+                        )
+                    })
+            });
+            let attempt = available.then(|| hub.queue.pop_front().unwrap());
+            if attempt.is_some() {
+                hub.active += 1;
+                hub.peak = hub.peak.max(hub.active);
+            }
+            json!({"attempt":attempt})
+        }
+        ["attempts", id, "start-place"] => {
+            assert!(!id.is_empty());
+            json!({"reserved":true})
+        }
+        ["attempts", id, "started"] => {
+            hub.starts.push(id.to_string());
+            json!({"started":true})
+        }
+        ["attempts", id, "events"] => {
+            let rows = hub.events.entry(id.to_string()).or_default();
+            for row in body["events"].as_array().unwrap() {
+                let seq = row["seq"].as_u64().unwrap() as usize;
+                if seq == rows.len() + 1 {
+                    rows.push(row.clone());
+                } else {
+                    assert_eq!(rows[seq - 1], *row);
+                }
+            }
+            let count = rows.len();
+            if *id == "retry" && hub.failures == 0 {
+                hub.failures += 1;
+                return bad(StatusCode::BAD_GATEWAY, "answer_lost");
+            }
+            json!({"ack_seq":count})
+        }
+        ["attempts", id, "inputs"] if *id == "steer" => {
+            json!({"messages":[{"id":"followup","body":"continue"}]})
+        }
+        ["attempts", _, "inputs"] => json!({"messages":[]}),
+        ["attempts", _, "inputs", _, "ack"] => {
+            hub.acks += 1;
+            json!({})
+        }
+        ["attempts", id, "renew"] => {
+            hub.renewals += 1;
+            if *id == "lost" {
+                return bad(StatusCode::CONFLICT, "stale_lease");
+            }
+            json!({"stop":*id=="stop","lease_seconds":60})
+        }
+        ["attempts", id, "complete"] => {
+            assert_eq!(k, format!("complete:{id}"));
+            assert_eq!(
+                body["last_seq"].as_u64().unwrap() as usize,
+                hub.events.get(*id).map_or(0, Vec::len)
+            );
+            if let Some(old) = hub.saved.insert(k, body.clone()) {
+                assert_eq!(old, body);
+            } else {
+                hub.active = hub.active.saturating_sub(1);
+            }
+            hub.completed.push(id.to_string());
+            if hub.fail_completion {
+                hub.fail_completion = false;
+                return bad(StatusCode::BAD_GATEWAY, "response_lost");
+            }
+            json!({"accepted":true})
+        }
+        ["synthetic", "update"] => {
+            hub.updates += 1;
+            json!({"accepted":true})
+        }
+        ["runners", "adopt"] => json!({"adopted":body["bot"]}),
+        _ => return bad(StatusCode::NOT_FOUND, "missing"),
+    };
+    Json(reply).into_response()
+}
+
+fn attempt(id: &str, runtime: &str, case: &str) -> Value {
+    json!({"id":id,"bot":"ops","lane":id,"config":{"runtime":runtime,"model":"synthetic","synthetic_case":case},
+        "message":{"id":id,"body":"reply"},"conversation":{"id":"demo"},"lease_seconds":if case=="hang"{0.4}else{60.0}})
+}
+
+impl Fixture {
+    async fn new(queue: Vec<Value>) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Mutex::new(Data {
+            queue: queue.into(),
+            ..Default::default()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new()
+            .route("/api/v2/{*path}", post(route))
+            .route(
+                "/api/v2/runners/assignments",
+                get(|| async { Json(json!([{"bot":"ops","config":{"runtime":"codex"}}])) }),
+            )
+            .route(
+                "/api/v2/runners/eligible",
+                get(|| async { Json(json!([{"bot":"ops","generation":2}])) }),
+            )
+            .route(
+                "/api/v2/runners/me/events",
+                get(|State(h): State<Shared>| async move {
+                    if h.lock().unwrap().release {
+                        "event: ready\ndata: {\"seq\":1,\"release\":\"next\"}\n\n"
+                    } else {
+                        ""
+                    }
+                }),
+            )
+            .with_state(hub.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        std::fs::write(
+            root.path().join("runner.json"),
+            json!({"synthetic":true,"capacity":4,"url":url}).to_string(),
+        )?;
+        Ok(Self { root, hub, server })
+    }
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tico-runner"));
+        cmd.env_clear()
+            .current_dir(self.root.path())
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .arg("--config")
+            .arg(self.root.path().join("runner.json"));
+        cmd
+    }
+    async fn run(&self, success: bool) -> Result<()> {
+        let output = timeout(
+            Duration::from_secs(25),
+            self.command().args(["run", "--once"]).output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success() == success,
+            "unexpected runner status {:?} ({})",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn four_concurrent_provider_processes_and_upload_retry() -> Result<()> {
+    let fixture = Fixture::new(vec![
+        attempt("retry", "codex", "ok"),
+        attempt("two", "claude", "ok"),
+        attempt("three", "pi", "ok"),
+        attempt("four", "antigravity", "ok"),
+    ])
+    .await?;
+    fixture.run(true).await?;
+    let h = fixture.hub.lock().unwrap();
+    assert_eq!(h.saved.len(), 4);
+    assert_eq!(h.failures, 1);
+    assert!(h.peak >= 2);
+    for body in h.saved.values() {
+        assert_eq!(body["outcome"], "completed");
+        assert_eq!(body["text"], "Synthetic reply");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_old_server_claim_replay_and_session_fencing() -> Result<()> {
+    let mut list = vec![];
+    for id in ["a", "b", "c", "d"] {
+        let mut row = attempt(id, "codex", "ok");
+        row["lane"] = json!("main");
+        if id == "c" {
+            row["fresh_session"] = json!(true);
+        }
+        if id == "d" {
+            row["session_epoch"] = json!(1);
+        }
+        list.push(row);
+    }
+    let f = Fixture::new(list).await?;
+    f.hub.lock().unwrap().lose_claim = true;
+    f.run(true).await?;
+    {
+        let h = f.hub.lock().unwrap();
+        assert_eq!(h.claims[0], h.claims[1]);
+        assert_eq!(h.saved["complete:b"]["session"]["kind"], "kept");
+        for id in ["a", "c", "d"] {
+            assert_eq!(h.saved[&format!("complete:{id}")]["session"]["kind"], "new");
+        }
+    }
+    f.hub.lock().unwrap().legacy = true;
+    f.run(true).await?;
+    assert!(
+        f.hub
+            .lock()
+            .unwrap()
+            .claims
+            .last()
+            .unwrap()
+            .1
+            .get("busy_lanes")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_lease_loss_steer_and_failed_process() -> Result<()> {
+    let f = Fixture::new(vec![
+        attempt("stop", "codex", "hang"),
+        attempt("lost", "codex", "hang"),
+        attempt("steer", "codex", "steer"),
+        attempt("crash", "codex", "crash"),
+    ])
+    .await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert!(h.renewals >= 2);
+    assert_eq!(h.saved["complete:stop"]["outcome"], "interrupted");
+    assert!(!h.saved.contains_key("complete:lost"));
+    assert_eq!(h.saved["complete:steer"]["outcome"], "completed");
+    assert_eq!(h.saved["complete:crash"]["outcome"], "failed");
+    assert_eq!(h.acks, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_replays_exact_completion_without_reexecuting() -> Result<()> {
+    let f = Fixture::new(vec![attempt("recover", "pi", "ok")]).await?;
+    f.hub.lock().unwrap().fail_completion = true;
+    f.run(false).await?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.starts, ["recover"]);
+    assert_eq!(h.completed, ["recover", "recover"]);
+    assert_eq!(h.saved.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_is_a_single_loopback_message() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    f.hub.lock().unwrap().release = true;
+    let status = timeout(Duration::from_secs(10), f.command().arg("run").status()).await??;
+    assert!(status.success());
+    assert_eq!(f.hub.lock().unwrap().updates, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_commands_only_use_synthetic_state() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    for args in [
+        "doctor",
+        "status",
+        "adopt --bot ops",
+        "screen on",
+        "screen status",
+        "screen off",
+        "profile add one",
+        "profile login one codex",
+        "profile list",
+        "flight summary --since 90s",
+    ] {
+        let out = f.command().args(args.split_whitespace()).output().await?;
+        assert!(out.status.success(), "command failed: {args}");
+        serde_json::from_slice::<Value>(&out.stdout)?;
+    }
+    for args in [
+        "profile add ../bad",
+        "profile add one",
+        "profile login other pi",
+        "flight summary --since nope",
+        "enroll --url invalid --code-file missing --label x --projects .",
+    ] {
+        assert!(
+            !f.command()
+                .args(args.split_whitespace())
+                .output()
+                .await?
+                .status
+                .success()
+        );
+    }
+    Ok(())
+}

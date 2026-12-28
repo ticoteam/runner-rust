@@ -86,6 +86,7 @@ struct Entry {
     refused_until: i64,
     limited_until: i64,
     account: Option<Value>,
+    models: Option<Vec<Value>>,
     windows: BTreeMap<String, Value>,
     usage: [u64; 5],
 }
@@ -106,6 +107,9 @@ impl Entry {
         if self.status(now) == "ready" {
             if let Some(account) = &self.account {
                 row["account"] = account.clone();
+            }
+            if let Some(models) = &self.models {
+                row["listed_models"] = json!(models);
             }
             for (field, window) in &self.windows {
                 if epoch(&window["resets_at"]).is_none_or(|t| t > now) {
@@ -478,6 +482,20 @@ impl Accounts {
 }
 
 impl Lease {
+    /// Bind a complete synthetic discovery response to this login. A stale
+    /// discovery or broken cursor chain leaves the last report untouched.
+    pub fn list_models(&self, reply: &Value) -> Result<()> {
+        let models = crate::providers::listed_models(&self.login.runtime, reply)?;
+        let mut reg = self.accounts.inner();
+        let entry = reg
+            .entries
+            .get_mut(&self.login)
+            .context("login unavailable")?;
+        ensure!(entry.revision == self.revision, "stale model listing");
+        entry.models = Some(models);
+        Ok(())
+    }
+
     pub fn record(&self, event: &Value) {
         self.record_at(event, Utc::now().timestamp());
     }
@@ -538,6 +556,7 @@ impl Lease {
                 .is_some_and(|a| a["email"] != account["email"])
             {
                 entry.windows.clear();
+                entry.models = None;
                 entry.limited_until = 0;
             }
             entry.account = Some(account);
