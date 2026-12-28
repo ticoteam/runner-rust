@@ -42,6 +42,7 @@ struct Data {
     desired: Value,
     assignments: Option<Value>,
     template_reports: Vec<Value>,
+    login_reports: Vec<Value>,
     performance: bool,
     start_bodies: Vec<Value>,
     beats: Vec<Value>,
@@ -231,6 +232,11 @@ async fn route(
             }
             json!({"accepted":true})
         }
+        ["runner-logins", "fixture-login", "report"] => {
+            assert_eq!(k, "login:fixture-login:signed_out");
+            hub.login_reports.push(body);
+            json!({"state":"signed_out"})
+        }
         ["bots", "ops", "template", "refresh"] => {
             hub.template_reports.push(body);
             json!({})
@@ -262,6 +268,9 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr()?);
         let app = Router::new()
             .route("/api/v2/{*path}", post(route))
+            .route("/api/v2/runner-logins",get(||async {
+                Json(json!({"logins":[{"id":"fixture-login","runtime":"codex","kind":"sign_out"}]}))
+            }))
             .route("/api/v2/runners/importers",get(|State(shared):State<Shared>|async move{
                 let observed=shared.lock().unwrap().claim_seen.clone();
                 let ok=timeout(Duration::from_secs(3),observed.notified()).await.is_ok();
@@ -1083,5 +1092,36 @@ async fn supervisor_bootstraps_the_checkout_and_publishes_a_template_after_the_t
         .collect::<Vec<_>>();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["updated"], json!(["AGENTS.md"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_queue_updates_the_first_heartbeat_and_fences_the_claim() -> Result<()> {
+    let f = Fixture::new(vec![attempt("signed-out", "codex", "ok")]).await?;
+    let mut config = Config::open(&f.root.path().join("runner.json"))?;
+    config.integrations = json!({"profile_logins":true,"synthetic_device":{"machine_id":"30313233343536373839616263646566"}});
+    config.save()?;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.login_reports.len(), 1);
+    assert_eq!(h.login_reports[0]["state"], "signed_out");
+    let first = &h.beats[0];
+    assert_eq!(first["device_id"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        first["readiness"]["runtimes"]["codex"]["authenticated"],
+        "missing"
+    );
+    assert!(
+        first["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("model_sign_out_v1"))
+    );
+    assert!(h.starts.is_empty());
+    assert_ne!(h.saved["complete:signed-out"]["outcome"], "completed");
+    assert_eq!(
+        Config::open(&config.path)?.integrations["accounts"]["signed_out"],
+        json!(["codex"])
+    );
     Ok(())
 }

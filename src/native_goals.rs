@@ -1,12 +1,92 @@
 //! Goal synchronization starts with the first unsent batch after a session
 //! opens. No control or user input leaves the runner during the handshake.
 use super::{Adapter, Effect, Runtime, event, failure, string};
-use crate::{hub::Hub, services};
+use crate::{
+    delivery::LeaseLost,
+    hub::{Hub, Refusal},
+    services,
+};
+use anyhow::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep_until};
 
 const WAIT: &str = " If only external input remains, end with a line beginning \"Waiting on: \" and resume on the next event.";
+const BETWEEN_TURNS: Duration = Duration::from_secs(2);
+const PAUSE_WAIT: Duration = Duration::from_secs(30);
+const CONTROL_WAIT: Duration = Duration::from_secs(2);
+
+// Keep the request alive across select! iterations. A busy provider may
+// otherwise cancel the same GET repeatedly before a response arrives.
+pub struct GoalMonitor {
+    hub: Hub,
+    path: String,
+    next_read: Instant,
+    request: Option<Pin<Box<dyn Future<Output = Result<Value>> + Send>>>,
+}
+
+impl GoalMonitor {
+    pub async fn next(&mut self) -> Result<Value> {
+        loop {
+            if self.request.is_none() {
+                sleep_until(self.next_read).await;
+                let hub = self.hub.clone();
+                let path = self.path.clone();
+                self.request = Some(Box::pin(async move { hub.get(&path).await }));
+            }
+            let result = self.request.as_mut().unwrap().await;
+            self.request = None;
+            self.next_read = Instant::now() + Duration::from_secs(1);
+            match result {
+                Ok(body) => return Ok(body),
+                Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
+                    return Err(LeaseLost.into());
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    count: u32,
+    last: String,
+}
+
+/// One registry per engine. Keys are the same opaque session bindings used
+/// by the keeper. The last paragraph is retained only until a reset.
+#[derive(Clone, Default)]
+pub struct GoalCounts(Arc<Mutex<HashMap<String, Progress>>>);
+
+#[derive(Clone, Copy, Default)]
+enum Phase {
+    #[default]
+    Open,
+    Between(Instant),
+    Interrupting(Instant),
+    Clearing(Instant),
+    Controlled(Instant),
+    Done,
+}
+
+impl Phase {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Open | Self::Done => None,
+            Self::Between(at)
+            | Self::Interrupting(at)
+            | Self::Clearing(at)
+            | Self::Controlled(at) => Some(at),
+        }
+    }
+}
 
 pub fn native_objective(objective: &str) -> String {
     let text = objective.trim_end();
@@ -45,6 +125,42 @@ pub(super) struct SyncState {
     task_start: bool,
     held: Option<String>,
     seen: HashSet<String>,
+    running: bool,
+    phase: Phase,
+    counter: Option<(GoalCounts, String)>,
+    paused: Option<String>,
+}
+
+impl SyncState {
+    fn continued(&mut self, cap: u32, reason: &str) {
+        if !self.running || self.paused.is_some() {
+            return;
+        }
+        let (counts, key) = self.counter.get_or_insert_with(Default::default);
+        let mut counts = counts.0.lock().unwrap();
+        let progress = counts.entry(key.clone()).or_default();
+        progress.count += 1;
+        if !reason.trim().is_empty() {
+            let short = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            progress.last = short.chars().take(300).collect();
+            if progress.last.len() < short.len() {
+                progress.last.pop();
+                progress.last.push('…');
+            }
+        }
+        if progress.count >= cap {
+            let mut note = format!(
+                "Goal paused after {} tries without progress",
+                progress.count
+            );
+            if !progress.last.is_empty() {
+                note.push_str(": ");
+                note.push_str(&progress.last);
+            }
+            counts.remove(key);
+            self.paused = Some(note);
+        }
+    }
 }
 
 enum Action {
@@ -73,9 +189,11 @@ impl Adapter {
     ) -> Vec<Effect> {
         let refs = &attempt["message"]["refs"];
         let goal = &attempt["chat_goal"];
+        let supported = matches!(self.runtime, Runtime::Codex | Runtime::Claude);
         self.turn.goal = SyncState {
             managed: true,
             owner: Owner::from_goal(goal),
+            running: supported && goal["status"] == "active",
             held: held.map(str::to_owned),
             ..Default::default()
         };
@@ -86,7 +204,6 @@ impl Adapter {
         {
             return self.goal_failure("Invalid goal action");
         }
-        let supported = matches!(self.runtime, Runtime::Codex | Runtime::Claude);
         let request = if !action.is_empty() {
             let path = format!("attempts/{}/goal", string(&attempt["id"]));
             let Ok(latest) = hub.get(&path).await else {
@@ -100,6 +217,7 @@ impl Adapter {
             {
                 self.pending.clear();
                 self.turn.goal.owner = None;
+                self.turn.goal.running = false;
                 self.turn.id = Some(format!("goal-control-{}", string(&attempt["id"])));
                 self.finish(json!({"status":"completed"}));
                 return self.drain();
@@ -109,6 +227,7 @@ impl Adapter {
             }
             self.turn.goal.owner = Owner::from_goal(current);
             self.turn.goal.held = None;
+            self.turn.goal.running = !matches!(action, "pause" | "clear");
             match action {
                 "pause" => Action::Pause,
                 "clear" => Action::Clear,
@@ -212,6 +331,7 @@ impl Adapter {
             return false;
         }
         self.turn.goal.task_start = false;
+        self.turn.goal.running = false;
         let text = string(&fields["error"]);
         let managed = text.contains("is not in the allowed set")
             && (text.contains("approval_policy") || text.contains("sandbox_mode"));
@@ -222,6 +342,12 @@ impl Adapter {
     /// proposal is the only way a later attempt can inherit this receipt.
     pub fn goal_revision(&self) -> Option<String> {
         let state = &self.turn.goal;
+        if self.goal_controlled() {
+            return state.held.clone();
+        }
+        if state.paused.is_some() {
+            return None;
+        }
         if state.task_start {
             if !self.confirmed || self.active() {
                 return None;
@@ -238,6 +364,145 @@ impl Adapter {
         let batch = self.begin(prompt);
         self.turn.goal = goal;
         batch
+    }
+
+    pub fn track_goal(&mut self, counts: &GoalCounts, key: &str, message: &Value) {
+        self.turn.goal.counter = Some((counts.clone(), key.to_owned()));
+        self.goal_person(message);
+    }
+
+    pub fn goal_person(&mut self, message: &Value) {
+        if string(&message["from_actor"]).starts_with("human:")
+            && let Some((counts, key)) = &self.turn.goal.counter
+        {
+            counts.0.lock().unwrap().remove(key);
+        }
+    }
+
+    pub fn goal_monitor(&self, hub: &Hub, id: &str) -> GoalMonitor {
+        GoalMonitor {
+            hub: hub.clone(),
+            path: format!("attempts/{id}/goal"),
+            next_read: Instant::now(),
+            request: None,
+        }
+    }
+
+    pub fn goal_running(&self) -> bool {
+        let goal = &self.turn.goal;
+        goal.running && goal.owner.is_some() && self.turn.interrupt.is_none()
+    }
+
+    pub fn goal_controlled(&self) -> bool {
+        matches!(self.turn.goal.phase, Phase::Controlled(_))
+    }
+
+    pub fn pause_note(&self) -> Option<&str> {
+        self.turn.goal.paused.as_deref()
+    }
+
+    /// Only a successful hub read can establish supersession. Recheck the
+    /// local state in case a terminal provider judgment won the race.
+    pub fn check_goal(&mut self, latest: &Value) -> Vec<Effect> {
+        let current = &latest["goal"];
+        if !self.goal_running()
+            || self.turn.goal.owner.as_ref().is_some_and(|owner| {
+                current["id"] == owner.id && current["updated_at"] == owner.revision
+            })
+        {
+            return Vec::new();
+        }
+        self.turn.goal.running = false;
+        self.turn.goal.phase = Phase::Controlled(Instant::now() + CONTROL_WAIT);
+        self.interrupt()
+    }
+
+    pub fn goal_timer(&self) -> impl Future<Output = ()> + use<> {
+        let deadline = self.turn.goal.phase.deadline();
+        async move {
+            match deadline {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Only a fresh app-server start *after* the old turn ended counts.
+    /// No additional user prompt or turn/start request is generated.
+    pub(super) fn goal_started(&mut self) {
+        if self.turn_id().is_some_and(|id| !id.is_empty())
+            && matches!(self.turn.goal.phase, Phase::Between(_))
+        {
+            self.turn.goal.phase = Phase::Open;
+            self.turn.seen.clear();
+            let reply = std::mem::take(&mut self.turn.reply);
+            let paragraph = reply.trim().rsplit("\n\n").next().unwrap_or_default();
+            self.turn.goal.continued(100, paragraph);
+        }
+    }
+
+    /// The driver calls this only while it owns the lease and has no stop
+    /// signal. In particular, reaching a cap while draining cannot issue
+    /// another provider command.
+    pub fn advance_goal(&mut self, completed: bool) -> Option<Vec<Effect>> {
+        let now = Instant::now();
+        match self.turn.goal.phase {
+            Phase::Open if self.pause_note().is_some() => {
+                let goal = &mut self.turn.goal;
+                goal.running = false;
+                goal.phase = Phase::Interrupting(now + PAUSE_WAIT);
+                let owner = goal.owner.as_ref()?;
+                let fields = json!({"goal_id":owner.id,"revision":owner.revision,
+                    "status":"paused","note":goal.paused});
+                self.out.push(event("goal", self.thread_id(), None, fields));
+                return Some(self.interrupt());
+            }
+            Phase::Open
+                if completed
+                    && !self.active()
+                    && self.runtime == Runtime::Codex
+                    && self.goal_running() =>
+            {
+                self.turn.active = true;
+                self.turn.id = None;
+                self.pending.clear();
+                self.turn.goal.phase = Phase::Between(now + BETWEEN_TURNS);
+            }
+            Phase::Between(until) if !self.goal_running() || now >= until => {
+                self.turn.goal.phase = Phase::Done;
+                self.turn.goal.running = false;
+                self.turn.active = false;
+            }
+            Phase::Interrupting(until) if !self.active() || now >= until => {
+                if !self.connected {
+                    self.turn.goal.phase = Phase::Done;
+                    return None;
+                }
+                // A late completion from the interrupted turn must not end
+                // the separate pause request.
+                if self.runtime == Runtime::Codex
+                    && let Some(id) = self.turn.id.take()
+                {
+                    self.codex.ended.insert(id);
+                }
+                self.turn.active = false;
+                self.turn.goal.phase = Phase::Clearing(now + PAUSE_WAIT);
+                self.turn.goal.task_start = false;
+                let prompt = if self.runtime == Runtime::Claude {
+                    "/goal clear"
+                } else {
+                    "/goal pause"
+                };
+                return Some(self.begin_followup(prompt));
+            }
+            Phase::Clearing(until) | Phase::Controlled(until) if self.active() && now >= until => {
+                self.turn.active = false;
+                self.pending.clear();
+                return Some(vec![Effect::Close, Effect::Terminate]);
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
     }
 
     /// Called inside each provider's existing thread and echo fences.
@@ -287,11 +552,14 @@ impl Adapter {
             _ => return false,
         };
         if self.turn.goal.managed {
+            if self.goal_controlled() || self.pause_note().is_some() {
+                return true;
+            }
             let Some(owner) = &self.turn.goal.owner else {
                 return true;
             };
             let row = fields.as_object_mut().unwrap();
-            row.remove("tried");
+            let tried = row.remove("tried") == Some(Value::Bool(true));
             row.remove("record");
             fields["goal_id"] = json!(owner.id);
             fields["revision"] = owner.revision.clone();
@@ -307,6 +575,10 @@ impl Adapter {
             {
                 fields["status"] = json!("paused");
                 fields["note"] = json!(reason);
+            }
+            self.turn.goal.running = fields["status"] == "active";
+            if tried {
+                self.turn.goal.continued(30, string(&fields["note"]));
             }
         }
         self.out.push(event("goal", self.thread_id(), None, fields));

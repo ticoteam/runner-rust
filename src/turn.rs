@@ -1,3 +1,4 @@
+mod process;
 mod voice;
 use crate::{
     accounts::{Accounts, Lease},
@@ -6,7 +7,7 @@ use crate::{
     drain::Gate,
     hub::{Ack, Hub, Refusal, segment},
     integrations::Integrations,
-    lifecycle::{Keeper, KeptSession, Phase, SessionOutput},
+    lifecycle::{Keeper, KeptSession, Phase},
     placement::{Pressure, Start, renew},
     providers::{Adapter, Effect, choices},
     shared,
@@ -22,8 +23,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    io::AsyncWriteExt,
+    process::{Child, Command},
     sync::{Notify, watch},
     time::{Instant, sleep, sleep_until},
 };
@@ -48,7 +49,9 @@ struct Worker {
     claude: bool,
     child: Child,
     _fixture: Option<tempfile::NamedTempFile>,
-    output: SessionOutput<BufReader<ChildStdout>>,
+    output: process::Output,
+    stderr: process::Stderr,
+    skills: Option<std::path::PathBuf>,
     adapter: Adapter,
 }
 impl KeptSession for Worker {
@@ -66,6 +69,7 @@ impl KeptSession for Worker {
     }
     fn resume_output(&mut self) {
         self.output.resume();
+        self.stderr.new_turn();
     }
 }
 
@@ -113,16 +117,18 @@ impl Worker {
             .current_dir(folder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = cmd.spawn()?;
-        let output = BufReader::new(child.stdout.take().context("missing pipe")?).lines();
+        let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
             last_attempt: String::new(),
             claude: matches!(runtime, "claude" | "claude-code"),
             child,
             _fixture: fixture,
-            output: SessionOutput::new(output, runtime),
+            output,
+            stderr,
+            skills: None,
             adapter,
         })
     }
@@ -375,6 +381,7 @@ pub struct Engine {
     pub integrations: Integrations,
     pub slots: crate::admission::Slots,
     pub pressure: Arc<Pressure>,
+    goals: crate::providers::native_goals::GoalCounts,
     python_pi: bool,
     checkouts: Arc<crate::jobs::Checkouts>,
     delivery: Delivery,
@@ -396,6 +403,7 @@ impl Engine {
             snapshot_enabled: Default::default(),
             slots,
             pressure: Arc::default(),
+            goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
             catalog: crate::catalog::Catalog::new(config, hub.clone())?,
             checkouts: Arc::default(),
@@ -802,6 +810,7 @@ impl Engine {
         let mut first = true;
         let mut acknowledged = false;
         let mut providers = choices(&attempt["config"]);
+        let mut skills = crate::services::SkillDelivery::begin(&self.store.0, &self.hub, attempt);
         let placement = {
             let checkout = async {
                 let prepared = self.catalog.prepare(attempt, control.clone()).await?;
@@ -891,10 +900,10 @@ impl Engine {
             let keep = plan.keep && relay.environment().is_empty();
             let key = plan.key.clone();
             flight::mark(&self.store, id, "harness_started");
-            if let Ok(Some(dir)) =
-                crate::services::prepare_skills(&self.store.0, &self.hub, attempt).await
-            {
-                settings["skill_roots"] = json!([dir]);
+            let staged = skills.stage().await;
+            let skill_dir = staged.as_ref().map(|s| s.directory().to_owned());
+            if let Some(dir) = &skill_dir {
+                crate::services::configure_skills(&mut settings, dir);
             }
             flight::mark(&self.store, id, "skills_ready");
             if first && !admission.start.acquire(self, id, &mut control).await? {
@@ -914,6 +923,7 @@ impl Engine {
             };
             let mut reused = false;
             let mut worker = if let Some(w) = warm.as_mut()
+                && w.skills == skill_dir
                 && w.child.try_wait()?.is_none()
             {
                 reused = true;
@@ -969,6 +979,7 @@ impl Engine {
                     return self.unstarted(id, &control).await;
                 }
             }
+            worker.skills = skill_dir;
             // Flight facts retain the first observation. Only the child
             // which will receive this prompt determines the warm result.
             flight::fact(&self.store, id, "warm", json!(reused));
@@ -1007,6 +1018,9 @@ impl Engine {
                     stream.append("diagnostic", json!({"text": note})).await?;
                 }
             }
+            if let Some(delivery) = staged {
+                delivery.landed().await;
+            }
             report = Report {
                 meter: std::mem::take(&mut report.meter),
                 account: Some(account),
@@ -1031,6 +1045,9 @@ impl Engine {
                     _ = control.wait_for(|v| *v != Control::Run) => Vec::new(),
                     effects = worker.adapter.sync_goal(&self.hub, attempt, plan.native_goal(), effects) => effects,
                 };
+                worker
+                    .adapter
+                    .track_goal(&self.goals, &key, &attempt["message"]);
                 worker.adapter.refresh_after_compaction(plan.restore());
                 self.drive(
                     &mut worker,
@@ -1215,6 +1232,7 @@ impl Engine {
     ) -> Result<()> {
         let (id, mut effects) = request;
         let mut sent = HashSet::new();
+        let mut monitor = worker.adapter.goal_monitor(&self.hub, id);
         let mut carrying = false;
         let mut poll = Instant::now() + Duration::from_secs(1);
         let mut grace = None;
@@ -1244,8 +1262,17 @@ impl Engine {
             if carried {
                 carrying = false;
             }
+            if grace.is_none()
+                && *control.borrow() == Control::Run
+                && let Some(batch) = worker.adapter.advance_goal(report.outcome == "completed")
+            {
+                effects = batch;
+                continue;
+            }
             if !worker.adapter.active() {
                 if report.outcome == "completed"
+                    && !worker.adapter.goal_controlled()
+                    && worker.adapter.pause_note().is_none()
                     && !report.undelivered.is_empty()
                     && !carrying
                     && grace.is_none()
@@ -1273,17 +1300,21 @@ impl Engine {
                 effects = worker.adapter.interrupt();
                 continue;
             }
+            let timer = worker.adapter.goal_timer();
+            let watching = grace.is_none() && worker.adapter.goal_running();
             effects = tokio::select! {
-                line=worker.output.next_line()=>match line? {
-                    Some(line)=>worker.line(&self.store,id,&line),
-                    None=>{let code=worker.child.wait().await?.code().unwrap_or(-1); worker.adapter.exit(code,"")}
+                result=worker.receive(&self.store,id)=>match result? {
+                    Some(effects)=>effects,
+                    None=>worker.finish_exit().await?,
                 },
+                _=timer,if grace.is_none()=>Vec::new(),
+                latest=monitor.next(),if watching=>worker.adapter.check_goal(&latest?),
                 _=control.changed(),if grace.is_none()=>Vec::new(),
                 _=async{if let Some(t)=grace{sleep_until(t).await}},if grace.is_some()=>{
                     let _=worker.child.kill().await;
                     worker.adapter.exit(-1,"")
                 }
-                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if grace.is_none() && !carrying && !report.refused=>{
+                _=async{tokio::select!{_=sleep_until(poll)=>(),_=wake.notified()=>()}},if grace.is_none() && !carrying && !report.refused && worker.adapter.pause_note().is_none() && !worker.adapter.goal_controlled()=>{
                     poll=Instant::now()+Duration::from_secs(1);
                     if let Ok(body)=self.hub.post(&format!("attempts/{id}/inputs"),&json!({}),"").await{
                         for message in body["messages"].as_array().into_iter().flatten(){
@@ -1291,6 +1322,7 @@ impl Engine {
                             if report.undelivered.len() >= 100 {break;}
                             if sent.contains(mid){continue;}
                             if *control.borrow() != Control::Run {break;}
+                            worker.adapter.goal_person(message);
                             let text = message["body"].as_str().unwrap_or_default();
                             let apply=worker.adapter.steer_message(mid, text);
                             if apply.is_empty(){break;}
@@ -1306,6 +1338,22 @@ impl Engine {
                     Vec::new()
                 },
             }
+        }
+        if worker.adapter.goal_controlled() {
+            report.outcome = "completed";
+        }
+        if grace.is_none()
+            && *control.borrow() == Control::Run
+            && let Some(note) = worker.adapter.pause_note()
+        {
+            report.outcome = "completed";
+            if report.text.is_empty() {
+                report.text = std::mem::take(&mut report.partial);
+            }
+            if !report.text.is_empty() {
+                report.text.push_str("\n\n");
+            }
+            report.text.push_str(note);
         }
         if grace.is_some() || *control.borrow() != Control::Run {
             report.outcome = "interrupted";

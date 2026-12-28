@@ -1,6 +1,6 @@
 # Dating reports and retaining unsent files
 
-This slice compares the [pinned publication contract](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/files_publish.rs) with the [Rust publisher](../src/integrations/files.rs). It uses a loopback hub, disposable repositories and synthetic files. The tests are proposed evidence pending coordinated CI.
+This slice compares the [pinned publication contract](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/files_publish.rs) with the [Rust publisher](../src/integrations/files.rs). It uses a loopback hub, disposable repositories and synthetic files. The checks [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52305323257).
 
 ## Decisions
 
@@ -12,7 +12,7 @@ This slice compares the [pinned publication contract](https://github.com/ticotea
 
 ## Evidence to run
 
-On a trusted revision in GitHub Actions on a standard GitHub-hosted Ubuntu 24.04 x64 worker, run `cargo test --locked --test publish_dates` and `cargo test --locked --test integrations files_date_first`. All cases below are pending that verification.
+On a trusted revision in GitHub Actions on a standard GitHub-hosted Ubuntu 24.04 x64 worker, run `cargo test --locked --test publish_dates` and `cargo test --locked --test integrations files_date_first`. The workflow includes these two targets.
 
 | [Test](../tests/publish_dates.rs) | Observable checks |
 | --- | --- |

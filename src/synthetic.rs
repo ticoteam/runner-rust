@@ -6,6 +6,10 @@ use std::io::{BufRead, Write};
 use uuid::Uuid;
 
 pub fn child(runtime: &str, case: &str) -> Result<()> {
+    if case == "sleep-without-stdout" {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return Ok(());
+    }
     let mut thread = Uuid::new_v4().to_string();
     let mut turn = String::new();
     let mut pi_round = 0;
@@ -101,6 +105,25 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "missing carried input"
                     );
                 }
+                if case == "stderr-crash" {
+                    let mut err = std::io::stderr().lock();
+                    err.write_all(&vec![b'x'; 256 * 1024])?;
+                    err.write_all(b"\nprivate-fixture-data\nSynthetic provider fault")?;
+                    err.flush()?;
+                    std::process::exit(9);
+                }
+                #[cfg(unix)]
+                if case == "closed-stdout" {
+                    // Replace only this fixture process. Its pid remains live
+                    // after the new null stdout releases the original pipe.
+                    use std::os::unix::process::CommandExt;
+                    return Err(std::process::Command::new(std::env::current_exe()?)
+                        .args(["__synthetic", "codex", "sleep-without-stdout"])
+                        .env_clear()
+                        .stdout(std::process::Stdio::null())
+                        .exec()
+                        .into());
+                }
                 if case == "crash" {
                     std::process::exit(7);
                 }
@@ -154,6 +177,25 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(
                     json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
                 )?;
+                if case == "goal-continue" {
+                    turn = Uuid::new_v4().to_string();
+                    let continuation = "Synthetic continuation";
+                    send(
+                        json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}}),
+                    )?;
+                    send(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"second","delta":continuation}}),
+                    )?;
+                    send(
+                        json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{"id":"second","type":"agentMessage","phase":"final_answer","text":continuation}}}),
+                    )?;
+                    send(
+                        json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":{"status":"complete","objective":"Complete the report"}}}),
+                    )?;
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+                    )?;
+                }
                 if case == "background" {
                     send(
                         json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":{"type":"commandExecution","id":"bg-task","command":"synthetic"}}}),

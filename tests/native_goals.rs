@@ -7,7 +7,10 @@ use axum::{
 use runner_rust::{
     continuity::{Plan, settle},
     hub::Hub,
-    providers::{Adapter, Effect, native_goals::native_objective},
+    providers::{
+        Adapter, Effect,
+        native_goals::{GoalCounts, native_objective},
+    },
     state::Store,
 };
 use serde_json::{Value, json};
@@ -440,17 +443,31 @@ async fn executable_uploads_once_and_checks_controls_after_start() -> Result<()>
         )
         .route("/api/v2/runners/me/events", get(|| async { "" }))
         .route(
-            "/api/v2/attempts/stale/goal",
-            get(|State(shared): State<Shared>| async move {
-                let mut script = shared.lock().unwrap();
-                assert!(script.started);
-                script.lookups += 1;
-                Json(json!({"goal":{"id":"g","updated_at":"replacement"}}))
-            }),
+            "/api/v2/attempts/{id}/goal",
+            get(
+                |State(shared): State<Shared>, Path(id): Path<String>| async move {
+                    let mut script = shared.lock().unwrap();
+                    assert!(script.started);
+                    script.lookups += 1;
+                    if id == "stale" || (id == "superseded" && script.lookups > 1) {
+                        Json(json!({"goal":{"id":"g","updated_at":"replacement"}}))
+                    } else {
+                        Json(json!({"goal":task()["chat_goal"]}))
+                    }
+                },
+            ),
         )
         .with_state(shared.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for id in ["declined", "retry", "held", "stale", "claude"] {
+    for id in [
+        "declined",
+        "retry",
+        "held",
+        "stale",
+        "claude",
+        "continue",
+        "superseded",
+    ] {
         let mut claim = if id == "stale" {
             control("pause")
         } else {
@@ -466,6 +483,10 @@ async fn executable_uploads_once_and_checks_controls_after_start() -> Result<()>
         } else if id == "claude" {
             claim["config"]["runtime"] = json!("claude");
             claim["config"]["synthetic_case"] = json!("goal-task");
+        } else if id == "continue" {
+            claim["config"]["synthetic_case"] = json!("goal-continue");
+        } else if id == "superseded" {
+            claim["config"]["synthetic_case"] = json!("hang");
         }
         *shared.lock().unwrap() = Script {
             claim: Some(claim),
@@ -487,10 +508,18 @@ async fn executable_uploads_once_and_checks_controls_after_start() -> Result<()>
         assert!(output.status.success(), "{id}");
         let script = std::mem::take(&mut *shared.lock().unwrap());
         assert_eq!(script.complete["outcome"], "completed", "{id}");
-        assert_eq!(script.lookups, usize::from(id == "stale"));
+        if id == "stale" {
+            assert_eq!(script.lookups, 1);
+        } else if id == "superseded" {
+            assert_eq!(script.lookups, 2);
+        }
         assert_eq!(
             script.complete["text"],
-            if id == "stale" { "" } else { "Synthetic reply" }
+            match id {
+                "stale" | "superseded" => "",
+                "continue" => "Synthetic continuation",
+                _ => "Synthetic reply",
+            }
         );
         let goals = script
             .rows
@@ -499,7 +528,11 @@ async fn executable_uploads_once_and_checks_controls_after_start() -> Result<()>
             .collect::<Vec<_>>();
         assert_eq!(
             goals.len(),
-            usize::from(matches!(id, "retry" | "claude")),
+            match id {
+                "continue" => 2,
+                "retry" | "claude" | "superseded" => 1,
+                _ => 0,
+            },
             "{id}"
         );
         if let Some(goal) = goals.first() {
@@ -509,7 +542,282 @@ async fn executable_uploads_once_and_checks_controls_after_start() -> Result<()>
             assert_eq!(payload["objective"], "Complete the report");
             assert_eq!(payload["status"], "active");
         }
+        if id == "continue" {
+            assert_eq!(goals[1]["payload"]["status"], "met");
+            assert_eq!(goals[1]["payload"]["revision"], "one");
+            let replies: Vec<_> = script
+                .rows
+                .iter()
+                .filter(|r| r["kind"] == "message")
+                .map(|r| r["payload"]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(replies, ["Synthetic reply", "Synthetic continuation"]);
+        }
     }
+    server.abort();
+    Ok(())
+}
+
+async fn active_codex() -> Result<Adapter> {
+    let hub = latest().await?;
+    let (mut adapter, batch) = codex(json!({}), "Goal", "thread")?;
+    let set = adapter.sync_goal(&hub, &task(), None, batch).await;
+    let start = adapter.receive(json!({"id":first(&set)["id"],"result":{}}));
+    adapter.receive(json!({"id":first(&start)["id"],"result":{"turn":{"id":"0"}}}));
+    adapter.receive(started(0));
+    Ok(adapter)
+}
+
+fn started(n: usize) -> Value {
+    json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":n.to_string()}}})
+}
+
+fn completed(n: usize) -> Value {
+    json!({"method":"turn/completed","params":{"threadId":"thread",
+        "turn":{"id":n.to_string(),"status":"completed"}}})
+}
+
+fn answer(text: &str) -> Value {
+    json!({"method":"item/completed","params":{"threadId":"thread",
+        "item":{"type":"agentMessage","phase":"final_answer","id":"answer","text":text}}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_waits_only_for_a_fresh_start_and_keeps_the_current_answer() -> Result<()> {
+    let mut adapter = active_codex().await?;
+    adapter.receive(answer("Waiting on: an old dependency"));
+    adapter.receive(completed(0));
+    assert!(adapter.advance_goal(true).unwrap().is_empty());
+    assert!(adapter.active());
+    assert!(adapter.turn_id().is_none());
+    assert!(adapter.receive(started(0)).is_empty());
+    let mut wrong = started(1);
+    wrong["params"]["threadId"] = json!("elsewhere");
+    assert!(adapter.receive(wrong).is_empty());
+    assert!(adapter.turn_id().is_none());
+    adapter.receive(started(1));
+    assert_eq!(adapter.turn_id(), Some("1"));
+    let answer = adapter.receive(answer("Waiting on: the new review"));
+    assert_eq!(
+        row(&answer, "message")["text"],
+        "Waiting on: the new review"
+    );
+    let paused = adapter.receive(json!({"method":"thread/goal/updated",
+        "params":{"threadId":"thread","goal":{"status":"complete"}}}));
+    assert_eq!(row(&paused, "goal")["note"], "Waiting on: the new review");
+    assert!(!adapter.goal_running());
+    assert!(adapter.check_goal(&json!({"goal":null})).is_empty());
+    adapter.receive(completed(1));
+    assert!(adapter.advance_goal(true).is_none());
+    assert!(!adapter.active());
+
+    let mut idle = active_codex().await?;
+    idle.receive(completed(0));
+    let held = idle.goal_revision().unwrap();
+    assert!(idle.advance_goal(true).unwrap().is_empty());
+    assert!(idle.advance_goal(true).is_none());
+    idle.goal_timer().await;
+    assert!(idle.advance_goal(true).unwrap().is_empty());
+    assert!(idle.advance_goal(true).is_none());
+    assert!(!idle.active());
+    assert_eq!(idle.goal_revision(), Some(held));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_or_deleted_goal_interrupts_once_and_preserves_a_held_receipt() -> Result<()> {
+    for replacement in [
+        Value::Null,
+        json!({"id":"g","updated_at":"two"}),
+        json!({"id":"other","updated_at":"one"}),
+    ] {
+        let hub = latest().await?;
+        let mut adapter = active_codex().await?;
+        adapter.receive(completed(0));
+        let held = adapter.goal_revision().unwrap();
+        let batch = adapter.begin("Another message");
+        let start = adapter.sync_goal(&hub, &task(), Some(&held), batch).await;
+        adapter.receive(json!({"id":first(&start)["id"],"result":{"turn":{"id":"1"}}}));
+        adapter.receive(started(1));
+        let unchanged = json!({"goal": task()["chat_goal"]});
+        assert!(adapter.check_goal(&unchanged).is_empty());
+        let changed = json!({"goal":replacement});
+        let stop = adapter.check_goal(&changed);
+        assert_eq!(first(&stop)["method"], "turn/interrupt");
+        assert_eq!(
+            first(&stop)["params"],
+            json!({"threadId":"thread","turnId":"1"})
+        );
+        assert!(adapter.goal_controlled());
+        assert!(adapter.check_goal(&changed).is_empty());
+        assert!(adapter.advance_goal(false).is_none());
+        adapter.goal_timer().await;
+        assert_eq!(
+            adapter.advance_goal(false),
+            Some(vec![Effect::Close, Effect::Terminate])
+        );
+        assert!(adapter.advance_goal(false).is_none());
+        assert!(!adapter.active());
+        assert_eq!(adapter.goal_revision(), Some(held));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn hundredth_codex_continuation_interrupts_then_pauses_only_the_original_thread() -> Result<()>
+{
+    let mut adapter = active_codex().await?;
+    for index in 0..100 {
+        if index == 98 {
+            adapter.receive(answer("Summary\n\nStill   waiting\nfor a review."));
+        }
+        adapter.receive(completed(index));
+        assert!(adapter.advance_goal(true).unwrap().is_empty());
+        adapter.receive(started(index + 1));
+        adapter.receive(started(index + 1));
+        if index < 99 {
+            assert!(adapter.advance_goal(false).is_none());
+        }
+    }
+    let stop = adapter.advance_goal(false).unwrap();
+    assert_eq!(first(&stop)["method"], "turn/interrupt");
+    assert_eq!(first(&stop)["params"]["turnId"], "100");
+    let paused = row(&stop, "goal");
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["goal_id"], "g");
+    assert_eq!(paused["revision"], "one");
+    assert_eq!(
+        paused["note"],
+        "Goal paused after 100 tries without progress: Still waiting for a review."
+    );
+    assert!(adapter.advance_goal(false).is_none());
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(adapter.advance_goal(false).is_none());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let pause = adapter.advance_goal(false).unwrap();
+    assert_eq!(first(&pause)["method"], "thread/goal/set");
+    assert_eq!(
+        first(&pause)["params"],
+        json!({"threadId":"thread","status":"paused"})
+    );
+    assert!(adapter.receive(completed(100)).is_empty());
+    assert!(adapter.active());
+    let clear =
+        adapter.receive(json!({"id":first(&pause)["id"],"error":{"message":"unsupported"}}));
+    assert_eq!(first(&clear)["method"], "thread/goal/clear");
+    adapter.receive(json!({"id":first(&clear)["id"],"result":{}}));
+    assert!(!adapter.active());
+    assert!(adapter.advance_goal(true).is_none());
+    assert!(adapter.goal_revision().is_none());
+    Ok(())
+}
+
+async fn judged(hub: &Hub, counts: &GoalCounts, key: &str) -> Result<Adapter> {
+    let mut adapter = Adapter::new("claude", json!({}))?;
+    let batch = adapter.begin("Goal");
+    adapter.sync_goal(hub, &task(), None, batch).await;
+    adapter.track_goal(counts, key, &task()["message"]);
+    Ok(adapter)
+}
+
+fn judgment(n: usize) -> Value {
+    json!({"type":"goal_status","reason":"Needs work","uuid":n.to_string()})
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_counts_unique_judgments_across_attempts_until_a_person_writes() -> Result<()> {
+    let hub = latest().await?;
+    let counts = GoalCounts::default();
+    let mut first_turn = judged(&hub, &counts, "one").await?;
+    for n in 0..29 {
+        first_turn.receive(judgment(n));
+        assert!(first_turn.receive(judgment(n)).is_empty());
+    }
+    assert!(first_turn.pause_note().is_none());
+    let mut unrelated = judged(&hub, &counts, "two").await?;
+    unrelated.receive(judgment(29));
+    assert!(unrelated.pause_note().is_none());
+
+    let mut next = judged(&hub, &counts, "one").await?;
+    next.goal_person(&json!({"from_actor":"human:editor"}));
+    next.receive(json!({"type":"goal_status","sentinel":true}));
+    for n in 29..57 {
+        next.receive(judgment(n));
+        assert!(next.advance_goal(false).is_none());
+    }
+    let mut next = judged(&hub, &counts, "one").await?;
+    next.receive(judgment(57));
+    assert!(next.pause_note().is_none());
+    next.goal_person(&json!({"from_actor":"bot:helper"}));
+    next.receive(judgment(58));
+    let stop = next.advance_goal(false).unwrap();
+    assert_eq!(first(&stop)["request"]["subtype"], "interrupt");
+    assert_eq!(
+        row(&stop, "goal")["note"],
+        "Goal paused after 30 tries without progress: Needs work"
+    );
+    next.receive(json!({"type":"result","subtype":"success","result":"done"}));
+    let clear = next.advance_goal(false).unwrap();
+    assert_eq!(
+        first(&clear)["message"]["content"][0]["text"],
+        "/goal clear"
+    );
+    assert!(next.advance_goal(false).is_none());
+    next.goal_timer().await;
+    assert_eq!(
+        next.advance_goal(false),
+        Some(vec![Effect::Close, Effect::Terminate])
+    );
+    assert!(!next.active());
+    let mut after = judged(&hub, &counts, "one").await?;
+    after.receive(judgment(59));
+    assert!(after.pause_note().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_output_does_not_restart_a_goal_lookup_and_lost_lease_ends_monitoring()
+-> Result<()> {
+    use axum::http::StatusCode;
+    use runner_rust::delivery::LeaseLost;
+    use tokio::sync::{Notify, mpsc};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let hub = Hub::new(&format!("http://{}", listener.local_addr()?))?;
+    let (entered, mut notices) = mpsc::channel(2);
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let app = Router::new().route(
+        "/api/v2/attempts/demo/goal",
+        get(move || {
+            let entered = entered.clone();
+            let gate = gate.clone();
+            async move {
+                entered.send(()).await.unwrap();
+                gate.notified().await;
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":{"code":"stale_lease"}})),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut adapter = active_codex().await?;
+    let mut monitor = adapter.goal_monitor(&hub, "demo");
+    tokio::select! {
+        _ = notices.recv() => (),
+        _ = monitor.next() => panic!("hub answered before release"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("lookup did not start"),
+    }
+    let output = adapter.receive(answer("Still working"));
+    assert_eq!(row(&output, "message")["text"], "Still working");
+    release.notify_one();
+    let err = timeout(Duration::from_secs(5), monitor.next())
+        .await?
+        .unwrap_err();
+    assert!(err.is::<LeaseLost>());
+    assert!(notices.try_recv().is_err());
     server.abort();
     Ok(())
 }

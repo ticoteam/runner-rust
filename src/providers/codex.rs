@@ -3,7 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Session {
     children: HashSet<String>,
-    ended: HashSet<String>,
+    pub(super) ended: HashSet<String>,
     tokens: Option<[u64; 3]>,
     limits: Value,
     unarchived: bool,
@@ -312,6 +312,7 @@ impl Adapter {
                 }
                 self.thread = tid.map(str::to_owned).or_else(|| self.thread.take());
                 self.turn.id = turn.map(str::to_owned);
+                self.goal_started();
                 self.emit("status", json!({"state":"active","tool_events":true}));
                 if !self.confirmed {
                     self.confirmed = true;

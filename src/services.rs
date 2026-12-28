@@ -6,7 +6,10 @@ mod watchers;
 mod workers;
 
 pub use prompts::{PromptState, goal_event, prompt, task_goal, waiting_on};
-pub use skills::{bundle_sha, prepare_skills};
+pub use skills::{
+    SkillDelivery, StagedSkills, add_skill_commands, bundle_sha, configure_skills, prepare_skills,
+    skill_menu,
+};
 pub use watchers::{WatchSpec, events, watcher_child, watchers};
 pub use workers::{Searches, broad_search, drain_rewrites, rewrite_result};
 

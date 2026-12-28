@@ -24,7 +24,7 @@ The optional `ioreg` string holds simulated command output with a quoted `IOPlat
 
 ## Evidence
 
-One contributor worked on this slice. The first recorded UTC checkpoint was 2026-12-28 13:23:18 during contract review. Source and test drafts were present at 13:25:41 UTC. Exact start, compile and execution timings, usage and cost are unknown here. No local build or test was run. Run the following targets on trusted GitHub-hosted Ubuntu 24.04 x64 CI. All cases below await hosted verification.
+One contributor worked on this slice. The first recorded UTC checkpoint was 2026-12-28 13:23:18 during contract review. Source and test drafts were present at 13:25:41 UTC. Exact start, compile and execution timings, usage and cost are unknown here. No local build or test was run. Run the following targets on trusted GitHub-hosted Ubuntu 24.04 x64 CI. All eight cases [passed on x64](https://github.com/ticoteam/runner-rust/actions/runs/52305323257).
 
 | Target | Test name or prefix | Behavior |
 | --- | --- | --- |

@@ -251,7 +251,19 @@ impl Supervisor {
         let mut readiness = services::readiness(&self.assignments);
         self.engine.catalog.readiness(&mut readiness);
         if let Some(bots) = readiness["bots"].as_object_mut() {
+            let assignments = self
+                .assignments
+                .get("assignments")
+                .unwrap_or(&self.assignments);
+            let repos: BTreeMap<_, _> = assignments
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| Some((a["bot"].as_str()?, a["config"]["repo"].as_str()?)))
+                .collect();
             for (bot, row) in bots {
+                let repo = repos.get(bot.as_str()).copied().unwrap_or_default();
+                services::add_skill_commands(&self.engine.store.0, bot, repo, row);
                 if let Some(warning) = self.engine.checkout_warning(bot)
                     && let Some(warnings) = row["warnings"].as_array_mut()
                 {

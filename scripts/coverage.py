@@ -603,6 +603,36 @@ relate("login_tests", "tests/profiles", "connect_retries_with_a_fixed_marker_and
        "connect_captures_the_result_and_leaves_the_computers_own_login")
 
 
+relate("product_files", "tests/catalog", "bootstrap_filters_assignments_and_prefers_existing_history",
+       "only_a_templated_bot_or_a_built_in_slug_is_sent_to_the_catalog")
+relate("device_id", "tests/host_readiness", "synthetic_identity_uses_salted_uuid_bytes_and_stays_with_its_owner",
+       "device_id_is_stable_salted_and_distinguishes_devices")
+relate("device_id", "tests/host_readiness", "no_host_fallback_for_absent_placeholder_or_container_ids",
+       "device_id_is_unknown_for_missing_uninitialized_or_placeholder_ids")
+relate("device_id", "tests/host_readiness", "only_the_quoted_platform_uuid_is_used_from_synthetic_ioreg",
+       "device_id_uses_only_the_platform_uuid_from_ioreg")
+relate("session_sizes", "tests/host_readiness", "allocated_space_counts_links_once_per_bot_across_real_worktrees",
+       "each_bots_session_worktrees_are_counted_with_their_size",
+       "a_hard_linked_file_counts_once_and_is_not_left_out")
+relate("session_sizes", "tests/host_readiness", "counts_only_nonempty_bots_with_server_compatible_names",
+       "a_folder_named_for_no_bot_the_server_takes_is_left_out")
+relate("session_sizes", "tests/host_readiness", "missing_sessions_or_symlinked_workspace_reports_no_bots",
+       "no_sessions_folder_reports_no_bots")
+relate("session_sizes", "src/host_readiness", "pending_and_failed_scans_preserve_the_last_complete_report",
+       "a_scan_that_cannot_read_a_folder_keeps_the_last_whole_measurement")
+relate("files_publish", "tests/publish_dates", "restart_retries_the_original_request_and_holds_the_registered_tree",
+       "an_outbox_that_cannot_be_read_counts_as_a_file_still_waiting")
+relate("files_publish", "tests/publish_dates", "manifest_page_exclusion_date_batches_and_bounded_replay",
+       "make_page_does_not_publish_shared_reports_with_runner_credentials")
+relate("files_publish", "tests/publish_dates",
+       "completed_turn_dates_clean_dirty_and_new_files_and_survives_scan_errors undated_legacy_digest_is_confirmed_once_and_zero_time_is_absent",
+       "content_time_is_the_last_commit_else_the_files_own_and_old_publishes_go_once_more_with_it")
+LINKS[("files_publish.rs", "what_the_hub_holds_is_dated_in_one_request_without_bytes_and_only_the_rest_uploads")].append(
+    ("tests/publish_dates.rs", "manifest_page_exclusion_date_batches_and_bounded_replay"))
+LINKS[("files_publish.rs", "uploads_send_the_bytes_under_the_outbox_key_and_a_refused_one_is_reported_not_synced")].append(
+    ("tests/publish_dates.rs", "twentieth_retryable_failure_reports_once_and_releases_the_folder"))
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

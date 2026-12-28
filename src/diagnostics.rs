@@ -168,6 +168,15 @@ pub async fn doctor(config: &Config, hub: &CommandHub) -> Result<(Value, bool)> 
     for (bot, entry) in candidates {
         let settings = entry.get("config").unwrap_or(entry);
         let row = &mut readiness["bots"][bot];
+        let store = config.root().join("runner-state");
+        if !store.is_symlink() && store.is_dir() {
+            services::add_skill_commands(
+                &store,
+                bot,
+                settings["repo"].as_str().unwrap_or_default(),
+                row,
+            );
+        }
         let runtime = match row["runtime"].as_str().unwrap_or_default() {
             "agy" => "antigravity",
             "claude-code" => "claude",
