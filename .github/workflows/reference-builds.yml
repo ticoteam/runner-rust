@@ -1,0 +1,83 @@
+name: Original Rust build pairs
+on:
+  push:
+    branches: [comparison/reference]
+    paths: [.github/workflows/reference-builds.yml]
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: github.repository == 'ticoteam/runner-rust' && github.ref == 'refs/heads/comparison/reference' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BASELINE: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - name: Build the reference and measure a one-line CLI change in a disposable tree
+        working-directory: runner-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          nproc
+          grep MemTotal /proc/meminfo
+          rustc -Vv
+          cargo -V
+          root=$(mktemp -d)
+          export CARGO_HOME="$root/cache/cargo" CARGO_TARGET_DIR="$root/cache/target"
+          cp -p src/main.rs "$root/main.original"
+          trap 'cp -p "$root/main.original" src/main.rs' EXIT
+          measure() {
+            local phase=$1
+            shift
+            /usr/bin/time -f "METRIC $pass $phase elapsed=%e user=%U sys=%S maxrss_kib=%M" "$@"
+          }
+          verify() {
+            for profile in debug release; do
+              "$CARGO_TARGET_DIR/$profile/tico-runner" --help > "$root/help"
+              grep -F "$1" "$root/help"
+            done
+          }
+          for pass in cold warm; do
+            if [[ $pass == cold ]]; then
+              measure fetch cargo fetch --locked --quiet --target x86_64-unknown-linux-gnu
+            else
+              measure discard rm -rf "$root/cache"
+              measure restore tar --zstd -xf "$root/cache.tar.zst" -C "$root"
+              test -x "$CARGO_TARGET_DIR/release/tico-runner"
+              measure fetch cargo fetch --locked --quiet --offline --target x86_64-unknown-linux-gnu
+            fi
+            measure debug cargo build --quiet --frozen
+            measure release cargo build --quiet --frozen --release
+            stat -c 'release_bytes=%s' "$CARGO_TARGET_DIR/release/tico-runner"
+            verify "Tico bots: the Rust runner"
+            measure check cargo check --quiet --frozen --all-targets
+            measure noop_check cargo check --quiet --frozen --all-targets
+            export FV_TRACE_DIR="$root/$pass"
+            mkdir "$FV_TRACE_DIR"
+            measure replay_and_traces cargo test --quiet --frozen --bin tico-runner -- hosts::replay::every_ fv_trace_ --test-threads=1 | tee "$root/tests"
+            grep -q 'test result: ok. 12 passed;' "$root/tests"
+            test "$(find "$FV_TRACE_DIR" -name '*.jsonl' | wc -l)" -eq 10
+            if [[ $pass == cold ]]; then
+              measure archive tar --format=posix --zstd -cf "$root/cache.tar.zst" -C "$root" cache
+              stat -c 'archive_bytes=%s' "$root/cache.tar.zst"
+            fi
+            sed -i 's/Tico bots: the Rust runner/Tico bots: reference measurement/' src/main.rs
+            measure edit_debug cargo build --quiet --frozen
+            measure edit_release cargo build --quiet --frozen --release
+            verify "Tico bots: reference measurement"
+            cp -p "$root/main.original" src/main.rs
+          done
+          git diff --exit-code -- src/main.rs
