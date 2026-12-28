@@ -464,7 +464,12 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         .exec()
                         .into());
                 }
-                if case == "crash" {
+                if case == "crash"
+                    || (case == "reaper-sequence"
+                        && p["input"][0]["text"]
+                            .as_str()
+                            .is_some_and(|prompt| prompt.ends_with("Exit before replying")))
+                {
                     std::process::exit(7);
                 }
                 if case == "usage" {

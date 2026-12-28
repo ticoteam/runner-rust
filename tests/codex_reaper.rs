@@ -85,6 +85,18 @@ struct Outcome {
     reports: Vec<Value>,
 }
 
+fn consecutive() -> Shared {
+    // The fixture case selects the provider and belongs to the binding.
+    // Vary the message alone so both attempts use the same writer lane.
+    let mut first = offer("one", "reaper-sequence");
+    first["message"]["body"] = json!("Exit before replying");
+    Arc::new(Mutex::new(Hub {
+        offer: Some(first),
+        next: Some(offer("two", "reaper-sequence")),
+        ..Hub::default()
+    }))
+}
+
 fn offer(id: &str, case: &str) -> Value {
     json!({
         "id":id,"bot":"ops","lane":"main","lease_seconds":60,
@@ -224,12 +236,7 @@ async fn a_parked_child_is_not_waited_for() -> Result<()> {
 /// can lengthen the interval, so only assert the lower bound.
 #[tokio::test]
 async fn the_next_writer_waits_past_the_cleanup_diagnostic() -> Result<()> {
-    let hub = Shared::default();
-    {
-        let mut state = hub.lock().unwrap();
-        state.offer = Some(offer("one", "crash"));
-        state.next = Some(offer("two", "ok"));
-    }
+    let hub = consecutive();
     launch(&hub, "pending").await?;
     let state = hub.lock().unwrap();
     assert_eq!(state.done.len(), 1);
@@ -256,12 +263,7 @@ async fn the_next_writer_waits_past_the_cleanup_diagnostic() -> Result<()> {
 
 #[tokio::test]
 async fn an_unconfirmed_exit_refuses_the_next_writer() -> Result<()> {
-    let hub = Shared::default();
-    {
-        let mut state = hub.lock().unwrap();
-        state.offer = Some(offer("one", "crash"));
-        state.next = Some(offer("two", "ok"));
-    }
+    let hub = consecutive();
     launch(&hub, "interrupted").await?;
     let state = hub.lock().unwrap();
     assert_eq!(state.done.len(), 1);
@@ -278,6 +280,22 @@ async fn an_unconfirmed_exit_refuses_the_next_writer() -> Result<()> {
             .any(|row| row["kind"] == "diagnostic"
                 && row["payload"]["text"]
                     == "Previous provider exit unconfirmed. No replacement started.")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unconfirmed_exit_does_not_block_a_different_conversation() -> Result<()> {
+    let hub = consecutive();
+    hub.lock().unwrap().next.as_mut().unwrap()["conversation"]["id"] = json!("elsewhere");
+    launch(&hub, "interrupted").await?;
+    let state = hub.lock().unwrap();
+    assert_eq!(state.done.len(), 1);
+    assert_eq!(state.done[0].0["outcome"], "failed");
+    assert!(state.second_started.is_some());
+    assert_eq!(
+        state.second_result.as_ref().unwrap()["outcome"],
+        "completed"
     );
     Ok(())
 }

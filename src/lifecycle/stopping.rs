@@ -54,6 +54,26 @@ impl<T: KeptSession> Keeper<T> {
         first
     }
 
+    /// Begin a cold replacement of a child already taken from this lane.
+    /// Register before waiting so a cancelled turn cannot lose the stop.
+    pub async fn release(pool: &Mutex<Self>, lane: &str, child: T) -> io::Result<()> {
+        let mut stopped = {
+            let mut pool = pool
+                .lock()
+                .map_err(|_| io::Error::other("session pool lock poisoned"))?;
+            let Some(stopped) = child.stop() else {
+                return Ok(());
+            };
+            pool.track(lane, stopped.clone());
+            stopped
+        };
+        stopped
+            .wait_for(|done| *done)
+            .await
+            .map_err(|_| io::Error::other("unconfirmed provider exit"))?;
+        Ok(())
+    }
+
     /// The caller holds the turn's admission across acquisition and launch.
     /// Codex settles parked output separately and passes resume=false.
     pub async fn acquire(pool: &Mutex<Self>, lane: &str, resume: bool) -> io::Result<Option<T>> {

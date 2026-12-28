@@ -365,6 +365,29 @@ mod stopping {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn release_and_cold_replacement_block_another_take_until_exit() {
+        for cold in [false, true] {
+            let pool = Pool::default();
+            let done = offer(&pool, "lane", "old");
+            if cold {
+                let taken = Keeper::acquire(&pool, "lane", true).await.unwrap().unwrap();
+                // Dropping the waiting caller cannot drop the watch.
+                assert!(
+                    timeout(WAIT, Keeper::release(&pool, "lane", taken))
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert_eq!(pool.lock().unwrap().end_kept(&["old".into()]), 1);
+            }
+            let mut waiting = pin!(Keeper::acquire(&pool, "lane", true));
+            assert!(timeout(WAIT, &mut waiting).await.is_err());
+            done.send(true).unwrap();
+            assert!(timeout(WAIT, waiting).await.unwrap().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_lost_stop_confirmation_blocks_retries() {
         let pool = Pool::default();
         let done = offer(&pool, "lane", "first");

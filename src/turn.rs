@@ -769,6 +769,23 @@ impl Engine {
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
     }
+    async fn stop_previous(&self, lane: &str, previous: Worker, stream: &Stream) -> Result<bool> {
+        let release = Keeper::release(&self.keeper, lane, previous);
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(6), release).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(true);
+        }
+        stream
+            .append(
+                "diagnostic",
+                json!({"text":"Previous provider exit unconfirmed. No replacement started."}),
+            )
+            .await?;
+        Ok(false)
+    }
+
     pub(crate) fn has_kept(&self) -> bool {
         let pool = self.keeper.lock().unwrap();
         !pool.is_empty() || pool.outstanding().any(|stop| stop.has_changed().is_ok())
@@ -1515,8 +1532,8 @@ impl Engine {
                         Some(previous)
                     } else {
                         // Do not open the same transcript until the old writer is gone.
-                        if previous.child.try_wait()?.is_none() {
-                            previous.child.kill().await?;
+                        if !self.stop_previous(&writer_lane, previous, &stream).await? {
+                            break;
                         }
                         if *control.borrow() != Control::Run {
                             if first && !acknowledged {
@@ -1537,10 +1554,10 @@ impl Engine {
                 && (!previous.directories.current(&paths)
                     || previous.transcript_missed(&paths.home).await)
             {
-                if previous.child.try_wait()?.is_none() {
-                    previous.child.kill().await?;
+                let stale = warm.take().unwrap();
+                if !self.stop_previous(&writer_lane, stale, &stream).await? {
+                    break;
                 }
-                warm = None;
             }
             let mut reused = false;
             let cut = self.synthetic_faults && codex;
@@ -1583,10 +1600,10 @@ impl Engine {
             } else {
                 // A changed model can point at the same conversation.
                 // Retire its previous writer before opening it again.
-                if let Some(mut previous) = warm.take()
-                    && previous.child.try_wait()?.is_none()
+                if let Some(previous) = warm.take()
+                    && !self.stop_previous(&writer_lane, previous, &stream).await?
                 {
-                    previous.child.kill().await?;
+                    break;
                 }
                 let home = account
                     .antigravity_slot
