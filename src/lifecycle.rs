@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const IDLE: Duration = Duration::from_secs(120);
+pub const IDLE: Duration = Duration::from_secs(120);
 const PIN_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +105,9 @@ impl<T> Keeper<T> {
 /// The process owner provides nonblocking probes. The keeper performs no
 /// asynchronous work under its caller's lock.
 pub trait KeptSession {
+    fn idle_limit(&self) -> Duration {
+        IDLE
+    }
     fn last_attempt(&self) -> &str;
     fn alive(&mut self) -> bool;
     fn busy(&self) -> bool;
@@ -117,7 +120,7 @@ impl<T: KeptSession> Entry<T> {
         if !self.child.alive() {
             return false;
         }
-        if now.duration_since(self.parked) < IDLE {
+        if now.duration_since(self.parked) < self.child.idle_limit() {
             return true;
         }
         // Refresh only when a check is due. Frequent heartbeats must never

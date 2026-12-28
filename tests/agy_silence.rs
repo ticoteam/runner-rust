@@ -271,6 +271,12 @@ async fn hold_keeps_answer_usage_even_when_the_worker_exits() {
     assert_eq!(event(&batch, "tokens")["output"], 3);
     assert_eq!(event(&batch, "turn_failed")["exit_code"], 9);
     assert!(a.acp_silence_deadline().is_none());
+    let mut clean = prompt();
+    command(&mut clean);
+    let batch = clean.exit(0, "");
+    assert_eq!(event(&batch, "turn_completed")["status"], "completed");
+    assert_eq!(event(&batch, "tokens")["output"], 3);
+    assert!(clean.acp_silence_deadline().is_none());
 }
 
 #[tokio::test(start_paused = true)]

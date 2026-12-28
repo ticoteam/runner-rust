@@ -1,6 +1,6 @@
 //! Files from the synthetic checkout selected for this turn. A bot's own
 //! instruction text stays on disk. Attached repositories contribute excerpts.
-use super::{PromptState, hash, string, visible};
+use super::{PromptState, hash, host, string, visible};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -56,6 +56,11 @@ impl PromptState {
             return;
         };
         fields.remove("_checkout_instruction");
+        // The claim cannot describe this computer.
+        fields.remove("_host");
+        if let Some(found) = host::observe(root) {
+            fields.insert("_host".into(), found);
+        }
         if a["make_page"]["task"].is_object()
             || visible(&a["personal"])
             || string(&a["lane"]).starts_with("entity:")

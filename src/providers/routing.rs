@@ -125,7 +125,9 @@ impl Cooldowns {
 /// Carry conversation context across providers without copying their private
 /// sessions. Include only earlier messages visible to the whole audience.
 pub fn history(attempt: &Value, tokens: usize) -> String {
-    if attempt["bot"] == "assistant" && attempt["conversation"]["scope"] == "personal" {
+    if crate::services::PromptState::is_assistant(attempt)
+        && attempt["conversation"]["scope"] == "personal"
+    {
         return String::new();
     }
     let current = &attempt["message"]["id"];

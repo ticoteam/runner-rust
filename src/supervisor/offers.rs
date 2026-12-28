@@ -117,10 +117,12 @@ pub(super) fn newest(sent: &Value) -> Option<&Value> {
         .map(|(_, value)| value)
 }
 
-/// Read only the handshake bit. A fresh missing or malformed config never
+/// Share one config probe between login negotiation and the prompt names.
+/// A fresh missing or malformed config never
 /// grants a new profile selection. Reprobe on an SSE config hint.
 #[derive(Default)]
 pub(super) struct ComputerLogin {
+    pub names: Value,
     supported: bool,
     last: Option<tokio::time::Instant>,
 }
@@ -137,10 +139,17 @@ impl ComputerLogin {
             .last
             .is_none_or(|last| now.duration_since(last) >= period)
         {
-            self.supported = hub
-                .get("config")
-                .await
-                .is_ok_and(|value| value["computer_logins_v1"] == true);
+            let config = hub.get("config").await.unwrap_or_default();
+            self.supported = config["computer_logins_v1"] == true;
+            self.names = ["assistant_bot", "company_name", "app_name"]
+                .into_iter()
+                .filter_map(|field| {
+                    let name = config[field].as_str()?.trim();
+                    (!name.is_empty() && name.len() <= 200 && !name.chars().any(char::is_control))
+                        .then(|| (field.to_owned(), Value::from(name)))
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into();
             self.last = Some(now);
         }
         self.supported

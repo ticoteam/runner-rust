@@ -521,8 +521,22 @@ impl Supervisor {
         if !kept.is_empty() {
             body["kept_sessions"] = json!(kept);
         }
+        let outcome = self
+            .host
+            .report(
+                crate::host_readiness::Context {
+                    store: &self.engine.store.0,
+                    assignments: &self.assignments,
+                    integrations: &local.integrations,
+                    features: desired.as_ref().map(|answer| &answer["features"]),
+                },
+                &mut body,
+            )
+            .await?;
         let actions = if polls.should_post(Instant::now(), full || forced, &body) {
-            let actions = self.check_in(body.clone(), updates["more"] == true).await?;
+            let actions = self
+                .check_in(body.clone(), outcome.more || updates["more"] == true)
+                .await?;
             if burst::wakes_claim(&body["readiness"]["bots"]) {
                 polls.hinted(Instant::now());
             }
@@ -680,6 +694,7 @@ impl Supervisor {
         self.send_more = sent > 0 && (sent < offered || more);
         self.services
             .acknowledge_instructions(&body["agent_instructions"])?;
+        self.host.acknowledge(&body["agent_instructions"]);
         self.engine.store.flight(
             "runner.heartbeat",
             json!({"ok":true,"tries":tries,"ms":started.elapsed().as_millis()}),
@@ -777,6 +792,7 @@ impl Supervisor {
             return Ok(false);
         }
         let id = id.to_owned();
+        attempt["_names"] = self.computer.names.clone();
         attempt["bot"] = json!(lane_info.bot);
         attempt["lane"] = json!(lane_info.name);
         self.departed.protect();

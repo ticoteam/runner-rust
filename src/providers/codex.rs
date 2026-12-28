@@ -17,8 +17,34 @@ pub(super) struct Session {
     skill_roots: Vec<Value>,
     announced: bool,
     unarchived: bool,
+    asked_again: bool,
+    replacement: Option<ResumeFailure>,
     voice: bool,
     resumed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResumeFailure {
+    Missing,
+    Busy,
+    Refused,
+}
+
+impl ResumeFailure {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "not_found",
+            _ => "resume_failed",
+        }
+    }
+
+    pub(crate) fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Missing => None,
+            Self::Busy => Some("app server busy"),
+            Self::Refused => Some("Codex refused the resume request"),
+        }
+    }
 }
 
 fn policy() -> Value {
@@ -107,6 +133,26 @@ fn error_fields(error: &Value, terminal: bool) -> Value {
 }
 
 impl Adapter {
+    pub(crate) fn codex_replacement_prompt(
+        &mut self,
+        batch: &mut [Effect],
+        render: impl FnOnce(ResumeFailure) -> String,
+    ) {
+        let Some(reason) = self.codex.replacement.take() else {
+            return;
+        };
+        for effect in batch {
+            if let Effect::Write(frame) = effect
+                && frame["method"] == "turn/start"
+                && frame["id"] == self.next
+            {
+                self.turn.prompt = render(reason);
+                frame["params"]["input"] = json!([{"type":"text","text":self.turn.prompt}]);
+                break;
+            }
+        }
+    }
+
     pub(crate) fn codex_compatible(&self, settings: &Value) -> bool {
         self.runtime != Runtime::Codex
             || (self.settings["model"] == settings["model"]
@@ -299,9 +345,30 @@ impl Adapter {
                 "thread/resume"
                     if self.settings["require_existing_session"] != true
                         && (self.codex.voice
-                            || text.contains("not found")
-                            || text.contains("no rollout")) =>
+                            || (fields["limit"] != true
+                                && fields["code"] != "api_error_401"
+                                && failure(&text)["auth_rejected"] != true
+                                && self.turn.prompt.trim() != "/compact")) =>
                 {
+                    if !self.codex.voice {
+                        let reason = if text.contains("not found") || text.contains("no rollout") {
+                            ResumeFailure::Missing
+                        } else if !self.codex.asked_again {
+                            self.codex.asked_again = true;
+                            self.codex_open();
+                            return;
+                        } else if text.contains("app server busy") {
+                            ResumeFailure::Busy
+                        } else {
+                            ResumeFailure::Refused
+                        };
+                        let note = match reason.detail() {
+                            None => "The previous Codex thread is not on this computer. Starting a new session.".to_owned(),
+                            Some(detail) => format!("The previous Codex thread could not be resumed ({detail}). Starting a new session."),
+                        };
+                        self.emit("diagnostic", json!({"text":note}));
+                        self.codex.replacement = Some(reason);
+                    }
                     self.thread = None;
                     self.confirmed = false;
                     self.codex_open();

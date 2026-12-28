@@ -4,7 +4,7 @@ The [pinned source](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d21
 
 ## Scope and evidence
 
-All checks in this table are in `tests/prompt_parity.rs`. All six passed on [x64 at 1e999dd](https://github.com/ticoteam/runner-rust/actions/runs/52299345409). The additional binary test in `tests/runner.rs` requires Pi to receive the full note on the first turn, a shorter second prompt, a restore steer on automatic compaction and the full note again on the third prompt. The fake child checks the actual messages. Run them as part of the trusted standard GitHub-hosted verification workflow. The coordinator records results and links in the run log. No local build, formatter, lint, suite or targeted test was attempted.
+The checks in this table are in `tests/prompt_parity.rs`. These six passed on [x64 at 1e999dd](https://github.com/ticoteam/runner-rust/actions/runs/52299345409). The additional binary test in `tests/runner.rs` requires Pi to receive the full note on the first turn, a shorter second prompt, a restore steer on automatic compaction and the full note again on the third prompt. The fake child checks the actual messages. Run them as part of the trusted standard GitHub-hosted verification workflow. The coordinator records results and links in the run log. No local build, formatter, lint, suite or targeted test was attempted.
 
 | Reference | Behavior and test |
 | --- | --- |
@@ -19,12 +19,48 @@ The turn path uses the same renderer as `services::PromptState`. A binding owns 
 
 A resumed Pi or Claude session can shorten the next prompt when the preceding context is known and the projected total stays below 60% of the configured limit. A resumed fallback session may hold unchanged lists while receiving the other content again. The primary gets full context after the fallback. A replacement, interruption, manual compaction or missing usage prevents ordinary shortening. A fresh replay and an incremental history page use separate rendering paths under the same history heading. Recovery notices and any goal reminder precede the current run header.
 
+## Style, scope and standing facts
+
+Added on 2026-12-28 between about 17:27 and 17:32 UTC against the pinned `runner-rs/src/prompt.rs`. The tests below are written but have not been compiled or run. They await the coordinated GitHub-hosted run.
+
+| Test in `tests/prompt_parity.rs` | Pinned test | Observation |
+| --- | --- | --- |
+| `reply_style_is_standing_and_length_follows_each_message` | `written_replies_are_concise_by_default_and_complete_when_needed` | Plain-language guidance reaches chats and assigned tasks, including a bot handoff on a task. The length rule applies only to a person's written message. A spoken turn holds the same standing text and gets its own length rule. |
+| `only_the_owners_marked_words_give_the_named_assistant_private_scope` | `only_the_assistant_assists_a_person_and_its_rulebook_routes_the_work` | Private authority needs the configured Assistant, a personal room, the owner as sender and the Assistant mark. A wake, guest, unmarked message or shared room gets none. Custom company, product and Assistant names apply. Blank or malformed names use the defaults. |
+| `personal_rooms_carry_posts_made_outside_the_session` | `a_resumed_thread_sees_what_was_posted_in_its_name_outside_its_turns`, `the_servers_word_on_which_own_messages_this_session_wrote_decides` | Automations, morning messages and relays since the cursor appear in the personal Assistant room. The session's own replies do not, unless the server marks them otherwise or the session was replaced. |
+| `the_history_heading_names_a_lookup_only_when_messages_may_be_missing` | `prompts_match_the_golden_snapshots` (partial) | A fresh session, a replacement or a side session gets the conversation lookup. An ordinary incremental page does not. An unsafe ID becomes a placeholder. |
+| `learned_strategy_and_finance_facts_keep_their_audience` | `a_chat_turn_carries_what_its_bot_learned_and_the_company_layer_only_in_the_owners_chat`, `a_turn_carries_the_finance_lines_it_is_handed_as_standing_lines` | An empty preference list still explains how to teach. Company guidance needs the company layer. Strategy reaches every bot. Editing a finance line sends the standing part again. |
+| `update_and_playbook_facts_belong_to_one_turn` | `only_a_turn_from_the_updates_chat_carries_the_updates_it_was_handed`, `this_turns_own_lines_are_never_taken_for_standing_ones` | Update entries, their link and ranking rules and a stale-playbook notice leave the standing digest and restore text unchanged. The playbook notice needs a routine. |
+| `delivery_and_approval_guidance_fits_the_room_and_role` | `every_turn_is_told_to_act_on_reversible_steps`, `prompts_match_the_golden_snapshots` (partial) | Checks attachment, approval, question and design-task commands, the bot-maintenance rules and the narrower page request. |
+| `onboarding_interviews_before_work_and_replaces_reply_rules` | `prompts_match_the_golden_snapshots` (partial) | Both parked states get the interview order and none of the filing or reply rules. A completed bot or a routine gets no interview. |
+| `cloud_machine_guidance_is_standing_and_local` | `cloud_machine_turns_get_standing_environment_guidance_once_per_session` | Covers an ordinary computer, a systemd machine, a held second turn, a move to a sandbox and a page request. It also checks that a claim cannot supply its own host facts. |
+
+Two unit tests in `src/services/prompts/host.rs` cover detection with temporary marker files. `a_marker_applies_to_its_owner_and_login` pairs with `the_marker_base_writes_names_this_runners_user` in the pinned `cloud_machine.rs`. `writable_linked_missing_or_malformed_markers_are_ignored` pairs with `a_marker_others_could_write_or_that_is_not_one_counts_for_nothing`.
+
+### Decisions
+
+- Machine facts are observed once per process. `PromptState::checkout_instructions` runs for every managed turn after placement and replaces any `_host` field from the claim. The renderer only reads that field, so tests need neither a cloud machine nor a build flag. Detection uses a fixture-cloud-machine.json file under the disposable state directory with the same owner, safe modes and a synthetic runner login. A fixture-systemd directory simulates the service manager. The development command never probes a real installation or user directory for these facts.
+- Names come from `_names`, an object holding `company_name`, `app_name` and `assistant_bot` from the hub configuration. The earlier per-turn `config.assistant_bot` remains a fallback.
+- Suppressing incremental history in the personal Assistant room hid automation posts the person could refer to. The pinned runner includes them, so that rule was removed. Audience filtering still applies.
+- Standing digests include the new wording. The first turn after upgrading a development session sends the standing part and assigned task in full once.
+
+### Limits
+
+- The existing configuration poll supplies installation names for managed claims. The same Assistant identity now controls initial history filtering. The named Assistant fixture checks the rendered text inside a synthetic child.
+
+- The pinned image instruction names a helper script under `HUB_DIR`. This runner does not set that variable, so the text asks for a download by attachment ID without naming a command.
+- The renderer sends one text. It does not hand standing guidance to a provider separately with developer authority, as the pinned `standing_lines_leave_editable_data_in_the_turn_text` expects. The facts module keeps guidance and editable data apart, but the split is not exposed.
+- Personal preferences require a matching human owner, which is stricter than the pinned renderer. A page request omits instructions for teaching preferences.
+- No test uses the real marker path, a real cloud login, systemd or `sudo`. Tests check that guidance is present. They do not establish that a model follows it. SQLite integer conversion does not arise because these tests read no rows.
+
+One delegated agent did this work without nested agents or local builds, tests, formatting or lint. Token usage, model time and cost are unknown.
+
 ## Remaining differences
 
 - These tests drive plans directly with disposable synthetic inputs. The coordinator owns provider event detection, restore delivery and feature negotiation for `run_notes`. A receipt reports what the renderer supplied. It cannot establish what a provider retained. Simultaneous compaction and handoff, token reporting errors, restore rejection and provider-side replacement during startup still need end-to-end checks.
-- The independent wording differs from upstream, including deferred headers. Bot Desk parsing of those blocks is unverified. The renderer accepts supplied rules, proxy descriptors and stale-playbook notes. It does not discover local instruction files, read installation-specific names or prove that an AGENTS.md edit invalidates a held section. Shared checkout instructions, cloud-machine guidance, onboarding, maintainer-specific rules, publication and live tool access remain partial or untested.
+- The independent wording differs from upstream, including deferred headers. Bot Desk parsing of those blocks is unverified. The renderer accepts supplied rules, proxy descriptors and stale-playbook notes. Later work added [checkout instructions](checkout_instructions.md) and the standing facts below. Publication and live tool access remain untested.
 - Pinned task goals use native provider requests where available. This turn path sends a textual reminder for an active matching revision after confirming the last accepted revision. The [native goal path](native_goals.md) adds provider starts and latest-revision lookup for controls. Judging, continuation caps and cross-provider goal management remain unverified. The waiting clause and regular task objective can both name the same objective.
-- Personal Assistant history is suppressed conservatively. Page data is limited to a pointer for every bot. The server remains responsible for authorizing the other supplied data, including updates and finance lines. The metadata budget applies to page and meeting lists. The legacy synthetic source list has only a count limit. Raw provider messages, external clients and public network behavior remain outside this evidence.
+- The incremental room page now includes the personal Assistant room, as described below. Full replay to a fallback still omits that room. Page data is limited to a pointer for every bot. The server remains responsible for authorizing the other supplied data, including updates and finance lines. The metadata budget applies to page and meeting lists. The legacy synthetic source list has only a count limit. Raw provider messages, external clients and public network behavior remain outside this evidence.
 
 ## Implementation experience
 

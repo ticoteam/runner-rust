@@ -32,6 +32,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
     let mut pi_round = 0;
     let mut busy_round = 0;
     let mut resumed = false;
+    let mut resume_calls = 0;
     let mut replacing_voice = false;
     let mut primed_voice = false;
     let mut compacted = false;
@@ -72,6 +73,21 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
             ))?,
             (_, "initialized") => (),
             ("codex", "thread/start" | "thread/resume" | "thread/fork") => {
+                if method == "thread/resume" {
+                    resume_calls += 1;
+                    let refusal = match case {
+                        "resume-once" if resume_calls == 1 => Some("app server busy"),
+                        "resume-busy" => Some("app server busy"),
+                        "resume-absent" | "replacement-crash" => {
+                            Some("no rollout found for thread id")
+                        }
+                        _ => None,
+                    };
+                    if let Some(message) = refusal {
+                        send(json!({"id":id,"error":{"code":-32603,"message":message}}))?;
+                        continue;
+                    }
+                }
                 if method == "thread/resume" && matches!(case, "busy-missing" | "voice-missing") {
                     replacing_voice = case == "voice-missing";
                     send(json!({"id":id,"error":{"code":-32000,"message":"thread not found"}}))?;
@@ -110,6 +126,29 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 send(answer(json!({})))?;
             }
             ("codex", "turn/start" | "review/start") => {
+                if case == "named-assistant" {
+                    let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
+                    anyhow::ensure!(
+                        prompt.contains("Assist human:test privately")
+                            && prompt.contains("teammate at Birch Works, in Workroom")
+                    );
+                }
+                if resume_calls > 0
+                    && matches!(
+                        case,
+                        "resume-absent" | "resume-busy" | "resume-once" | "replacement-crash"
+                    )
+                {
+                    let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
+                    anyhow::ensure!(prompt.contains("next question"));
+                    anyhow::ensure!(prompt.contains("New session.") != resumed);
+                    if !resumed {
+                        anyhow::ensure!(prompt.contains("checkpoint for synthetic task"));
+                    }
+                    if case == "replacement-crash" {
+                        return Ok(());
+                    }
+                }
                 if matches!(case, "voice-recovery" | "voice-missing") {
                     let prompt = p["input"][0]["text"].as_str().unwrap_or_default();
                     if prompt.ends_with("Cold failure") || prompt.ends_with("Lose child") {

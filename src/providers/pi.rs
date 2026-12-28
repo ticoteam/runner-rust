@@ -576,6 +576,18 @@ impl Adapter {
         }
     }
 
+    /// Pi can report why a model call failed and then exit without settling.
+    /// That report is the cause. A stop still ends as an interruption, and
+    /// an exit with no report is left to the shared process diagnostics.
+    pub(super) fn pi_exit(&mut self, code: i32) {
+        if self.turn.interrupt.is_none()
+            && let Some(cause) = self.turn.error.take()
+        {
+            self.fail(json!({"error":cause["error"],"limit":cause["limit"],
+                "exit_code":code,"process_exit":true}));
+        }
+    }
+
     fn pi_settle(&mut self, aborted: bool) {
         // Retain exclusive use of this process until a late reply is
         // resolved. No subsequent turn may have its queue cleared here.

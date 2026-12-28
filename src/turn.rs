@@ -80,6 +80,9 @@ struct Worker {
     adapter: Adapter,
 }
 impl KeptSession for Worker {
+    fn idle_limit(&self) -> Duration {
+        self.adapter.idle_limit()
+    }
     fn last_attempt(&self) -> &str {
         &self.last_attempt
     }
@@ -1387,6 +1390,11 @@ impl Engine {
                 }
             };
             if call.is_none() {
+                worker
+                    .adapter
+                    .codex_replacement_prompt(&mut effects, |reason| {
+                        plan.codex_restart(&placed, reason)
+                    });
                 worker
                     .adapter
                     .acp_replacement_prompt(&mut effects, || plan.replacement_prompt(&placed));

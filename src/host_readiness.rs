@@ -4,6 +4,10 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::OnceLock};
 use uuid::Uuid;
 
+mod checkout;
+mod instructions;
+pub use instructions::{AGENT_ENTRIES, BODY_BYTES, FILE_BYTES, MAIL_BYTES, MAIL_ENTRIES};
+
 fn fingerprint(text: &str) -> Option<String> {
     let id = Uuid::parse_str(text.trim()).ok()?;
     if matches!(id.as_u128(), 0 | u128::MAX) {
@@ -39,9 +43,28 @@ fn synthetic_device(fixture: &Value) -> Option<String> {
     None
 }
 
+/// Inputs for one heartbeat's checkout facts. `features` is None when the hub
+/// did not answer this time, which keeps the last answer.
+pub struct Context<'a> {
+    pub store: &'a Path,
+    pub assignments: &'a Value,
+    pub integrations: &'a Value,
+    pub features: Option<&'a Value>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// A changed instruction file did not fit in this heartbeat.
+    pub more: bool,
+    /// Bots left out of the mail map, named once per owner.
+    pub mail_omitted: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct HostReadiness {
     device: OnceLock<Option<String>>,
+    takes_trust: bool,
+    instructions: instructions::Ledger,
     #[cfg(unix)]
     sizes: sessions::Cache,
 }
@@ -63,6 +86,35 @@ impl HostReadiness {
         }
         #[cfg(not(unix))]
         let _ = store;
+    }
+
+    /// Add trust, checkout revisions and instruction files. Call this after
+    /// every other body field is set, because the files get the space left over.
+    pub async fn report(
+        &mut self,
+        context: Context<'_>,
+        body: &mut Value,
+    ) -> anyhow::Result<Outcome> {
+        if let Some(features) = context.features {
+            self.takes_trust = features["readiness_trust"] == true;
+        }
+        // Isolation is a stronger claim with its own field.
+        if self.takes_trust
+            && context.integrations["synthetic_machine"]["trust_group"] == true
+            && body["readiness"]["isolated"] != true
+        {
+            body["readiness"]["trust"] = Value::from("cloud_machine");
+        }
+        let places = checkout::places(context.store, context.assignments)?;
+        checkout::revisions(&places, body).await;
+        let (more, mail_omitted) = self.instructions.fill(places, body).await?;
+        Ok(Outcome { more, mail_omitted })
+    }
+
+    /// Pass the instruction map from the body the hub accepted, after any
+    /// size retries. A failed heartbeat acknowledges nothing.
+    pub fn acknowledge(&mut self, sent: &Value) {
+        self.instructions.acknowledge(sent);
     }
 }
 

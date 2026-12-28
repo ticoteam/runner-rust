@@ -1,7 +1,7 @@
 use anyhow::Result;
 use runner_rust::{
     continuity::{Plan, settle},
-    services::prompt,
+    services::{PromptState, prompt},
     state::Store,
 };
 use serde_json::{Value, json};
@@ -311,4 +311,367 @@ fn task_sources_and_personal_data_are_scoped() {
     a["conversation"]["scope"] = json!("shared");
     a["message"]["from_actor"] = json!("human:sample");
     assert!(!prompt(&a).contains("A rule"));
+}
+
+const HELD: &str = "Standing instructions and data are unchanged";
+
+fn chat(bot: &str, body: &str) -> Value {
+    json!({
+        "id":"run-1","bot":bot,"config":{"runtime":"claude"},
+        "conversation":{"id":"desk","kind":"chat","scope":"personal","owner_actor":"human:mira"},
+        "message":{"id":"m9","from_actor":"human:mira","body":body,"refs":{"assistant":true}}
+    })
+}
+
+fn has(text: &str, phrases: &[&str]) {
+    for phrase in phrases {
+        assert!(text.contains(phrase), "missing {phrase} in {text}");
+    }
+}
+
+fn lacks(text: &str, phrases: &[&str]) {
+    for phrase in phrases {
+        assert!(!text.contains(phrase), "unexpected {phrase} in {text}");
+    }
+}
+
+#[test]
+fn reply_style_is_standing_and_length_follows_each_message() {
+    let style = "plain language for a busy person";
+    let length = "opening sentence";
+    let contract = "without adding backlog items";
+    for bot in ["ledger-bot", "assistant"] {
+        let mut a = chat(bot, "List every open invoice");
+        let mut state = PromptState::default();
+        has(
+            &state.render(&a),
+            &[style, contract, length, "complete list", "commit hashes"],
+        );
+        a["message"]["refs"]["voice"] = json!(true);
+        let spoken = state.render(&a);
+        has(&spoken, &[HELD, "one to three short sentences"]);
+        lacks(&spoken, &[style, length]);
+        has(
+            &state.restore,
+            &[style, "Spoken turns follow their own length rule"],
+        );
+    }
+
+    let mut a = turn("handoff");
+    has(&prompt(&a), &[style, length]);
+    a["message"]["from_actor"] = json!("bot:tester");
+    let handoff = prompt(&a);
+    has(&handoff, &[style]);
+    lacks(&handoff, &[length, contract]);
+
+    // No person reads a bot's message in a chat without a task.
+    let mut a = chat("ledger-bot", "Totals attached");
+    a["message"]["from_actor"] = json!("bot:tester");
+    lacks(&prompt(&a), &[style, length, contract]);
+}
+
+#[test]
+fn only_the_owners_marked_words_give_the_named_assistant_private_scope() {
+    let private = ["Assist human:mira privately", "Never approve a send"];
+    let filing = "--from-message";
+    let mut a = chat("assistant", "Plan my week");
+    let text = prompt(&a);
+    has(&text, &private);
+    has(
+        &text,
+        &["rulebook", "--reply-to <comment>", "tico health check"],
+    );
+    lacks(&text, &[filing, "bot:designer"]);
+
+    // Without a named owner, the claim's principal identifies the person.
+    a["conversation"]["owner_actor"] = Value::Null;
+    lacks(&prompt(&a), &private);
+    a["principal"] = json!("human:mira");
+    has(&prompt(&a), &private);
+
+    for (field, value) in [
+        ("from_actor", json!("bot:assistant")),
+        ("from_actor", json!("human:guest")),
+        ("refs", json!({"task":"t1"})),
+    ] {
+        let mut wake = chat("assistant", "Task finished");
+        wake["message"][field] = value;
+        lacks(&prompt(&wake), &private);
+    }
+    let mut shared = chat("assistant", "Plan our week");
+    shared["conversation"]["scope"] = json!("shared");
+    lacks(&prompt(&shared), &private);
+
+    let other = prompt(&chat("ledger-bot", "Plan my week"));
+    lacks(&other, &private);
+    has(&other, &[filing, "bot:designer", "up to three tasks"]);
+
+    // A server can rename its Assistant, company and product.
+    let names =
+        json!({"assistant_bot":" chief ","company_name":"Birch Works","app_name":"Workroom"});
+    let mut renamed = chat("chief", "Plan my week");
+    renamed["_names"] = names.clone();
+    let text = prompt(&renamed);
+    has(&text, &private);
+    has(&text, &["teammate at Birch Works, in Workroom"]);
+    let mut former = chat("assistant", "Plan my week");
+    former["_names"] = names;
+    lacks(&prompt(&former), &private);
+    for blank in [json!("  "), json!(7), json!("two\nlines"), Value::Null] {
+        let mut a = chat("assistant", "Plan my week");
+        a["_names"] = json!({"assistant_bot":blank,"company_name":blank,"app_name":blank});
+        let text = prompt(&a);
+        has(&text, &private);
+        has(&text, &["teammate at the company, in Tico"]);
+    }
+}
+
+#[test]
+fn personal_rooms_carry_posts_made_outside_the_session() {
+    let mut a = chat("assistant", "What was that reminder?");
+    a["after"] = json!("m1");
+    a["history"] = json!([
+        {"id":"m1","from_actor":"human:mira","body":"Watch my renewals"},
+        {"id":"m2","from_actor":"bot:assistant","body":"Watching now","refs":{"run":{"attempt_id":"r0"}}},
+        {"id":"m3","from_actor":"bot:assistant","body":"Domain expires Friday","refs":{"automation":"w1","by_run":"r8"}},
+        {"id":"m4","from_actor":"bot:assistant","body":"Morning summary","refs":{"morning":"today","by_run":"r9"}},
+        {"id":"m5","from_actor":"bot:assistant","body":"Relayed a reply","refs":{"quiet":true}},
+        {"id":"m9","from_actor":"human:mira","body":"What was that reminder?"}
+    ]);
+    let text = prompt(&a);
+    has(
+        &text,
+        &[
+            "[m3]: Domain expires",
+            "[m4]: Morning",
+            "[m5]: Relayed a reply",
+        ],
+    );
+    lacks(
+        &text,
+        &["Watch my renewals", "Watching now", "Earlier messages"],
+    );
+
+    // The server's explicit answer wins over run references.
+    a["history"][1]["same_session"] = json!(false);
+    a["history"][4]["same_session"] = json!(true);
+    let text = prompt(&a);
+    has(&text, &["Watching now"]);
+    lacks(&text, &["Relayed a reply"]);
+
+    a["history"][1]["same_session"] = json!(true);
+    a["_replaced"] = json!(true);
+    has(&prompt(&a), &["Watching now", "Relayed a reply"]);
+}
+
+#[test]
+fn the_history_heading_names_a_lookup_only_when_messages_may_be_missing() {
+    let lookup = "`tico conversation show desk`.\n\nCurrent message";
+    let mut a = chat("ledger-bot", "And now?");
+    lacks(&prompt(&a), &["Earlier messages are in"]);
+    a["history"] = json!([
+        {"id":"m1","from_actor":"human:mira","body":"Opening question"},
+        {"id":"m9","from_actor":"human:mira","body":"And now?"}
+    ]);
+    let fresh = prompt(&a);
+    has(&fresh, &["Earlier messages are in Tico", lookup]);
+    lacks(&fresh, &["Opening question"]);
+    for after in ["m1", "gone"] {
+        a["after"] = json!(after);
+        lacks(&prompt(&a), &["Earlier messages are in"]);
+    }
+    a["_side_ran"] = json!(true);
+    has(&prompt(&a), &["Earlier messages are in Tico"]);
+    a["conversation"]["id"] = json!("desk`; echo");
+    has(&prompt(&a), &["`tico conversation show <conversation-id>`"]);
+}
+
+#[test]
+fn learned_strategy_and_finance_facts_keep_their_audience() {
+    let company = "tico assistant learn --company";
+    let mut a = chat("assistant", "What matters today?");
+    lacks(
+        &prompt(&a),
+        &["tico assistant learn", "private preferences"],
+    );
+    a["learned"] = json!({"personal":[]});
+    has(&prompt(&a), &["tico assistant learn", "edit or delete"]);
+    a["learned"] = json!({"personal":["Launches before hiring"]});
+    let text = prompt(&a);
+    has(&text, &["Launches before hiring", "Stop using any entry"]);
+    lacks(&text, &[company, "tico goal list", "tico finance metric"]);
+
+    a["learned"]["company"] = json!({"vision":"Calm tools","taught":["Autumn is quiet"]});
+    a["learned"]["strategy"] = json!("Goal: renew twenty accounts");
+    a["finance"] = json!({"lines":["Ads budget spent 25%"]});
+    let mut state = PromptState::default();
+    let text = state.render(&a);
+    has(&text, &[company, "Calm tools", "Autumn is quiet"]);
+    has(&text, &["tico rules list --mine", "renew twenty accounts"]);
+    has(&text, &["tico finance metric", "Ads budget spent 25%"]);
+    has(&state.render(&a), &[HELD]);
+    a["finance"]["lines"] = json!(["Ads budget spent 40%"]);
+    let edited = state.render(&a);
+    has(&edited, &["Ads budget spent 40%"]);
+    lacks(&edited, &[HELD, "spent 25%"]);
+
+    // Strategy serves every bot. Personal and company layers do not.
+    let mut task = turn("work");
+    task["learned"] = a["learned"].clone();
+    let text = prompt(&task);
+    has(&text, &["renew twenty accounts"]);
+    lacks(&text, &["Launches before hiring", "Calm tools", company]);
+    task["learned"]["strategy"] = json!(" ");
+    task["finance"] = json!({"lines":[]});
+    lacks(&prompt(&task), &["tico goal list", "tico finance metric"]);
+}
+
+#[test]
+fn update_and_playbook_facts_belong_to_one_turn() {
+    let mut a = chat("assistant", "What is the top update?");
+    let mut state = PromptState::default();
+    lacks(&state.render(&a), &["updates page"]);
+    a["updates"] = json!({"today":"2026-12-28","updates":[
+        {"id":"u1","rank":1,"text":"Contract signed","link":"#/updates?day=2026-12-28&update=u1"}]});
+    let asked = state.render(&a);
+    has(
+        &asked,
+        &[
+            HELD,
+            "beside the updates page",
+            "markdown link",
+            "dated `today`",
+            "latest earlier day",
+            "outrank the default `rank`",
+            "#/updates?day=2026-12-28&update=u1",
+        ],
+    );
+    lacks(&state.restore, &["Contract signed", "updates page"]);
+    a["updates"] = Value::Null;
+    lacks(&state.render(&a), &["updates page", "Contract signed"]);
+
+    let mut a = turn("scheduled");
+    a["_stale_playbook"] = json!("The release playbook here is an older copy");
+    lacks(&prompt(&a), &["older copy"]);
+    a["routine"] = json!({"id":"weekly"});
+    let mut state = PromptState::default();
+    has(
+        &state.render(&a),
+        &["rather than a person's message", "older copy"],
+    );
+    let next = state.render(&a);
+    has(&next, &[HELD, "older copy"]);
+    lacks(&state.restore, &["older copy"]);
+}
+
+#[test]
+fn delivery_and_approval_guidance_fits_the_room_and_role() {
+    let text = prompt(&turn("deliver"));
+    has(
+        &text,
+        &[
+            "tico thread post room ",
+            "tico task attach",
+            "tico page publish <file>",
+            "tico ok use <requirement> --for KIND:ID",
+            "tico task comment <id>",
+            "bot:video-owner",
+        ],
+    );
+    lacks(&text, &["keeper"]);
+    for bot in ["designer", "video-owner"] {
+        let mut a = turn("draw");
+        a["bot"] = json!(bot);
+        let text = prompt(&a);
+        has(&text, &["Include a visual"]);
+        lacks(&text, &["File a task for bot:"]);
+    }
+    let mut a = turn("maintain");
+    a["bot"] = json!("botops");
+    has(&prompt(&a), &["`keeper`", "no human authority"]);
+    a["task"] = Value::Null;
+    lacks(&prompt(&a), &["`keeper`"]);
+
+    let mut page = chat("ledger-bot", "Make a page");
+    page["make_page"] = json!({"task":{"id":"t4"}});
+    page["conversation"]["scope"] = json!("shared");
+    let text = prompt(&page);
+    has(&text, &["Include a visual", "Everyone in this shared room"]);
+    has(&text, &["plain language", "reversible"]);
+    lacks(&text, &["tico thread post", "tico task attach"]);
+}
+
+#[test]
+fn onboarding_interviews_before_work_and_replaces_reply_rules() {
+    let mut a = chat("ledger-bot", "Hello");
+    let rules = [
+        "Onboarding only",
+        "onboarding/interview.md",
+        "tico bot ready --summary",
+    ];
+    for state in ["needs_setup", "needs_onboarding"] {
+        a["onboarding"] = json!(state);
+        let text = prompt(&a);
+        has(&text, &rules);
+        lacks(
+            &text,
+            &["--from-message", "opening sentence", "tico health check"],
+        );
+    }
+    a["onboarding"] = json!("ready");
+    lacks(&prompt(&a), &rules);
+    a["onboarding"] = json!("needs_setup");
+    a["routine"] = json!({"id":"weekly"});
+    lacks(&prompt(&a), &rules);
+}
+
+#[test]
+fn cloud_machine_guidance_is_standing_and_local() -> Result<()> {
+    let cloud = "dedicated Linux cloud machine";
+    let dir = tempfile::tempdir()?;
+    let store = Store(dir.path().to_owned());
+    let mut a = turn("vm");
+    lacks(&prompt(&a), &[cloud, "sudo"]);
+    a["_host"] = json!({"cloud":false,"systemd":true});
+    lacks(&prompt(&a), &[cloud, "sudo"]);
+
+    a["_host"] = json!({"cloud":true,"systemd":true});
+    let machine = [cloud, "passwordless", "systemd-run --user", "apt-get"];
+    for id in ["vm", "again"] {
+        a["id"] = json!(id);
+        let mut plan = open(&store, &a)?;
+        let text = plan.prompt(&a);
+        if id == "vm" {
+            has(&text, &machine);
+        } else {
+            has(&text, &[HELD]);
+            lacks(&text, &machine);
+            has(&plan.restore(), &machine);
+        }
+        plan.context(500, false);
+        commit(&store, &a, plan)?;
+    }
+
+    // Moving a session to a sandbox replaces the advice it holds.
+    a["id"] = json!("sandbox");
+    a["_host"]["systemd"] = json!(false);
+    let text = open(&store, &a)?.prompt(&a);
+    has(&text, &[cloud, "When `sudo` is available"]);
+    lacks(&text, &["passwordless", "systemd-run"]);
+
+    let mut page = a.clone();
+    page["make_page"] = json!({"task":{"id":"a"}});
+    lacks(&prompt(&page), &[cloud]);
+
+    // A claim cannot declare the runner's computer.
+    for page in [false, true] {
+        let mut claim = turn("claim");
+        claim["_host"] = json!({"cloud":true,"systemd":true,"claimed":true});
+        if page {
+            claim["make_page"] = json!({"task":{"id":"a"}});
+        }
+        PromptState::checkout_instructions(dir.path(), None, &mut claim);
+        assert!(claim["_host"].get("claimed").is_none());
+    }
+    Ok(())
 }

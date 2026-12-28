@@ -63,8 +63,10 @@ struct Data {
     places: Vec<Value>,
     offer_probe: bool,
     computer: bool,
+    config_names: Option<Value>,
     beats: Vec<Value>,
     reject_indices: bool,
+    reject_large_files: bool,
     claim_seen: Arc<tokio::sync::Notify>,
     import_unblocked: bool,
     paused: bool,
@@ -202,6 +204,9 @@ async fn route(
         }
         ["runners", "heartbeat"] => {
             hub.beats.push(body.clone());
+            if hub.reject_large_files && hub.beats.len() == 1 {
+                return bad(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+            }
             if hub.offer_probe {
                 return match hub.beats.len() {
                     1 => Json(json!({"burst_lease":{"confirmed_at_ms":1,"run_seconds":90,"draining":false}})).into_response(),
@@ -492,7 +497,10 @@ impl Fixture {
             .route("/api/v2/{*path}", post(route))
             .route("/api/v2/attempts/lease-pending/complete",post(held_result))
             .route("/api/v2/config",get(|State(shared):State<Shared>|async move {
-                Json(json!({"computer_logins_v1":shared.lock().unwrap().computer}))
+                let hub = shared.lock().unwrap();
+                let mut value=hub.config_names.clone().unwrap_or_else(||json!({}));
+                value["computer_logins_v1"]=json!(hub.computer);
+                Json(value)
             }))
             .route("/api/v2/runner-logins",get(||async {
                 Json(json!({"logins":[{"id":"fixture-login","runtime":"codex","kind":"sign_out"}]}))
@@ -786,6 +794,133 @@ async fn configured_upload_retry_reaches_startup_recovery() -> Result<()> {
     assert_eq!(h.events["retry"].len(), 1);
     assert_eq!(h.retry_posts.len(), 2);
     assert!(h.retry_posts[1] - h.retry_posts[0] >= Duration::from_millis(1600));
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_resume_retries_once_and_replaces_only_after_a_confirmed_start() -> Result<()> {
+    for (case, resumes, why) in [
+        ("resume-once", 2, Value::Null),
+        ("resume-busy", 2, json!("resume_failed")),
+        ("resume-absent", 1, json!("not_found")),
+        ("replacement-crash", 1, json!("not_found")),
+    ] {
+        let mut initial = attempt("initial", "codex", case);
+        initial["config"]["capture_stream"] = json!("on");
+        initial["task"] =
+            json!({"id":"work","title":"test","checkpoint":"checkpoint for synthetic task"});
+        let mut next = initial.clone();
+        next["id"] = json!("subsequent");
+        next["message"] = json!({"id":"follow","from_actor":"human:test","body":"next question"});
+        let f = Fixture::new(vec![initial]).await?;
+        f.run(true).await?;
+        f.hub.lock().unwrap().queue.push_back(next);
+        f.run(true).await?;
+        let h = f.hub.lock().unwrap();
+        assert_eq!(h.completed, ["initial", "subsequent"], "{case}");
+        let done = &h.saved["complete:subsequent"];
+        let mut expected = vec!["thread/resume"; resumes];
+        if why.is_string() {
+            expected.push("thread/start");
+        }
+        expected.push("turn/start");
+        assert_eq!(h.codex_methods["subsequent"], expected, "{case}");
+        let old = &h.start_bodies[0]["thread_id"];
+        let new = &h.start_bodies[1]["thread_id"];
+        assert_eq!(old != new, why.is_string(), "{case}");
+        let db = rusqlite::Connection::open(f.root.path().join("runner-state/continuity.sqlite"))?;
+        let current: String =
+            db.query_row("SELECT thread FROM bindings WHERE side=0", [], |row| {
+                row.get(0)
+            })?;
+        if case == "replacement-crash" {
+            assert_eq!(done["outcome"], "failed");
+            assert_eq!(old, &current);
+        } else {
+            assert_eq!(done["outcome"], "completed", "{case} {done}");
+            assert_eq!(new, &current);
+            assert_eq!(done["session"]["why"], why);
+            let replacement = why.is_string();
+            assert_eq!(
+                done["session"]["kind"],
+                if replacement { "new" } else { "resumed" }
+            );
+            let notes = h.events["subsequent"]
+                .iter()
+                .filter(|r| r["kind"] == "diagnostic")
+                .filter_map(|r| r["payload"]["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if case == "resume-busy" {
+                assert_eq!(done["session"]["detail"], "app server busy");
+                assert!(
+                    notes.contains("could not be resumed") && notes.contains("app server busy")
+                );
+            } else {
+                assert_eq!(notes.contains("not on this computer"), replacement);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_hub_names_the_assistant_for_a_managed_personal_prompt() -> Result<()> {
+    let mut row = attempt("named", "codex", "named-assistant");
+    row["bot"] = json!("chief");
+    row["message"]["refs"] = json!({"assistant":true});
+    row["conversation"] =
+        json!({"id":"desk","kind":"chat","scope":"personal","owner_actor":"human:test"});
+    row["_names"] = json!({"assistant_bot":"somebody-else"});
+    let f = Fixture::new(vec![row]).await?;
+    {
+        let mut hub = f.hub.lock().unwrap();
+        hub.assignments = Some(json!([{"bot":"chief","config":{"runtime":"codex"}}]));
+        hub.config_names = Some(
+            json!({"assistant_bot":" chief ","company_name":"Birch Works","app_name":"Workroom"}),
+        );
+    }
+    f.run(true).await?;
+    assert_eq!(
+        f.hub.lock().unwrap().saved["complete:named"]["outcome"],
+        "completed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_instruction_retry_only_acknowledges_the_accepted_half() -> Result<()> {
+    let f = Fixture::new(vec![]).await?;
+    let cfg = Config::open(&f.root.path().join("runner.json"))?;
+    let base = cfg.store()?.0.join("jobs/workspace/repos/acme__demo");
+    std::fs::create_dir_all(&base)?;
+    std::fs::write(base.join("AGENTS.md"), "synthetic instructions")?;
+    {
+        let mut h = f.hub.lock().unwrap();
+        h.assignments = Some(json!(["alpha","beta","gamma","sigma"].map(|bot|
+            json!({"bot":bot,"config":{"runtime":"codex","repo":"acme/demo"},"mail_agent":bot=="sigma"})
+        )));
+        h.reject_large_files = true;
+    }
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert!(h.beats.len() >= 3);
+    let mut accepted = BTreeMap::new();
+    for (i, beat) in h.beats.iter().take(3).enumerate() {
+        let files = beat["agent_instructions"].as_object().unwrap();
+        assert_eq!(files.len(), if i == 0 { 4 } else { 2 });
+        assert_eq!(
+            beat["mail_agent_instructions"]["sigma"],
+            "synthetic instructions"
+        );
+        if i > 0 {
+            for (bot, text) in files {
+                assert_eq!(text, "synthetic instructions");
+                assert!(accepted.insert(bot, text).is_none());
+            }
+        }
+    }
+    assert_eq!(accepted.len(), 4);
     Ok(())
 }
 

@@ -1881,6 +1881,95 @@ supplement("hosts/claude", "src/turn/process", "claude_refusal_survives_split_re
 relate("hosts/claude", "src/turn/process", "claude_refusal_survives_split_reads_and_is_forgotten_on_reuse",
        "a_kept_claudes_stderr_is_scrubbed_of_each_turns_token")
 
+relate("hosts/mod", "tests/tool_summary_parity", "compound_reads_need_every_part_to_read",
+       "a_shell_line_reads_only_when_every_run_of_it_reads")
+relate("hosts/mod", "tests/tool_summary_parity", "compound_reads_need_every_part_to_read",
+       "page_link_hub_paths_are_write_commands")
+supplement("hosts/mod", "tests/tool_summary_parity", "shell_syntax_that_can_write_or_run_is_never_a_read",
+       "a_shell_line_reads_only_when_every_run_of_it_reads")
+supplement("hosts/mod", "tests/tool_summary_parity", "options_that_write_or_run_are_refused",
+       "a_shell_line_reads_only_when_every_run_of_it_reads")
+relate("hosts/mod", "tests/tool_summary_parity", "both_cli_names_have_the_same_labels",
+       "tico_and_its_old_name_hub_read_the_same")
+relate("hosts/mod", "tests/tool_summary_parity", "every_catalogued_read_is_a_known_leaf",
+       "every_hub_read_path_is_a_leaf_command_path")
+relate("hosts/mod", "tests/tool_summary_parity", "summaries_name_a_file_or_program_only",
+       "a_tool_summary_names_the_file_or_program_but_never_the_arguments")
+relate("hosts/mod", "tests/tool_summary_parity", "compound_commands_name_the_work",
+       "a_compound_command_names_the_work_and_never_the_arguments")
+relate("hosts/mod", "tests/tool_summary_parity", "setup_is_skipped_without_showing_its_arguments",
+       "a_setup_run_before_the_work_is_skipped_and_its_arguments_never_show")
+relate("hosts/mod", "tests/tool_summary_parity", "private_words_stay_hidden_behind_shell_syntax",
+       "no_line_shows_its_private_words_whatever_it_quotes_redirects_or_tests")
+relate("hosts/mod", "tests/tool_summary_parity", "private_words_stay_hidden_behind_shell_syntax",
+       "a_shell_comment_is_in_no_run")
+relate("hosts/mod", "tests/tool_summary_parity", "private_words_stay_hidden_behind_shell_syntax",
+       "a_heredoc_substitution_or_redirection_never_shows_its_arguments")
+relate("hosts/mod", "tests/tool_summary_parity", "teamwork_paths_stop_before_the_first_argument",
+       "a_hub_summary_stops_at_the_first_word_that_does_not_continue_a_command_path")
+supplement("hosts/mod", "tests/tool_summary_parity", "teamwork_paths_stop_before_the_first_argument",
+       "page_link_hub_paths_are_write_commands")
+relate("hosts/mod", "tests/tool_summary_parity", "heredocs_redirections_and_wrappers_are_read_as_written",
+       "a_hub_line_inside_a_heredoc_body_is_text")
+relate("prompt", "tests/prompt_parity", "reply_style_is_standing_and_length_follows_each_message",
+       "written_replies_are_concise_by_default_and_complete_when_needed")
+relate("prompt", "tests/prompt_parity", "only_the_owners_marked_words_give_the_named_assistant_private_scope",
+       "only_the_assistant_assists_a_person_and_its_rulebook_routes_the_work")
+supplement("prompt", "tests/prompt_parity", "personal_rooms_carry_posts_made_outside_the_session",
+       "a_resumed_thread_sees_what_was_posted_in_its_name_outside_its_turns")
+supplement("prompt", "tests/prompt_parity", "personal_rooms_carry_posts_made_outside_the_session",
+       "the_servers_word_on_which_own_messages_this_session_wrote_decides")
+relate("prompt", "tests/prompt_parity", "the_history_heading_names_a_lookup_only_when_messages_may_be_missing",
+       "prompts_match_the_golden_snapshots")
+supplement("prompt", "tests/prompt_parity", "learned_strategy_and_finance_facts_keep_their_audience",
+       "a_chat_turn_carries_what_its_bot_learned_and_the_company_layer_only_in_the_owners_chat")
+supplement("prompt", "tests/prompt_parity", "learned_strategy_and_finance_facts_keep_their_audience",
+       "a_turn_carries_the_finance_lines_it_is_handed_as_standing_lines")
+supplement("prompt", "tests/prompt_parity", "update_and_playbook_facts_belong_to_one_turn",
+       "only_a_turn_from_the_updates_chat_carries_the_updates_it_was_handed")
+supplement("prompt", "tests/prompt_parity", "update_and_playbook_facts_belong_to_one_turn",
+       "this_turns_own_lines_are_never_taken_for_standing_ones")
+supplement("prompt", "tests/prompt_parity", "delivery_and_approval_guidance_fits_the_room_and_role",
+       "every_turn_is_told_to_act_on_reversible_steps")
+supplement("prompt", "tests/prompt_parity", "delivery_and_approval_guidance_fits_the_room_and_role",
+       "prompts_match_the_golden_snapshots")
+supplement("prompt", "tests/prompt_parity", "onboarding_interviews_before_work_and_replaces_reply_rules",
+       "prompts_match_the_golden_snapshots")
+relate("prompt", "tests/prompt_parity", "cloud_machine_guidance_is_standing_and_local",
+       "cloud_machine_turns_get_standing_environment_guidance_once_per_session")
+relate("hosts/pi", "tests/pi_lifetimes", "an_exit_reports_the_failure_pi_already_gave_before_its_status",
+       "a_pi_that_exits_fails_its_turn_and_the_next_turn_starts_it_again_on_the_same_session")
+supplement("hosts/pi", "tests/pi_lifetimes", "only_a_completed_pi_is_reused_and_a_cold_one_resumes_the_same_session",
+       "a_pi_that_exits_fails_its_turn_and_the_next_turn_starts_it_again_on_the_same_session")
+relate("hosts/pi", "tests/pi_lifetimes", "only_a_completed_pi_is_reused_and_a_cold_one_resumes_the_same_session",
+       "a_kept_pi_is_stopped_once_idle_and_one_whose_turn_failed_is_not_kept")
+supplement("hosts/pi", "tests/pi_lifetimes", "only_a_completed_pi_is_reused_and_a_cold_one_resumes_the_same_session",
+       "a_threads_turns_share_one_pi_that_waits_in_the_pool_between_attempts_with_its_token_blanked")
+supplement("hosts/pi", "tests/pi_lifetimes", "an_idle_pi_serves_another_turn_until_its_deadline_then_exits",
+       "a_kept_pi_is_stopped_once_idle_and_one_whose_turn_failed_is_not_kept")
+relate("hosts/pi", "tests/pi_lifetimes", "an_unanswered_stop_ends_at_exit_and_its_late_answer_reaches_nobody",
+       "a_stop_whose_caller_stops_waiting_on_pis_answer_still_ends_the_turn")
+supplement("hosts/pi", "tests/pi_lifetimes", "an_unanswered_stop_ends_at_exit_and_its_late_answer_reaches_nobody",
+       "a_stop_whose_turn_settles_before_pi_answers_never_aborts_the_next_turn")
+supplement("hosts/pi", "tests/pi_lifetimes", "a_stop_pi_never_answers_still_ends_the_turn_and_frees_its_place",
+       "a_stop_whose_caller_stops_waiting_on_pis_answer_still_ends_the_turn")
+supplement("readiness", "tests/readiness_parity", "cold_start_spreads_files_and_clears_a_removed_one_once",
+       "a_cold_runner_sends_its_instructions_over_several_heartbeats_the_hub_can_take")
+relate("readiness", "tests/readiness_parity", "deltas_use_the_room_left_by_the_body_and_mail_keeps_its_own_limits",
+       "instructions_stop_at_the_byte_budget_and_mail_at_the_hubs_limits")
+relate("readiness", "tests/readiness_parity", "rows_name_the_commit_and_whether_the_branch_has_an_upstream",
+       "a_row_says_the_commit_its_checkout_is_on_and_whether_its_branch_has_an_upstream")
+relate("readiness", "tests/readiness_parity", "trust_needs_a_group_machine_and_a_server_that_accepts_it",
+       "only_a_cloud_machine_says_trust_and_only_to_a_server_that_takes_it")
+supplement("readiness", "tests/runner", "file_instruction_retry_only_acknowledges_the_accepted_half",
+           "instructions_stop_at_the_byte_budget_and_mail_at_the_hubs_limits")
+supplement("prompt", "tests/runner", "the_hub_names_the_assistant_for_a_managed_personal_prompt",
+           "only_the_assistant_assists_a_person_and_its_rulebook_routes_the_work")
+relate("execute/tests", "tests/runner", "codex_resume_retries_once_and_replaces_only_after_a_confirmed_start",
+       "a_refused_resume_is_asked_again_once_and_a_second_refusal_starts_a_new_session",
+       "a_thread_missing_on_this_computer_starts_a_new_session_at_once",
+       "a_replacement_session_that_never_comes_up_leaves_the_old_one_saved")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

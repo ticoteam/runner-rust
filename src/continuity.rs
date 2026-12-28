@@ -373,6 +373,7 @@ pub struct Plan {
     source: Option<Value>,
     job: Option<String>,
     why: Option<&'static str>,
+    resume_detail: Option<&'static str>,
     cursor: Option<String>,
     replay: bool,
     clear: bool,
@@ -645,6 +646,7 @@ impl Plan {
             chat_side,
             source: descriptor,
             why,
+            resume_detail: None,
             job,
             cursor: attempt["message"]["id"].as_str().map(str::to_owned),
             replay: scope.native && !scope.disposable,
@@ -672,7 +674,7 @@ impl Plan {
 
     pub fn session(&self, reused: bool) -> Value {
         let kind = if self.why.is_some() { "new" } else { "resumed" };
-        json!({"kind":kind, "why":self.why, "detail":reused.then_some("kept")})
+        json!({"kind":kind, "why":self.why, "detail":self.resume_detail.or(reused.then_some("kept"))})
     }
 
     pub fn source(&self, confirmed: Option<&str>) -> Option<Value> {
@@ -696,6 +698,18 @@ impl Plan {
 
     pub fn prompt(&self, attempt: &Value) -> String {
         self.render_prompt(attempt, self.why)
+    }
+
+    pub(crate) fn codex_restart(
+        &mut self,
+        attempt: &Value,
+        reason: providers::ResumeFailure,
+    ) -> String {
+        self.previous.prompt = PromptState::default();
+        let prompt = self.render_prompt(attempt, Some(reason.reason()));
+        self.why = Some(reason.reason());
+        self.resume_detail = reason.detail();
+        prompt
     }
 
     pub(crate) fn replacement_prompt(&self, attempt: &Value) -> String {

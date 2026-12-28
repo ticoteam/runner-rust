@@ -14,7 +14,7 @@ mod routing;
 mod tools;
 
 pub(crate) use claude::ClaudeStderr;
-pub(crate) use codex::CodexPlan;
+pub(crate) use codex::{CodexPlan, ResumeFailure};
 pub use failure::{failure, is_limit};
 pub use models::listed_models;
 pub(crate) use pi::pi_gateway;
@@ -261,6 +261,15 @@ impl Adapter {
 
     pub fn active(&self) -> bool {
         self.turn.active
+    }
+
+    /// Pi uses the longer warm pool interval, even with the shared keeper.
+    pub fn idle_limit(&self) -> std::time::Duration {
+        if self.runtime == Runtime::Pi {
+            std::time::Duration::from_secs(900)
+        } else {
+            crate::lifecycle::IDLE
+        }
     }
 
     pub fn phase(&self) -> crate::lifecycle::Phase {
@@ -522,10 +531,17 @@ impl Adapter {
         self.next = 0;
         if self.active() {
             if self.acp_holding() {
-                self.acp_emit_spend();
+                if code == 0 && self.turn.interrupt.is_none() {
+                    // A clean EOF after end_turn leaves no process to wait on.
+                    self.acp_finish_hold(false);
+                } else {
+                    self.acp_emit_spend();
+                }
             }
             if self.runtime == Runtime::Claude {
                 self.claude_exit(code, evidence);
+            } else if self.runtime == Runtime::Pi {
+                self.pi_exit(code);
             }
             if self.active() && self.turn.interrupt.is_some() {
                 self.finish(json!({"status":"interrupted"}));

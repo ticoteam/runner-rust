@@ -1,5 +1,5 @@
 //! Process-boundary contract checks. The pinned fixture checkout is data.
-//! No fixture code is executed. Failures identify the first differing field,
+//! No fixture code is executed. Failures identify differing protocol fields,
 //! never the contents of a prompt, provider reply or stdin frame.
 #![cfg(unix)]
 use runner_rust::providers::{Adapter, Effect, shell_fields};
@@ -29,28 +29,75 @@ fn decode(text: &str) -> Value {
     serde_json::from_str(text).expect("provider fixture has an invalid JSON frame")
 }
 
-fn compare(label: &str, got: &Value, expected: &Value) {
-    if got == expected {
-        return;
-    }
-    match (got, expected) {
-        (Value::Object(a), Value::Object(b)) => {
-            for k in a.keys().chain(b.keys()) {
-                assert!(
-                    a.contains_key(k) && b.contains_key(k),
-                    "{label} has mismatched field {k}"
-                );
-                compare(&format!("{label}.{k}"), &a[k], &b[k]);
-            }
+#[derive(Default)]
+struct Differences(Vec<String>);
+
+impl Differences {
+    fn compare(&mut self, path: &str, got: &Value, expected: &Value) {
+        if got == expected {
+            return;
         }
-        (Value::Array(a), Value::Array(b)) => {
-            for (i, (v, w)) in a.iter().zip(b).enumerate() {
-                compare(&format!("{label}[{i}]"), v, w);
+        match (got, expected) {
+            (Value::Object(a), Value::Object(b)) => {
+                // Raw keys can contain identities and text. Print only fixed wire
+                // vocabulary. Compare the original keys even when labels coincide.
+                for key in a.keys().chain(b.keys().filter(|key| !a.contains_key(*key))) {
+                    let field = match key.as_str() {
+                        "turns" | "after" | "params" | "result" | "method" | "input" | "output"
+                        | "type" | "id" | "thread_id" | "turn_id" | "item_id" | "cwd"
+                        | "config" | "usage" | "total" | "cached" | "requests" | "class"
+                        | "code" | "auth_rejected" | "status" | "state" | "error" | "kind"
+                        | "delta_kind" | "text" | "message" | "final" | "tool" | "name"
+                        | "phase" | "summary" | "limit" | "capacity" | "reads_only"
+                        | "outside_actions" | "exit_code" | "process_exit" | "outcome" | "warm"
+                        | "warm_miss" | "provider" | "payload" | "diagnostic" | "retryable"
+                        | "command" | "resets_at" | "model" | "role" | "content" | "turn"
+                        | "thread" => key.as_str(),
+                        _ => "<field>",
+                    };
+                    let next = format!("{path}.{field}");
+                    match (a.get(key), b.get(key)) {
+                        (Some(x), Some(y)) => self.compare(&next, x, y),
+                        _ => self.0.push(next),
+                    }
+                }
             }
-            assert_eq!(a.len(), b.len(), "{label} length");
+            (Value::Array(a), Value::Array(b)) => {
+                for (index, (x, y)) in a.iter().zip(b).enumerate() {
+                    self.compare(&format!("{path}[{index}]"), x, y);
+                }
+                if a.len() != b.len() {
+                    self.0.push(format!("{path}.length"));
+                }
+            }
+            _ => self.0.push(path.to_owned()),
         }
-        _ => panic!("{label} differs"),
     }
+
+    fn verify(self) {
+        assert!(self.0.is_empty(), "{} differs", self.0.join(" differs\n"));
+    }
+}
+
+#[test]
+fn report_all_paths_without_dynamic_keys_or_values() {
+    let mut differences = Differences::default();
+    differences.compare(
+        "example",
+        &json!({"turns":[{"class":"private-value","private-key":null},{}]}),
+        &json!({"turns":[{"class":false,"another-private-key":null},{"auth_rejected":true},{}]}),
+    );
+    differences.0.sort();
+    assert_eq!(
+        differences.0,
+        [
+            "example.turns.length",
+            "example.turns[0].<field>",
+            "example.turns[0].<field>",
+            "example.turns[0].class",
+            "example.turns[1].auth_rejected"
+        ]
+    );
 }
 
 fn normalize_event(runtime: &str, transcript: &str, value: &mut Value) {
@@ -71,6 +118,7 @@ fn normalize_event(runtime: &str, transcript: &str, value: &mut Value) {
 // Bind fresh identifiers in the expectation. Never drop fields from a write.
 // Only the synthetic Pi exchanges contain a symbolic request ID.
 fn check_write(
+    differences: &mut Differences,
     runtime: &str,
     recorded: bool,
     label: &str,
@@ -106,7 +154,7 @@ fn check_write(
             expected["params"][key] = params[key].clone();
         }
     }
-    compare(label, frame, &expected);
+    differences.compare(label, frame, &expected);
 }
 
 #[derive(Default)]
@@ -206,11 +254,22 @@ fn scenario(root: &Path, runtime: &str, name: &str) {
     )
     .unwrap();
     let rows: Vec<_> = raw.lines().map(decode).collect();
-    let got = play(runtime, name, &mut adapter, &rows, &input, &raw);
-    compare(name, &got, &output);
+    let mut differences = Differences::default();
+    let got = play(
+        &mut differences,
+        runtime,
+        name,
+        &mut adapter,
+        &rows,
+        &input,
+        &raw,
+    );
+    differences.compare(name, &got, &output);
+    differences.verify();
 }
 
 fn play(
+    differences: &mut Differences,
     runtime: &str,
     name: &str,
     adapter: &mut Adapter,
@@ -338,6 +397,7 @@ fn play(
         for (index, row) in script.iter().enumerate().filter(|(_, r)| r["dir"] == "out") {
             let actual = decode(lines.next().expect("missing fake stdin frame"));
             check_write(
+                differences,
                 runtime,
                 !transcript.is_empty(),
                 &format!("{name} turn {t} write {index}"),
@@ -534,7 +594,7 @@ fn snapshot_rows(runtime: &str, case: &str, prefix: &Path) -> Vec<Value> {
     rows
 }
 
-fn snapshot(root: &Path, runtime: &str, case: &str) {
+fn snapshot(differences: &mut Differences, root: &Path, runtime: &str, case: &str) {
     let prefix = root.join(runtime).join(case);
     let mut expected = decode(&read(&prefix.with_extension("expected.json")));
     let mut adapter = Adapter::new(runtime, json!({})).unwrap();
@@ -542,7 +602,15 @@ fn snapshot(root: &Path, runtime: &str, case: &str) {
     let input = json!({"turns":[{"prompt":"hello","actions":[]}]});
     let before = chrono::Utc::now().timestamp();
     let label = format!("{runtime} {case}");
-    let mut got = play(runtime, &label, &mut adapter, &rows, &input, "");
+    let mut got = play(
+        differences,
+        runtime,
+        &label,
+        &mut adapter,
+        &rows,
+        &input,
+        "",
+    );
     for value in got["turns"][0].as_array_mut().unwrap() {
         if runtime == "antigravity" && case == "quota" && value["kind"] == "turn_failed" {
             let stamp = value.as_object_mut().unwrap().remove("resets_at").unwrap();
@@ -568,12 +636,13 @@ fn snapshot(root: &Path, runtime: &str, case: &str) {
             });
         }
     }
-    compare(&label, &got, &json!({"turns":[expected],"after":[]}));
+    differences.compare(&label, &got, &json!({"turns":[expected],"after":[]}));
 }
 
 #[test]
 fn legacy_event_snapshots() {
     let Some(root) = fixtures() else { return };
+    let mut differences = Differences::default();
     for (runtime, cases) in [
         (
             "claude",
@@ -584,9 +653,10 @@ fn legacy_event_snapshots() {
         ("antigravity", &["turn", "question", "junk", "quota"][..]),
     ] {
         for case in cases {
-            snapshot(&root, runtime, case);
+            snapshot(&mut differences, &root, runtime, case);
         }
     }
+    differences.verify();
 }
 
 #[test]
@@ -595,7 +665,16 @@ fn pi_tool_then_limit_preserves_both_tool_boundaries() {
     let rows = snapshot_rows("pi", "tool-limit", &root.join("pi_tool_then_limit"));
     let mut adapter = Adapter::new("pi", json!({})).unwrap();
     let input = json!({"turns":[{"prompt":"hello","actions":[]}]});
-    let got = play("pi", "tool-limit", &mut adapter, &rows, &input, "");
+    let mut differences = Differences::default();
+    let got = play(
+        &mut differences,
+        "pi",
+        "tool-limit",
+        &mut adapter,
+        &rows,
+        &input,
+        "",
+    );
     let mut expected = decode(&read(&root.join("pi/error.expected.json")));
     let events = expected.as_array_mut().unwrap();
     for (index, phase) in ["tool_execution_start", "tool_execution_end"]
@@ -607,7 +686,8 @@ fn pi_tool_then_limit_preserves_both_tool_boundaries() {
             json!({"kind":"tool","name":"bash","tool":"bash","phase":phase}),
         );
     }
-    compare("tool-limit", &got, &json!({"turns":[expected],"after":[]}));
+    differences.compare("tool-limit", &got, &json!({"turns":[expected],"after":[]}));
+    differences.verify();
 }
 
 #[test]
@@ -618,7 +698,17 @@ fn failed_tools_keep_success_and_failure_order() {
         let rows = snapshot_rows(runtime, "failed-tools", &prefix);
         let mut adapter = Adapter::new(runtime, json!({})).unwrap();
         let input = json!({"turns":[{"prompt":"hello","actions":[]}]});
-        let got = play(runtime, "failed-tools", &mut adapter, &rows, &input, "");
+        let mut differences = Differences::default();
+        let got = play(
+            &mut differences,
+            runtime,
+            "failed-tools",
+            &mut adapter,
+            &rows,
+            &input,
+            "",
+        );
+        differences.verify();
         let tools: Vec<_> = got["turns"][0]
             .as_array()
             .unwrap()
@@ -645,7 +735,9 @@ fn failed_tools_keep_success_and_failure_order() {
 #[test]
 #[should_panic(expected = "turn.params.cwd differs")]
 fn codex_turn_cwd_is_not_a_thread_setting() {
+    let mut differences = Differences::default();
     check_write(
+        &mut differences,
         "codex",
         true,
         "turn",
@@ -653,15 +745,18 @@ fn codex_turn_cwd_is_not_a_thread_setting() {
         json!({"method":"turn/start","params":{"cwd":"original"}}),
         &mut HashSet::new(),
     );
+    differences.verify();
 }
 
 #[test]
-#[should_panic(expected = "permission has mismatched field extra")]
+#[should_panic(expected = "permission.<field> differs")]
 fn permission_reply_cannot_add_fields() {
     let expected = json!({"jsonrpc":"2.0","id":96,"result":{"outcome":{"outcome":"cancelled"}}});
     let mut got = expected.clone();
     got["extra"] = json!(true);
+    let mut differences = Differences::default();
     check_write(
+        &mut differences,
         "antigravity",
         false,
         "permission",
@@ -669,17 +764,19 @@ fn permission_reply_cannot_add_fields() {
         expected,
         &mut HashSet::new(),
     );
+    differences.verify();
 }
 
 #[test]
 fn recovery_command_summaries() {
     let Some(root) = fixtures() else { return };
+    let mut differences = Differences::default();
     let cases = decode(&read(&root.join("recovery-shell-events.json")));
     for (index, item) in cases.as_array().unwrap().iter().enumerate() {
         let labels = shell_fields(item["command"].as_str().unwrap());
         for provider in ["claude", "codex"] {
             for key in ["summary", "reads_only", "outside_actions"] {
-                compare(
+                differences.compare(
                     &format!("shell {index} {provider} {key}"),
                     &labels[key],
                     &item[provider][key],
@@ -687,4 +784,5 @@ fn recovery_command_summaries() {
             }
         }
     }
+    differences.verify();
 }
