@@ -159,7 +159,7 @@ async fn route(
             if *id == "lost" {
                 return bad(StatusCode::CONFLICT, "stale_lease");
             }
-            json!({"stop":*id=="stop","lease_seconds":60})
+            json!({"stop":*id=="stop","stop_reason":"operator requested","lease_seconds":60})
         }
         ["attempts", id, "complete"] => {
             assert_eq!(k, format!("complete:{id}"));
@@ -341,6 +341,7 @@ async fn stop_lease_loss_steer_and_failed_process() -> Result<()> {
     let h = f.hub.lock().unwrap();
     assert!(h.renewals >= 2);
     assert_eq!(h.saved["complete:stop"]["outcome"], "interrupted");
+    assert_eq!(h.saved["complete:stop"]["error"], "operator requested");
     assert!(!h.saved.contains_key("complete:lost"));
     assert_eq!(h.saved["complete:steer"]["outcome"], "completed");
     assert_eq!(h.saved["complete:crash"]["outcome"], "failed");

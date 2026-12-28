@@ -84,7 +84,11 @@ impl Hub {
         Ok(Self { base, client })
     }
 
-    pub(crate) fn request(&self, path: &str, post: Option<(&Value, &str)>) -> Result<reqwest::RequestBuilder> {
+    pub(crate) fn request(
+        &self,
+        path: &str,
+        post: Option<(&Value, &str)>,
+    ) -> Result<reqwest::RequestBuilder> {
         for part in path.split('/') {
             segment(part)?;
         }
@@ -97,17 +101,31 @@ impl Hub {
                 .json(body)
                 .header("Idempotency-Key", key),
         };
-        Ok(req
-            .bearer_auth("synthetic-runner")
-            .header("Accept", "application/json"))
+        Ok(req.bearer_auth("synthetic-runner").header(
+            "Accept",
+            if path == "runners/me/events" {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        ))
     }
     pub async fn events(&self, after: Option<&str>) -> Result<Response> {
         let mut req = self.request("runners/me/events", None)?;
         if let Some(cursor) = after {
-            req = req.query(&[("after", cursor)]);
+            req = req
+                .query(&[("after", cursor)])
+                .header("Last-Event-ID", cursor);
         }
         Ok(req
-            .header("Accept", "text/event-stream")
+            .query(&[(
+                "kind",
+                if cfg!(target_os = "macos") {
+                    "mac"
+                } else {
+                    "linux"
+                },
+            )])
             .send()
             .await?
             .error_for_status()?)

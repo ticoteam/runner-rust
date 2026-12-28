@@ -98,6 +98,15 @@ impl Notices {
     /// Process arbitrary chunks, including split CRLF and split UTF-8 sequences.
     /// A cursor only advances after a complete, valid event.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Notice>> {
+        // The consumer receives either every frame in a chunk or none of them.
+        let prior = (self.cursor.clone(), self.release.clone());
+        self.decode(chunk).inspect_err(|_| {
+            self.disconnect();
+            (self.cursor, self.release) = prior;
+        })
+    }
+
+    fn decode(&mut self, chunk: &[u8]) -> Result<Vec<Notice>> {
         let mut notices = Vec::new();
         for &byte in chunk {
             let prior_cr = self.cr;

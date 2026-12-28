@@ -148,7 +148,7 @@ pub fn import_fixture(root: impl AsRef<Path>) -> Result<Vec<Completion>> {
         let (journal, replay) = Journal::open(root, &completion.attempt)?;
         if let Some(prior) = replay.fingerprint {
             ensure!(prior == fingerprint, "fixture changed after import");
-            if replay.retired || replay.complete {
+            if replay.retired || replay.complete || retired(root, &completion.attempt)? {
                 continue;
             }
         } else {
@@ -167,13 +167,23 @@ pub fn import_fixture(root: impl AsRef<Path>) -> Result<Vec<Completion>> {
     Ok(output)
 }
 
+fn retired(root: &Path, attempt: &str) -> Result<bool> {
+    Ok(root
+        .join("delivery")
+        .join(format!("{attempt}.lost"))
+        .try_exists()?)
+}
+
 /// Call only after the synthetic hub has accepted the saved completion.
 pub fn complete(root: impl AsRef<Path>, attempt: &str) -> Result<()> {
     let root = root.as_ref();
     ensure!(fixture(root)?.is_some(), "missing synthetic fixture");
     let (journal, replay) = Journal::open(root, attempt)?;
     ensure!(
-        replay.fingerprint.is_some() && replay.rows.is_empty() && !replay.retired,
+        replay.fingerprint.is_some()
+            && replay.rows.is_empty()
+            && !replay.retired
+            && !retired(root, attempt)?,
         "imported attempt has undelivered rows"
     );
     if !replay.complete {

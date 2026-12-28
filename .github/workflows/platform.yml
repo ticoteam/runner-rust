@@ -28,6 +28,7 @@ jobs:
           path: reference
           sparse-checkout: |
             contracts/runner
+            runner_support
             runner-rs/tests/fixtures
             runner-rs/harnesses
           persist-credentials: false

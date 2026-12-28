@@ -363,6 +363,7 @@ impl Supervisor {
         let mut next = heartbeat;
         let mut backoff = Duration::from_millis(250);
         let mut idle = false;
+        let mut failure = None;
         loop {
             let busy = !self.active.is_empty() || !self.assigned.is_empty();
             if self.closing && !busy && self.pending.is_none() {
@@ -400,20 +401,32 @@ impl Supervisor {
                 _=&mut shutdown,if !self.closing=>{
                     self.closing=true;
                     self.jobs.close(true);
-                    for active in self.active.values(){active.control.send_replace(Control::Interrupt);}
+                    for active in self.active.values(){
+                        active.control.send_if_modified(|v| {
+                            if *v != Control::Run { return false; }
+                            *v = Control::Interrupt;
+                            true
+                        });
+                    }
                     for id in &self.assigned{self.jobs.stop(id);}
                 },
                 Some(done)=self.turns.join_next()=>{
                     let (lane,result)=done?;
                     self.active.remove(&lane);
-                    result?;
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                        self.closing = true;
+                    }
                     next=Instant::now();
                     idle=false;
                 },
                 Some(done)=self.background.join_next()=>{
                     let (id,result)=done?;
                     self.assigned.remove(&id);
-                    result?;
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                        self.closing = true;
+                    }
                 },
                 _=sleep_until(heartbeat),if !self.closing=>{
                     let result=self.maintain().await;
@@ -446,7 +459,7 @@ impl Supervisor {
                 },
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 

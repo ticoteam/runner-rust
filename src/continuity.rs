@@ -204,6 +204,7 @@ struct Saved {
 
 #[derive(Serialize, Deserialize)]
 struct Proposal {
+    discard: bool,
     job: Option<String>,
     thread: String,
     cursor: Option<String>,
@@ -219,6 +220,7 @@ pub struct Plan {
     slot: Option<String>,
     previous: Saved,
     side: bool,
+    chat_side: bool,
     source: Option<Value>,
     job: Option<String>,
     why: Option<&'static str>,
@@ -269,18 +271,19 @@ impl Plan {
         }
         fields.insert("reasoning_effort".into(), json!(effort));
         let account = state::session(&binding, settings);
+        let chat_side = side && !scope.task;
         let slot = digest(json!([
             account,
             side,
             harness,
             attempt["worktree"],
-            (side && !scope.task).then_some(job)
+            chat_side.then_some(if job.is_empty() { id.as_str() } else { job })
         ]));
         let job = descriptor.as_ref().map(|_| digest(json!(job)));
         let mut db = database(store)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let clear = observe(&tx, &scope)?;
-        let persist = !once && (!side || scope.task || job.is_some());
+        let persist = !once;
         let mut old = Saved::default();
         let mut key = Uuid::new_v4().to_string();
         if persist {
@@ -357,6 +360,7 @@ impl Plan {
             slot: persist.then_some(slot),
             previous: old,
             side,
+            chat_side,
             source: descriptor,
             why,
             job,
@@ -413,6 +417,7 @@ impl Plan {
             .unwrap_or(history.len());
         let pack = !self.clear
             && (self.side
+                || (self.previous.away && self.previous.cursor.is_none())
                 || (self.replay && self.why == Some("none_saved"))
                 || (replacement && self.previous.cursor.is_none()));
         let after = self.previous.cursor.as_deref();
@@ -471,7 +476,11 @@ impl Plan {
         if self.why.is_none() && self.previous.thread.as_deref() != Some(thread) {
             self.why = Some("not_found");
         }
+        let job = self.job.clone().filter(|_| {
+            outcome == "interrupted" || (outcome == "failed" && providers::is_limit(text(error)))
+        });
         let proposal = Proposal {
+            discard: self.chat_side && job.is_none(),
             thread: thread.to_owned(),
             cursor: if outcome == "completed" {
                 self.cursor.clone()
@@ -480,7 +489,7 @@ impl Plan {
             },
             interrupted: outcome == "interrupted",
             refusal: refusal.map(str::to_owned),
-            job: self.job.clone().filter(|_| outcome != "completed"),
+            job,
         };
         database(&self.store)?.execute(
             "UPDATE bindings SET proposal=?1 WHERE slot=?2 AND owner=?3 AND nonce=?4",
@@ -559,6 +568,9 @@ pub fn settle(store: &Store, id: &str, accepted: bool) -> Result<()> {
                     [&room],
                 )?;
             }
+            if next.discard {
+                tx.execute("DELETE FROM bindings WHERE slot=?1", [&slot])?;
+            }
         } else {
             tx.execute(
                 "DELETE FROM bindings WHERE slot=?1 AND thread IS NULL",
@@ -584,7 +596,12 @@ pub fn prune(store: &Store) -> Result<()> {
             .collect::<Result<Vec<_>, _>>()?
     };
     for id in ids {
-        if !store.pending(&id)?.exists() {
+        let pending = store.pending(&id)?;
+        // The provider can finish before its completion replaces the initial
+        // restart marker. Do not commit a cursor for an unreported result.
+        if !pending.exists()
+            || state::read::<Value>(&pending)?["error"] == "runner restarted during turn"
+        {
             settle(store, &id, false)?;
         }
     }

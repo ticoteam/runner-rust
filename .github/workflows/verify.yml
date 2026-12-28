@@ -27,6 +27,7 @@ jobs:
           sparse-checkout: |
             formal
             contracts/runner
+            runner_support
             runner-rs/src
             runner-rs/tests/fixtures
             runner-rs/harnesses

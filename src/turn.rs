@@ -24,10 +24,11 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Control {
     Run,
     Interrupt,
+    Stop(String),
     Lost,
 }
 
@@ -263,9 +264,17 @@ impl Engine {
                     opened?.finish().await?;
                 }
             }
-            self.hub
+            if let Err(error) = self
+                .hub
                 .post(&format!("attempts/{id}/complete"), &saved.body, &saved.key)
-                .await?;
+                .await
+            {
+                if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
+                    self.delivery.retire(&self.store.0, id)?;
+                    continue;
+                }
+                return Err(error);
+            }
             crate::delivery::compat::complete(&self.store.0, id)?;
         }
         for entry in std::fs::read_dir(self.store.0.join("pending"))? {
@@ -418,6 +427,15 @@ impl Engine {
         Ok(false)
     }
 
+    async fn unstarted(&self, id: &str, control: &watch::Receiver<Control>) -> Result<()> {
+        let mut body = json!({"outcome":"interrupted","text":"","last_seq":0});
+        if let Control::Stop(reason) = &*control.borrow() {
+            body["error"] = json!(reason);
+        }
+        state::write(&self.store.pending(id)?, &body)?;
+        self.complete(id, &body).await
+    }
+
     async fn execute(
         &self,
         id: &str,
@@ -433,14 +451,10 @@ impl Engine {
             permit=self.slots.acquire(!attempt["routine"].is_null())=>Some(permit)
         };
         let Some(_permit) = slot else {
-            return self
-                .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
-                .await;
+            return self.unstarted(id, &control).await;
         };
         if places && attempt["start_reserved"] != true && !self.reserve(id, &mut control).await? {
-            return self
-                .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
-                .await;
+            return self.unstarted(id, &control).await;
         }
         let publisher = self.publisher();
         let stream = self.delivery.start(&self.store.0, id, move |upload| {
@@ -530,9 +544,7 @@ impl Engine {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
                 if !self.start(id, &started, places, &mut control).await? {
                     stream.abort().await;
-                    return self
-                        .complete(id, &json!({"outcome":"interrupted","text":"","last_seq":0}))
-                        .await;
+                    return self.unstarted(id, &control).await;
                 }
                 stream.append("status", json!({"waiting":""})).await?;
             }
@@ -724,8 +736,11 @@ impl Engine {
                 },
             }
         }
-        if grace.is_some() {
+        if grace.is_some() || *control.borrow() != Control::Run {
             report.outcome = "interrupted";
+            if let Control::Stop(reason) = &*control.borrow() {
+                report.error = json!(reason);
+            }
         }
         Ok(())
     }
@@ -750,7 +765,16 @@ async fn renew(hub: Hub, id: String, control: watch::Sender<Control>, lease: f64
                     remaining = answer.lease_seconds.unwrap_or(60.).clamp(0.05, 86400.);
                     deadline = Instant::now() + Duration::from_secs_f64(remaining);
                     if answer.stop == Some(true) {
-                        control.send_replace(Control::Interrupt);
+                        control.send_if_modified(|value| {
+                            if *value != Control::Run {
+                                return false;
+                            }
+                            *value = answer
+                                .stop_reason
+                                .filter(|s| !s.is_empty())
+                                .map_or(Control::Interrupt, Control::Stop);
+                            true
+                        });
                     }
                     continue;
                 }
