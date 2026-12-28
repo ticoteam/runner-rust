@@ -1,5 +1,7 @@
 # Worktree heartbeat reports
 
+See [backup safety](backup_parity.md) for the later changes to locking, periodic copies and heartbeat reporting. Those changes supersede the earlier copy behavior below.
+
 The reference [heartbeat](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L1031-L1045) sends the latest [inspection](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/worktrees.rs#L1462-L1488) with its [backup status](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/worktrees.rs#L4046-L4066).
 
 The synthetic runner stores observed commit, file count and divergence with the existing atomic registration after a worktree operation. A transition clears obsolete inspection data. The copied commit comes from the last successful fixture backup, so a later local commit advances only `last_commit`. A failed explicit backup adds a fixed `backup_error` and keeps the previous successful copy. A supplied `updated` value of up to 40 bytes becomes `record_updated`. The supervisor controls which fields the loopback hub receives.

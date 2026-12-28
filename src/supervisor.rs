@@ -526,7 +526,8 @@ impl Supervisor {
         if self.report_compute {
             body["compute_running"] = work["compute_running"].clone();
         }
-        let worktrees = self.jobs.heartbeat_worktrees();
+        let mut worktrees = self.jobs.heartbeat_worktrees();
+        self.jobs.report_copies(&mut worktrees);
         if !worktrees.is_empty() {
             body["worktrees"] = Value::Array(worktrees);
         }
@@ -864,6 +865,17 @@ impl Supervisor {
             self.config.path.clone(),
             self.report_shutdown.subscribe(),
         ));
+        // Keep Git inspection off the admission loop. Coalesce maintenance
+        // requests while a pass is running and stop the copy owner on exit.
+        let (schedule, mut passes) = watch::channel(false);
+        let mut backups = self.jobs.backups();
+        listeners.spawn(async move {
+            while passes.changed().await.is_ok() {
+                if *passes.borrow_and_update() {
+                    let _ = backups.pass().await;
+                }
+            }
+        });
         let stops = stops.fuse();
         tokio::pin!(stops);
         let mut stopping = false;
@@ -1010,6 +1022,8 @@ impl Supervisor {
                 _=async {if heartbeat > now {sleep_until(heartbeat).await}},if !self.closing=>{
                     let full = sync || polls.sync_due(Instant::now());
                     let result = self.maintain(&mut polls, full, force || self.send_more).await;
+                    schedule.send_replace(result.is_ok() && !self.update.draining()
+                        && !self.closing && !self.clock.closed(Instant::now()));
                     if let Err(e)=result {
                         if once || !e.downcast_ref::<Refusal>().is_some_and(Refusal::retry){return Err(e)}
                         heartbeat=Instant::now()+Duration::from_secs(2);

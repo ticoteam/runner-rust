@@ -41,7 +41,14 @@ impl Handoff {
             return Ok(None);
         }
         let endpoint = format!("attempts/{id}/thread");
-        let prepared = adapter.thread_id().expect("prepared session");
+        let Some(prepared) = adapter.thread_id() else {
+            // A failed ACP handshake can carry a specific failure before
+            // any session identity is assigned.
+            if adapter.acp_selection_failed() {
+                return Ok(None);
+            }
+            anyhow::bail!("missing prepared provider session");
+        };
         let (key, source) = if side {
             // The hub must retire the primary identity even for a hop
             // which cannot be resumed by a later job.

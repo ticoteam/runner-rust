@@ -378,6 +378,10 @@ impl Worker {
                             }
                             continue;
                         }
+                        "queue_cleared" => {
+                            inputs::record_cleared(stream, &event).await?;
+                            continue;
+                        }
                         "rate_limits" => continue,
                         "message" => {
                             report.spoke = true;
@@ -1025,7 +1029,6 @@ impl Engine {
         })?;
         let mut parked = None;
         let mut source_continuation = None;
-        let features = *self.threads.lock().unwrap();
         let mut report = Report {
             outcome: "failed",
             error: json!("no available provider"),
@@ -1222,7 +1225,7 @@ impl Engine {
             // A replacement cannot take ownership of the task until its
             // provider confirms the new session to the negotiated hub.
             let original = if first
-                && features.thread
+                && self.threads.lock().unwrap().thread
                 && call.is_none()
                 && plan.resumable()
                 && matches!(runtime, "codex" | "pi" | "claude" | "claude-code")
@@ -1466,9 +1469,10 @@ impl Engine {
                 undelivered: std::mem::take(&mut report.undelivered),
                 ..Default::default()
             };
+            let handoff_flags = *self.threads.lock().unwrap();
             match handoff::Handoff::begin(
                 &self.hub,
-                features,
+                handoff_flags,
                 id,
                 &worker.adapter,
                 &plan,
@@ -1607,6 +1611,9 @@ impl Engine {
             } else if compacted && session["kind"] == "resumed" {
                 session["why"] = json!("compacted");
             }
+            // A desired response can change while the provider is running.
+            // Check support at the point we decide whether to continue.
+            let features = *self.threads.lock().unwrap();
             let has_text = !report.text.is_empty() || !report.partial.is_empty();
             if !lost
                 && features.source
@@ -1707,7 +1714,8 @@ impl Engine {
             }
         }
         let usage = std::mem::take(&mut report.meter).finish(*self.usage_features.lock().unwrap());
-        let mut body = report.completion(*self.threads.lock().unwrap());
+        let completion_flags = *self.threads.lock().unwrap();
+        let mut body = report.completion(completion_flags);
         if held.is_some() {
             body["primary_held"] = json!(true);
         }
@@ -1763,7 +1771,10 @@ impl Engine {
                     .await?;
             }
         }
-        if let Some(source) = source_continuation {
+        if completion_flags.source
+            && (body["limited"] == true || body["continues"] == true)
+            && let Some(source) = source_continuation
+        {
             body["source_continuation"] = source;
         }
         body = self.snapshot(body);
@@ -1835,8 +1846,15 @@ impl Engine {
         let mut started = false;
         loop {
             if started && *control.borrow() == Control::Lost {
-                return worker
-                    .buffered(stream, report, &self.store, id, effects)
+                return inbox
+                    .lapse(
+                        worker,
+                        stream,
+                        report,
+                        (&self.store, id),
+                        effects,
+                        inputs.next(),
+                    )
                     .await;
             }
             worker
@@ -1847,8 +1865,15 @@ impl Engine {
                 authority.read_started();
             }
             if *control.borrow() == Control::Lost {
-                return worker
-                    .buffered(stream, report, &self.store, id, Vec::new())
+                return inbox
+                    .lapse(
+                        worker,
+                        stream,
+                        report,
+                        (&self.store, id),
+                        Vec::new(),
+                        inputs.next(),
+                    )
                     .await;
             }
             for mid in worker.adapter.accepted_steers() {
@@ -1868,14 +1893,29 @@ impl Engine {
                 shared::input_phase(&self.store, id, mid, "applied")?;
                 let (mid, _) = report.undelivered.remove(next);
                 if let Err(error) = self.acknowledge_input(id, &mid).await {
-                    if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
-                        return Err(error);
+                    let stale = error.downcast_ref::<Refusal>().is_some_and(Refusal::lost);
+                    if stale {
+                        refused = Some(error);
+                        break;
                     }
                     refused.get_or_insert(error);
                 }
             }
             if let Some(error) = refused {
-                return Err(error);
+                if !error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
+                    return Err(error);
+                }
+                authority.signal.send_replace(Control::Lost);
+                return inbox
+                    .lapse(
+                        worker,
+                        stream,
+                        report,
+                        (&self.store, id),
+                        Vec::new(),
+                        inputs.next(),
+                    )
+                    .await;
             }
             if carried {
                 carrying = false;
@@ -1891,8 +1931,15 @@ impl Engine {
                     Ok(body) => inbox.receive(&body, &mut worker.adapter, report)?,
                     Err(err) if err.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
                         authority.signal.send_replace(Control::Lost);
-                        return worker
-                            .buffered(stream, report, &self.store, id, Vec::new())
+                        return inbox
+                            .lapse(
+                                worker,
+                                stream,
+                                report,
+                                (&self.store, id),
+                                Vec::new(),
+                                std::future::ready(None),
+                            )
                             .await;
                     }
                     Err(_) => poll.failed(),
@@ -1972,7 +2019,12 @@ impl Engine {
                 && grace.is_none()
                 && *control.borrow() == Control::Run
             {
-                inbox.dispatch(self, id, worker, stream, report).await?;
+                if let Err(error) = inbox.dispatch(self, id, worker, stream, report).await {
+                    if !error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) {
+                        return Err(error);
+                    }
+                    authority.signal.send_replace(Control::Lost);
+                }
                 effects = Vec::new();
                 continue;
             }
@@ -2053,9 +2105,7 @@ impl Engine {
             }
         }
         authority.read_finished();
-        for (mid, _) in &report.undelivered {
-            shared::input_phase(&self.store, id, mid, "carried")?;
-        }
+        inbox.close(report, &self.store, id)?;
         if worker.adapter.goal_controlled() {
             report.outcome = "completed";
         }

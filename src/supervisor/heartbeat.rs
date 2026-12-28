@@ -9,6 +9,7 @@ enum Part {
     Capability(String),
     Root(&'static str),
     Readiness(&'static str),
+    Runtime(&'static [&'static str]),
     Profile(&'static str),
     Worktree(&'static str),
 }
@@ -41,6 +42,9 @@ const READINESS: &[&str] = &[
     "disk_cleanup",
 ];
 const PROFILE: &[&str] = &["account", "five_hour", "weekly", "model_weekly"];
+// The computer's own login. Usage windows share one hold, separate from the key.
+const OWN_USAGE: &[&str] = &["weekly", "five_hour"];
+const OWN_KEY: &[&str] = &["key"];
 
 fn runtimes(row: &mut Value) -> impl Iterator<Item = &mut Value> {
     row["runtimes"]
@@ -76,6 +80,15 @@ impl Part {
                 changed
             }
             Self::Readiness(field) => remove(&mut body["readiness"], field),
+            Self::Runtime(fields) => {
+                let mut changed = false;
+                for row in runtimes(&mut body["readiness"]) {
+                    for field in *fields {
+                        changed |= remove(row, field);
+                    }
+                }
+                changed
+            }
             Self::Profile(field) => {
                 let mut changed = false;
                 for row in body
@@ -244,16 +257,34 @@ impl Negotiation {
                     }
                 }
                 "profiles" if path != "profiles" => {
+                    // A model's own week follows the hub's advertised support,
+                    // handled below, and never takes the plan's week with it.
                     if let Some(field) = keys.find(|k| PROFILE.contains(k))
+                        && field != "model_weekly"
                         && let Some(&name) = PROFILE.iter().find(|&&p| p == field)
                     {
                         parts.push(Part::Profile(name));
                     }
                 }
                 "readiness" => {
-                    if let Some(field) = keys.next()
-                        && keys.next().is_none()
-                        && let Some(&name) = READINESS.iter().find(|&&p| p == field)
+                    let extra = item.to_ascii_lowercase().contains("extra");
+                    let mut field = keys.next();
+                    // Hubs that also take the older map of booleans name the
+                    // matched form first. Errors about that map start with
+                    // `dict` and say nothing about a structured field.
+                    if field == Some("StructuredReadiness") {
+                        field = keys.next();
+                    }
+                    if field == Some("runtimes") {
+                        match keys.nth(1) {
+                            Some("weekly" | "five_hour") if extra => {
+                                parts.push(Part::Runtime(OWN_USAGE));
+                            }
+                            Some("key") if extra => parts.push(Part::Runtime(OWN_KEY)),
+                            _ => (),
+                        }
+                    } else if let Some(&name) = READINESS.iter().find(|&&p| Some(p) == field)
+                        && (extra || keys.next().is_none())
                     {
                         parts.push(Part::Readiness(name));
                     }
@@ -312,14 +343,21 @@ impl Negotiation {
             body["capacity"] = json!(32);
             return true;
         }
+        // Not a timed hold. The next answer decides whether to send them again.
+        if refusal.detail.contains("model_weekly") && filter(body, &["model_weekly"]) {
+            self.models = false;
+            return true;
+        }
+        for fields in [OWN_USAGE, OWN_KEY] {
+            let part = Part::Runtime(fields);
+            if parts.contains(&part) && self.hold(body, part) {
+                return true;
+            }
+        }
         for part in parts {
             if matches!(part, Part::Readiness(_)) && self.hold(body, part) {
                 return true;
             }
-        }
-        if refusal.detail.contains("model_weekly") && filter(body, &["model_weekly"]) {
-            self.models = false;
-            return true;
         }
         if refusal.detail.to_ascii_lowercase().contains("extra") && !refusal.detail.contains('.') {
             for &field in ROOT {
@@ -487,6 +525,116 @@ mod tests {
         let mut next = offer();
         negotiation.prepare(&mut next);
         assert_eq!(next["readiness"]["runtimes"]["codex"], json!({}));
+    }
+    fn supported() -> Heartbeat {
+        Heartbeat {
+            subscription_accounts: Some(true),
+            subscription_usage_models: Some(true),
+            ..Default::default()
+        }
+    }
+    fn reported() -> Value {
+        let own = json!({"installed":true,"key":{"name":"KEY","source":"computer"},
+            "account":{"email":"ops@example.test"},"five_hour":{"used_percent":53},
+            "weekly":{"used_percent":17},"model_weekly":{"used_percent":71}});
+        let named = json!({"signed_in":true,"account":{"plan":"pro"},"five_hour":{"used_percent":9},
+            "weekly":{"used_percent":3},"model_weekly":{"used_percent":80}});
+        json!({"readiness":{"browser":{"chrome":true},"isolated":true,"runtimes":{"claude":own}},
+            "profiles":[{"name":"lab","runtimes":{"codex":named}}]})
+    }
+    #[test]
+    fn a_model_week_refusal_spares_both_plan_weeks_and_waits_for_support() {
+        for path in [
+            "body.profiles.0.runtimes.codex.model_weekly",
+            "body.readiness.StructuredReadiness.runtimes.claude.model_weekly",
+        ] {
+            let mut policy = Negotiation::default();
+            policy.accepted(&supported());
+            let mut body = reported();
+            policy.prepare(&mut body);
+            assert_eq!(body, reported());
+            let refusal = refused(&format!("{path}: Extra inputs are not permitted"));
+            assert!(policy.adapt(&mut body, &refusal));
+            let mut expected = reported();
+            assert!(filter(&mut expected, &["model_weekly"]));
+            assert_eq!(body, expected);
+            assert_eq!(
+                expected["profiles"][0]["runtimes"]["codex"]["weekly"]["used_percent"],
+                3
+            );
+            assert_eq!(
+                expected["readiness"]["runtimes"]["claude"]["weekly"]["used_percent"],
+                17
+            );
+            let mut next = reported();
+            policy.prepare(&mut next);
+            assert_eq!(next, expected);
+            policy.accepted(&supported());
+            let mut next = reported();
+            policy.prepare(&mut next);
+            assert_eq!(next, reported());
+        }
+    }
+    #[test]
+    fn an_unlocated_refusal_takes_accounts_but_not_a_named_plan_week() {
+        let mut policy = Negotiation::default();
+        policy.accepted(&supported());
+        let mut body = reported();
+        policy.prepare(&mut body);
+        let refusal = refused(
+            "body.readiness.dict[constrained-str,bool].runtimes: Input should be a valid boolean",
+        );
+        assert!(policy.adapt(&mut body, &refusal));
+        assert_eq!(
+            body["readiness"]["runtimes"]["claude"],
+            json!({"installed":true,"key":{"name":"KEY","source":"computer"},
+                "model_weekly":{"used_percent":71}})
+        );
+        assert_eq!(
+            body["profiles"][0]["runtimes"]["codex"],
+            json!({"signed_in":true,"weekly":{"used_percent":3},
+                "model_weekly":{"used_percent":80}})
+        );
+        assert!(!policy.adapt(&mut body, &refusal));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn structured_readiness_holds_are_narrow_and_expire() {
+        let mut policy = Negotiation::default();
+        policy.accepted(&supported());
+        let mut body = reported();
+        let mut expected = reported();
+        for (field, own, gone) in [
+            ("browser", false, &["browser"][..]),
+            (
+                "runtimes.claude.five_hour",
+                true,
+                &["weekly", "five_hour"][..],
+            ),
+            ("runtimes.claude.key", true, &["key"][..]),
+        ] {
+            let refusal = refused(&format!(
+                "body.readiness.StructuredReadiness.{field}: Extra inputs are not permitted; \
+                 body.readiness.dict[constrained-str,bool].isolated: Input should be a valid boolean"
+            ));
+            assert!(policy.adapt(&mut body, &refusal), "{field}");
+            let row = if own {
+                &mut expected["readiness"]["runtimes"]["claude"]
+            } else {
+                &mut expected["readiness"]
+            };
+            for name in gone {
+                assert!(remove(row, name));
+            }
+            assert_eq!(body, expected, "{field}");
+        }
+        tokio::time::advance(Duration::from_secs(599)).await;
+        let mut held = reported();
+        policy.prepare(&mut held);
+        assert_eq!(held, expected);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut fresh = reported();
+        policy.prepare(&mut fresh);
+        assert_eq!(fresh, reported());
     }
     #[test]
     fn instructions_shrink_in_halves_then_drop_mail_then_fail() {

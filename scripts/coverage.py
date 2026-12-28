@@ -2227,6 +2227,47 @@ supplement("hosts/antigravity", "tests/acp_interruptions", "only_the_clis_own_er
 supplement("hosts/antigravity", "tests/acp_interruptions", "a_silent_prompt_reports_its_recorded_cause",
        "a_prompt_agy_goes_silent_on_fails_and_its_process_goes")
 
+relate("runner", "tests/heartbeat_rollback", "a_rolled_back_hub_loses_only_model_weeks_until_it_reads_them_again",
+       "a_server_rolled_back_loses_only_each_models_own_week")
+relate("runner", "tests/heartbeat_rollback", "account_windows_wait_for_support_and_leave_after_a_rollback",
+       "accounts_stay_here_until_the_server_takes_them")
+relate("runner", "tests/heartbeat_rollback", "a_floor_hub_loses_only_plan_usage_and_the_browser_report",
+       "a_new_runner_checks_in_with_a_floor_hub_that_refuses_plan_usage_and_the_browser_report")
+relate("readiness_extra", "tests/heartbeat_rollback", "own_login_refusals_hold_usage_and_key_apart",
+       "an_older_server_loses_only_the_own_logins_usage_windows")
+relate("readiness_extra", "tests/heartbeat_rollback", "own_login_refusals_hold_usage_and_key_apart",
+       "an_older_server_loses_only_the_own_logins_key_source")
+supplement("runner", "src/supervisor/heartbeat", "a_model_week_refusal_spares_both_plan_weeks_and_waits_for_support",
+       "a_server_rolled_back_loses_only_each_models_own_week")
+supplement("runner", "src/supervisor/heartbeat", "an_unlocated_refusal_takes_accounts_but_not_a_named_plan_week",
+       "accounts_stay_here_until_the_server_takes_them")
+supplement("gittests", "tests/backup_parity", "commits_are_copied_once_and_again_after_five_minutes",
+       "an_unpushed_commit_is_copied_to_its_wip_branch_and_copied_again_only_once_it_moves")
+relate("gittests", "tests/backup_parity", "a_refused_copy_gives_a_reason_and_waits_an_hour_across_a_restart",
+       "a_copy_that_cannot_be_pushed_says_why_keeps_the_checkout_and_is_retried_after_an_hour")
+supplement("gittests", "tests/backup_parity", "a_copy_replaces_only_its_own_previous_history",
+       "a_copy_never_replaces_other_work_on_its_wip_branch")
+relate("gittests", "tests/backup_parity", "redirected_origins_receive_no_copy",
+       "a_copy_goes_only_to_the_checkouts_own_repository")
+supplement("gittests", "tests/backup_parity", "a_fetched_copy_does_not_count_as_publication",
+       "a_copy_is_not_published_work")
+relate("gittests", "tests/backup_parity", "a_stalled_copy_leaves_inspection_and_removal_available",
+       "a_stalled_remote_holds_up_neither_the_checkouts_git_nor_its_removal")
+relate("gittests", "tests/backup_parity", "passes_and_reports_continue_beside_one_stalled_copy",
+       "a_stalled_copy_holds_back_neither_the_next_pass_nor_its_reports")
+relate("gittests", "tests/backup_parity", "one_stalled_repository_does_not_delay_another",
+       "a_stalled_copy_holds_back_no_other_checkouts_copy")
+relate("gittests", "tests/backup_parity", "a_queued_copy_lands_after_stalled_ones_reach_their_deadline",
+       "a_healthy_copy_behind_more_stalled_ones_than_slots_still_lands_within_minutes")
+relate("gittests", "tests/backup_parity", "a_copy_remains_after_publication_and_checkout_removal",
+       "a_wip_copy_survives_removal_even_once_the_default_branch_holds_its_work")
+supplement("gittests", "tests/backup_parity", "a_new_disk_restores_the_copy_ahead_of_the_task_branch",
+       "a_checkout_rebuilt_on_a_fresh_disk_starts_from_its_wip_copy_not_the_older_task_branch")
+relate("drive", "tests/queued_inputs", "refused_and_waiting_inputs_survive_a_lost_lease_without_another_turn",
+       "inputs_a_steer_refused_start_no_new_turn_after_the_lease_is_lost")
+relate("drive", "tests/queued_inputs", "stop_records_the_message_pi_queued_and_starts_nothing_for_it",
+       "a_stop_on_a_pi_turn_records_the_message_pi_had_queued_and_starts_no_turn_after_it")
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 

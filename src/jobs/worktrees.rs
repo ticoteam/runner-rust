@@ -14,6 +14,7 @@ use std::{
 };
 
 mod backlog;
+mod backup;
 mod catalog;
 mod kept;
 #[cfg(test)]
@@ -681,42 +682,6 @@ impl Tree {
         self.transition("ready")
     }
 
-    async fn backup(&mut self, cleanup: bool) -> Result<()> {
-        ensure!(
-            self.known && self.marker.checkout_state == "ready",
-            "checkout not ready"
-        );
-        let head = self.verify().await?;
-        let reference = self.wip_ref();
-        let before = self.source_head(&reference).await?;
-        if let Some(old) = &before {
-            ensure!(
-                (!cleanup && Some(old) == self.marker.backup_head.as_ref())
-                    || self.repo.ancestor(old, &head).await?,
-                "backup has unrelated work"
-            );
-        }
-        if before.as_ref() != Some(&head) {
-            let lease = format!(
-                "--force-with-lease={reference}:{}",
-                before.unwrap_or_default()
-            );
-            git(
-                &self.dir,
-                &[
-                    "push",
-                    &lease,
-                    text(&self.repo.source)?,
-                    &format!("{head}:{reference}"),
-                ],
-            )
-            .await?;
-        }
-        self.marker.backup_head = Some(head);
-        self.marker.report.backup_failed = false;
-        self.transition("ready")
-    }
-
     fn move_aside(&mut self) -> Result<()> {
         plain_folder(&self.dir)?;
         let slot = self.kept_slot()?;
@@ -954,7 +919,7 @@ impl Tree {
                 .ancestor(&saved, "refs/remotes/origin/main")
                 .await?
             {
-                self.backup(true).await?;
+                self.preserve().await?;
             }
             saved
         };
@@ -981,6 +946,15 @@ impl Tree {
 
 impl Jobs {
     pub async fn worktree(&self, operation: &str, input: &Value) -> Result<Value> {
+        if operation == "backup" {
+            // Never hold a checkout while its repository may be stalled.
+            self.copy_worktree(input).await?;
+            return self.operate("inspect", input).await;
+        }
+        self.operate(operation, input).await
+    }
+
+    async fn operate(&self, operation: &str, input: &Value) -> Result<Value> {
         let name = input["repo"]
             .as_str()
             .context("local repository name required")?;
@@ -1026,20 +1000,14 @@ impl Jobs {
                 "reserved session checkout"
             );
         }
+        if tree.known && backup::absorb(&self.root, &mut tree.marker) {
+            save(&tree.file, &tree.marker)?;
+        }
         let stamped = tree.marker.report.stamp(input);
         let previous_slots = tree.marker.kept_folders.len();
         match operation {
             "add" | "prepare" | "restore" | "attach" => tree.add(operation, input).await?,
             "setup" => tree.run_setup(input).await?,
-            "backup" => {
-                if let Err(error) = tree.backup(false).await {
-                    if tree.known {
-                        tree.marker.report.backup_failed = true;
-                        save(&tree.file, &tree.marker)?;
-                    }
-                    return Err(error);
-                }
-            }
             "finish" | "catch_up" => tree.finish(operation, input).await?,
             "remove" => {
                 ensure!(

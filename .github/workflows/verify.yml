@@ -94,7 +94,7 @@ jobs:
         run: python3 scripts/sample.py report_checks python3 scripts/test_ci_report.py
       - name: Clippy
         if: always() && steps.build.outcome == 'success'
-        run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets -- -D warnings
+        run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets --keep-going -- -D warnings
       - name: Formatting
         if: always() && hashFiles('Cargo.toml') != ''
         run: |

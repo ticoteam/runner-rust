@@ -423,6 +423,14 @@ impl Adapter {
                 // settled, a late clear must never abort a subsequent turn.
                 self.turn.pi.clearing = None;
                 self.write(json!({"type":"abort"}));
+                let messages: Vec<_> = ["steering", "followUp"]
+                    .into_iter()
+                    .flat_map(|key| list(&msg["data"][key]))
+                    .map(queue_text)
+                    .collect();
+                if !messages.is_empty() {
+                    self.emit("queue_cleared", json!({"messages":messages}));
+                }
             }
             "response" if !self.turn.pi.prompt.is_empty() && msg["id"] == self.turn.pi.prompt => {
                 self.turn.pi.prompt.clear();

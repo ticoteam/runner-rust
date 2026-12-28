@@ -243,6 +243,10 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     )?;
                     continue;
                 }
+                if matches!(case, "refuse-hold" | "refuse-late") {
+                    anyhow::ensure!(followup.is_none(), "turn started after a lost lease");
+                    continue;
+                }
                 if matches!(case, "hang" | "hang-interrupt" | "cut-late" | "cut-unread")
                     || std::mem::take(&mut pause_first)
                 {
@@ -452,6 +456,36 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 }
             }
             ("codex", "turn/interrupt" | "turn/steer") => {
+                if matches!(case, "refuse-hold" | "refuse-late") {
+                    anyhow::ensure!(method == "turn/steer" && p["clientUserMessageId"] == "m-1");
+                    anyhow::ensure!(followup.replace(String::new()).is_none(), "second steer");
+                    let refusal = json!({"jsonrpc":"2.0","id":id,
+        "error":{"message":"turn already ended"}});
+                    if case == "refuse-hold" {
+                        send(refusal.clone())?;
+                    }
+                    send(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,
+        "turnId":turn,"itemId":"a","delta":"Holding "}}),
+                    )?;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !std::path::Path::new(".finish-synthetic-turn").is_file() {
+                        anyhow::ensure!(std::time::Instant::now() < until, "fixture marker absent");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if case == "refuse-late" {
+                        send(refusal)?;
+                    }
+                    send(
+                        json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,
+        "item":{"id":"a","type":"agentMessage","phase":"final_answer","text":text}}}),
+                    )?;
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":thread,
+        "turn":{"id":turn,"status":"completed"}}}),
+                    )?;
+                    continue;
+                }
                 if case == "retry-child" {
                     anyhow::ensure!(method == "turn/interrupt");
                     anyhow::ensure!(p["threadId"] == "child" && p["turnId"] == "work");
@@ -762,7 +796,21 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                 waiting_for_cancel = false;
                 approval_cancelled = true;
             }
-            ("antigravity" | "agy", "session/prompt") if case == "acp-limited" => {
+            ("antigravity" | "agy", "session/prompt")
+                if matches!(case, "acp-limited" | "acp-held-limit") =>
+            {
+                if case == "acp-held-limit" {
+                    send(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":thread,
+                        "update":{"sessionUpdate":"agent_message_chunk","messageId":"a",
+                        "content":{"type":"text","text":"Synthetic partial"}}}}),
+                    )?;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !std::path::Path::new(".finish-synthetic-turn").is_file() {
+                        anyhow::ensure!(std::time::Instant::now() < until, "fixture marker absent");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
                 send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,
                     "message":"RESOURCE_EXHAUSTED (code 429): Slow down. retryDelay:30s"}}))?;
             }
@@ -854,6 +902,35 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     send(json!({"type":"agent_end"}))?;
                     send(json!({"type":"agent_settled"}))?;
                     send(json!({"type":"response","command":"steer","id":id,"success":true}))?;
+                }
+            }
+            ("pi", "prompt" | "steer" | "clear_queue" | "abort") if case == "pi-queue-stop" => {
+                let mut data = json!({});
+                if method == "prompt" {
+                    pi_round += 1;
+                    anyhow::ensure!(pi_round == 1, "turn started after a stop");
+                } else if method == "steer" {
+                    let text = frame["message"].as_str().unwrap_or_default().to_owned();
+                    anyhow::ensure!(followup.replace(text).is_none(), "second steer");
+                } else if method == "clear_queue" {
+                    data = json!({"steering":followup.take().into_iter().collect::<Vec<_>>(),
+            "followUp":[]});
+                }
+                send(
+                    json!({"type":"response","command":method,"id":id,"success":true,"data":data}),
+                )?;
+                if matches!(method, "steer" | "clear_queue") {
+                    let queued: Vec<_> = followup.iter().collect();
+                    send(json!({"type":"queue_update","steering":queued,"followUp":[]}))?;
+                }
+                if method == "abort" {
+                    // Older Pi versions run whatever an abort finds in the queue.
+                    if followup.take().is_some() {
+                        send(json!({"type":"message_end","message":{"role":"assistant",
+                "content":[{"type":"text","text":"Ran after the stop"}],
+                "stopReason":"stop"}}))?;
+                    }
+                    send(json!({"type":"agent_settled","aborted":true}))?;
                 }
             }
             ("pi", "clear_queue") if case.starts_with("pi-ack-") => {

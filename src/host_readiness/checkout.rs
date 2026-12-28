@@ -110,7 +110,11 @@ async fn head(directory: &Path) -> Option<Head> {
     let first = text.lines().next().unwrap_or_default();
     let full = matches!(first.len(), 40 | 64) && first.bytes().all(|b| b.is_ascii_hexdigit());
     Some(Head {
-        commit: full.then(|| first.to_owned()).unwrap_or_default(),
+        commit: if full {
+            first.to_owned()
+        } else {
+            String::new()
+        },
         tracked: output.status.success(),
     })
 }

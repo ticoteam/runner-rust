@@ -1,5 +1,7 @@
 # Synthetic Git recovery after the freeze
 
+See [backup safety](backup_parity.md) for the later changes to locking, periodic copies and heartbeat reporting. Those changes supersede the earlier copy behavior below.
+
 This supplement updates the repository and worktree gaps in [jobs.md](jobs.md). It compares [worktrees.rs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/worktrees.rs) and [repositories.rs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/repositories.rs) with the private temporary fixtures. All Git processes use synthetic identities and file-only transport. The tests use an ordinary Git source repository, a bare mirror, a base and a linked checkout.
 
 ## Behavior and cases
