@@ -25,6 +25,16 @@ def relate(module, target, checks, *cases):
         LINKS[key] = [(target + ".rs", name) for name in names]
 
 
+def supplement(module, target, check, *cases):
+    """Add a second source of evidence to previously reviewed cases."""
+    item = (target + ".rs", check)
+    for case in cases:
+        targets = LINKS[module + ".rs", case]
+        if item in targets:
+            raise ValueError("duplicate rewrite check")
+        targets.append(item)
+
+
 relate("manifest", "src/manifest", "yaml_compatibility",
        "yaml_reads_into_json_with_the_old_names_as_fallbacks",
        "plain_scalars_resolve_as_pyyaml_reads_yaml_1_1")
@@ -968,6 +978,131 @@ LINKS[("lanes.rs", "an_older_server_loses_only_the_field_it_refuses")].extend([
 ])
 
 
+# See docs/capability_crosswalk.md for the exact observations and limits.
+masked_frames = "frames_are_kept_both_ways_with_secrets_masked_in_every_form"
+relate("capture", "src/turn/capture", "fallback_shares_one_sanitized_timeline", masked_frames)
+supplement("capture", "tests/capture", "capture_is_optional_ordered_and_best_effort_across_fallback",
+           masked_frames)
+relate("capture", "src/turn/capture", "oversized_row_allows_the_ending_and_marker_reserve_is_bounded",
+       "a_frame_past_the_cap_is_skipped_and_later_ones_still_fit")
+
+relate("gittests", "tests/parking", "cap_skips_active_tasks_and_preserves_both_versions_and_the_user_stash",
+       "the_session_worktree_cap_evicts_the_oldest_idle_checkout_and_restores_its_work")
+relate("gittests", "tests/parking", "moved_session_needs_age_assignment_and_open_file_evidence",
+       "a_moved_agents_idle_worktrees_go_and_come_back_with_their_work")
+relate("gittests", "tests/parking", "low_space_blocks_only_creation_and_empty_directories_do_not_count",
+       "opening_or_closing_a_session_keeps_an_unowned_eviction_directory",
+       "empty_folders_a_stopped_runner_left_do_not_count_toward_the_session_worktree_cap",
+       "no_session_worktree_is_made_under_5_gb_free_but_one_already_made_is_used")
+relate("gittests", "tests/parking", "replacement_is_never_overwritten_and_recovery_does_not_replay",
+       "a_failed_session_restore_keeps_its_backup_without_replaying_it")
+relate("gittests", "tests/parking", "pruning_keeps_local_commits_edits_detached_heads_and_ignored_drafts",
+       "a_low_disk_takes_an_open_tasks_idle_worktree_only_when_nothing_in_it_is_unsaved")
+relate("gittests", "src/jobs/worktrees/session",
+       "interrupted_parking_preserves_live_edits_or_restores_a_missing_tree",
+       "an_interrupted_eviction_keeps_the_original_or_restores_from_its_durable_backup")
+relate("gittests", "src/jobs/worktrees/session",
+       "task_lane_holds_its_checkout_and_rejects_mismatched_identity",
+       "an_idle_worktree_stays_when_a_turn_claims_its_task_while_git_is_busy")
+
+native_root = "native_thread_turns_key_on_their_root_and_never_cross_audience_classes"
+task_keys = "exact_keys_win_and_shared_public_does_not_inherit_bot"
+relate("execute/tests", "tests/legacy_binding", task_keys,
+       "session_keys_follow_clients_sessions",
+       "a_private_tasks_turns_on_session_bot_never_share_the_bots_shared_thread")
+supplement("execute/tests", "tests/legacy_binding", task_keys, native_root)
+supplement("execute/tests", "tests/legacy_binding",
+           "native_root_adopts_cursor_and_warnings_once_without_editing_shared_rows", native_root,
+           "a_session_whose_last_turn_was_cut_off_resumes_and_is_told_to_check_what_it_did")
+epoch_reset = "matching_epoch_resumes_but_clear_closes_every_runtime_even_on_lease_loss"
+computer_move = "older_key_cannot_cross_a_computer_fence_and_exact_key_must_match_it"
+relate("execute/tests", "tests/legacy_binding", epoch_reset,
+       "a_chat_clear_resets_its_root_session_and_its_sub_threads_and_not_the_bots_shared_thread")
+for evidence in (epoch_reset, computer_move):
+    supplement("state", "tests/legacy_binding", evidence,
+               "a_session_clear_and_computer_fence_drop_only_affected_threads")
+supplement("execute/tests", "tests/legacy_binding", computer_move,
+           "a_session_on_a_returning_computer_discards_old_primary_and_fallback_threads")
+supplement("execute/tests", "tests/legacy_binding",
+           "counterless_claim_keeps_shared_epoch_and_moved_epoch_rejects_exact_resume",
+           "a_cleared_capacity_continuation_never_resurrects_its_session")
+
+first_release = "a_release_run_in_a_conversation_with_no_session_keeps_its_thread_for_the_next_turn"
+relate("execute/tests", "tests/first_session", "first_release_keeps_the_confirmed_thread_and_prompt_state",
+       first_release)
+supplement("execute/tests", "tests/managed_fork",
+           "first_release_is_saved_and_an_exact_continuation_takes_precedence", first_release)
+supplement("execute/tests", "tests/managed_fork",
+           "fresh_and_forked_claims_carry_input_without_replacing_the_parent",
+           "a_fresh_release_job_in_the_bots_room_starts_a_new_session_and_leaves_the_rooms_own",
+           "a_release_job_forks_the_bots_latest_session_and_leaves_the_rooms_own")
+supplement("execute/tests", "tests/first_session",
+           "a_release_leaves_an_adoptable_legacy_thread_for_the_next_model", native_root,
+           "a_release_job_forks_the_bots_latest_session_and_leaves_the_rooms_own")
+supplement("execute/tests", "tests/first_session", "stateless_chats_never_acquire_a_release_binding",
+           "a_stateless_chat_is_told_apart_by_its_task_not_its_session_key")
+lost_continuation = "a_continuation_whose_thread_is_gone_is_held_for_review_without_running"
+relate("execute/tests", "tests/runner",
+       "capacity_after_action_retries_without_input_then_requires_the_original_thread", lost_continuation)
+supplement("execute/tests", "tests/first_session",
+           "continuation_takes_priority_and_never_starts_a_missing_thread", lost_continuation)
+supplement("execute/tests", "tests/managed_fork",
+           "busy_fallback_reopens_only_for_its_job_while_primary_is_limited", source_handoff,
+           "a_codex_capacity_continuation_resumes_the_thread_that_ran_tools")
+supplement("execute/tests", "tests/first_session",
+           "side_sessions_and_source_continuations_ignore_release_flags", source_handoff)
+relate("execute/tests", "tests/plan_switch", "only_the_thread_moves_between_admitted_plans "
+       "managed_claude_resumes_across_plans_but_never_on_the_operator_login",
+       "a_move_to_another_claude_plan_resumes_the_same_session_there")
+
+borrowed = "borrowed_ticket_wakes_idle_claim_and_never_replaces_a_primary"
+relate("readiness", "tests/burst_preparation", borrowed, "burst_preparation_reaches_the_heartbeat")
+relate("runner", "tests/burst_preparation", borrowed, "burst_preparation_heartbeat_wakes_claim")
+supplement("runner", "src/supervisor/burst", "only_string_tickets_wake_claims",
+           "burst_preparation_heartbeat_wakes_claim")
+burst_ready = "burst_turns_start_only_on_a_checkout_with_nothing_unpushed"
+relate("execute/tests", "src/jobs/burst", "unpublished_heads_backup_refs_and_changed_origins_do_not_qualify",
+       burst_ready)
+supplement("execute/tests", "tests/burst_preparation", borrowed, burst_ready)
+
+managed_inbox = "managed_rewrites_cover_both_versions_and_drain_before_exit"
+inbox_pending = "pending_wakes_coalesce_and_closing_refuses_more_work"
+inbox_drain = "drain_protocol_drains_at_least_six_and_enforces_hard_cap_and_budget"
+supplement("inbox_rewrites", "tests/inbox", managed_inbox, inbox_drain,
+           "rejects_invalid_subscriptions_models_and_cli_failures_fail_closed")
+supplement("inbox_rewrites", "tests/inbox",
+           "hard_cap_invalid_ids_refused_completion_and_missing_login_route", inbox_drain)
+relate("inbox_rewrites", "tests/inbox", inbox_pending,
+       "wake_while_busy_finishing_triggers_fresh_serial_drain_without_concurrency",
+       "claude_logins_poll_triggers_non_blocking_only_on_boolean_true")
+relate("inbox_rewrites", "tests/inbox", managed_inbox,
+       "claude_token_isolates_env_passes_source_on_stdin_and_cleans_up",
+       "claude_login_binds_credentials_file_and_cleans_up_turn_home",
+       "codex_app_server_isolates_locks_down_agency_and_cleans_up",
+       "codex_fails_closed_on_bad_subs_agency_mismatch_oversize_and_timeout",
+       "antigravity_acp_isolates_selects_model_and_cleans_up_legacy_and_unified",
+       "antigravity_fails_closed_on_bad_models_permissions_tools_quota_and_timeout")
+relate("runner", "tests/inbox", f"{managed_inbox} {inbox_pending}",
+       "running_inbox_rewrite_blocks_graceful_exit_and_stops_claiming_new_jobs")
+
+# Presence and order are distinct from negotiating the removal of a named offer.
+wire_order = "heartbeat_offers_follow_managed_features_in_wire_order"
+computer_offer = "computer_login_needs_server_and_every_live_assignment"
+relate("lanes", "tests/runner", f"{wire_order} {computer_offer}",
+       "newest_first_lists_every_capability_the_runner_sends")
+relate("lanes", "tests/runner", wire_order,
+       "an_older_server_can_drop_make_page_without_losing_ordinary_work",
+       "the_runner_offers_to_fork_a_session_and_an_older_server_drops_only_that",
+       "the_runner_offers_a_fresh_session_and_an_older_server_drops_only_that",
+       "a_new_runner_checks_in_with_every_supported_server_and_keeps_what_it_knows")
+supplement("lanes", "tests/wire_audit", "synthetic_turns_match_pinned_server_models",
+           "a_new_runner_checks_in_with_every_supported_server_and_keeps_what_it_knows")
+supplement("runner", "tests/runner", computer_offer,
+           "archived_bots_are_not_readiness_candidates_and_a_capacity_refusal_is_recognised")
+relate("execute/tests", "tests/runner", "allocation_is_reported_at_the_provider_boundary",
+       "lazy_claude_spawn_failure_after_start_acknowledgement_runs_the_fallback")
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL)
 
@@ -1084,8 +1219,9 @@ def main():
           f"See [scope and gaps]({base}/docs/coverage.md), "
           f"[assertion limits]({base}/docs/crosswalk.md), "
           f"[additional assertion limits]({base}/docs/iteration_crosswalk.md), "
-          f"[current assertion limits]({base}/docs/current_crosswalk.md) and "
-          f"[later assertion limits]({base}/docs/late_crosswalk.md).\n")
+          f"[current assertion limits]({base}/docs/current_crosswalk.md), "
+          f"[later assertion limits]({base}/docs/late_crosswalk.md) and "
+          f"[session and capability limits]({base}/docs/capability_crosswalk.md).\n")
     if pending or pending_here or len(valid) != len(LINKS):
         print("## Review required\n")
         for item in pending + pending_here:

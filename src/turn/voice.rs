@@ -152,6 +152,7 @@ impl Conversation<'_> {
     ) -> Result<()> {
         let hub = &self.engine.hub;
         let id = self.id;
+        let mut began = Instant::now();
         let state = tokio::select! {
             biased;
             _ = control.wait_for(|v| *v != Control::Run) => return Ok(()),
@@ -162,9 +163,8 @@ impl Conversation<'_> {
         }
         self.apply(worker, primer).await?;
         let mut seen = HashSet::new();
-        let mut next = Instant::now() + Duration::from_millis(400);
+        let mut next = began + self.engine.integrations.voice_interval();
         let mut reading = None;
-        let mut began = Instant::now();
         let mut busy = true;
         let mut start_deadline = began + Duration::from_secs(10);
 
@@ -213,7 +213,7 @@ impl Conversation<'_> {
                         let _ = self.cancel(worker).await;
                         return Ok(());
                     }
-                    next = Instant::now() + Duration::from_millis(400);
+                    next = began + self.engine.integrations.voice_interval();
                     let turn = &state["turn"];
                     let key = text(&turn["id"]);
                     if busy {

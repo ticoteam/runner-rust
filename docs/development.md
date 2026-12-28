@@ -263,3 +263,9 @@ By 14:39 UTC 919fcdc passed [489 x64 checks](https://github.com/ticoteam/runner-
 ### Preparing the next offers, 2026-12-28 UTC
 
 Assignments 76–78 cover Claude plan switches, managed inbox jobs and burst preparation. The supervisor now checks server agreement via the synthetic config endpoint and eligibility across live assignments for the computer profile. Archived and superseded assignments no longer participate in readiness or preparation. A synthetic Claude plan fixture reads the selected UUID from the adapter command line, so cold starts can prove exact resume. These changes await a separate hosted pass.
+
+At 14:45 UTC [ad14952](https://github.com/ticoteam/runner-rust/actions/runs/52317677414) passed 507 x64 tests including [plan switches](plan_switch.md), [burst preparation](burst_preparation.md) and [inbox rewrites](inbox.md). The later Clippy phase failed after 16.576 s on an unused Value import in the inbox module, exit 101. Removed it. Assignment 79 linked 35 more partial comparisons by source review. The [crosswalk](capability_crosswalk.md) identifies which tests check only membership, along with missing behavior.
+
+### Negotiated hint timing, 2026-12-28 UTC
+
+Tracing the accepted body showed that the supervisor received voice and relay hints without feeding acceptance into the polling clocks. Connected both intervals to the accepted list, release, stream activity and disconnect. The paused-time loopback case refuses only the relay name and compares the config reads of two supervisors. A separate test exercises the shorter voice quiet interval, both backstops, stream loss, release change and the listener wake after a refusal. Timing evidence pending.

@@ -14,7 +14,7 @@ Those counts compare inventories before platform gates and refusal holds.
 
 At [919fcdc](https://github.com/ticoteam/runner-rust/actions/runs/52316571136), the managed runner sent 19 names by default, one additional Linux name, three optional profile actions and one managed burst lease. The wire order, repeated whole-list refusal, cold allocation, parent preservation and fallback restart checks passed on x64 and [both ARM hosts](https://github.com/ticoteam/runner-rust/actions/runs/52316571139).
 
-The next [offer table](../src/supervisor/offers.rs) adds two base names and three gated offers. It sends 21 by default and at most 29, with 12 held out of the implementation and no extras. Nine withheld names belong to the base list and three to conditional offers. The new rows need separate hosted confirmation. Rollback ranks now use the reference position directly.
+The next [offer table](../src/supervisor/offers.rs) adds two base names and three gated offers. It sends 21 by default and at most 29, with 12 held out of the implementation and no extras. Nine withheld names belong to the base list and three to conditional offers. The new managed cases passed in the [ad14952 x64 test phase](https://github.com/ticoteam/runner-rust/actions/runs/52317677414). That job later failed Clippy. Rollback ranks now use the reference position directly.
 
 ## Offers and evidence
 
@@ -90,10 +90,7 @@ position in the actual posted array.
 
 The [pinned check-in](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L1240-L1255)
 uses the accepted voice and relay hints to select polling behavior. The
-rewrite receives both kinds of notice. [Voice polling](voice_turns.md)
-still has a 400 ms backup, even on a healthy stream. The [importer](../src/jobs/side/sync.rs)
-reads its `pushed` flag from fixture configuration. A refusal followed by
-restoration of either offer has no demonstrated effect on polling intervals.
+rewrite now uses the accepted list after rollback. [Hint state](../src/integrations/hints.rs) tracks stream readiness, keepalives, disconnects, changed releases and distinct 25 and 55 second quiet limits. The [importer](../src/jobs/side/sync.rs) receives its push state from the supervisor. A [loopback test](../tests/idle_transport.rs) compares config reads after a 422 against the accepted case. Live timing under load remains open.
 
 The Linux job offer is separate from the desired feature
 `readiness_compute_jobs`. [Maintenance field checks](../tests/runner.rs)
@@ -111,7 +108,7 @@ second reservation and both start requests. Codex, Pi and Antigravity report
 allocation. Cold Claude waits for admission before launch. The [managed fork tests](../tests/managed_fork.rs) cover
 `fresh_and_forked_claims_carry_input_without_replacing_the_parent` and
 `busy_fallback_reopens_only_for_its_job_while_primary_is_limited`.
-All passed at 919fcdc. The expanded wire order, computer profile, plan switch, inbox and preparation tests await the next revision.
+All passed at 919fcdc. The expanded wire order, computer profile, plan switch, inbox and preparation tests passed at ad14952.
 
 The [supervisor](../src/supervisor.rs) allows up to 20 posts per check-in.
 [Negotiation](../src/supervisor/heartbeat.rs) remembers refused names for 600 seconds per supervisor.

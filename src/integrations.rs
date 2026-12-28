@@ -3,6 +3,7 @@
 
 mod browser;
 mod files;
+mod hints;
 pub mod mcp;
 mod relay;
 mod session;
@@ -29,6 +30,7 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    hints: hints::Hints,
     screen: bool,
     sessions: BTreeMap<String, Session>,
     displays: BTreeSet<u16>,

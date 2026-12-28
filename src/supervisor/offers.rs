@@ -86,22 +86,26 @@ pub(super) fn newest(sent: &Value) -> Option<&Value> {
 #[derive(Default)]
 pub(super) struct ComputerLogin {
     supported: bool,
-    next: Option<tokio::time::Instant>,
+    last: Option<tokio::time::Instant>,
 }
 
 impl ComputerLogin {
     pub fn refresh(&mut self) {
-        self.next = None;
+        self.last = None;
     }
 
-    pub async fn allowed(&mut self, hub: &crate::hub::Hub, rows: &Value) -> bool {
+    pub async fn allowed(&mut self, hub: &crate::hub::Hub, rows: &Value, pushed: bool) -> bool {
         let now = tokio::time::Instant::now();
-        if self.next.is_none_or(|next| now >= next) {
+        let period = std::time::Duration::from_secs(if pushed { 300 } else { 60 });
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= period)
+        {
             self.supported = hub
                 .get("config")
                 .await
                 .is_ok_and(|value| value["computer_logins_v1"] == true);
-            self.next = Some(now + std::time::Duration::from_secs(60));
+            self.last = Some(now);
         }
         self.supported
             && rows

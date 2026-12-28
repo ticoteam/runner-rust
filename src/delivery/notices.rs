@@ -77,6 +77,7 @@ pub struct Notices {
     cursor: Option<String>,
     release: Option<Value>,
     live: bool,
+    comment: bool,
 }
 
 impl Notices {
@@ -88,7 +89,12 @@ impl Notices {
         self.live
     }
 
+    pub(crate) fn take_keepalive(&mut self) -> bool {
+        std::mem::take(&mut self.comment)
+    }
+
     pub fn disconnect(&mut self) {
+        self.comment = false;
         self.current = Frame::default();
         self.line.clear();
         self.cr = false;
@@ -131,6 +137,7 @@ impl Notices {
                 continue;
             }
             let line = std::str::from_utf8(&self.line)?;
+            self.comment |= line.starts_with(':');
             let (field, raw) = line.split_once(':').unwrap_or((line, ""));
             let text = raw.strip_prefix(' ').unwrap_or(raw);
             match field {

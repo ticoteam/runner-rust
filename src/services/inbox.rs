@@ -8,7 +8,7 @@ use crate::{
     state,
 };
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{

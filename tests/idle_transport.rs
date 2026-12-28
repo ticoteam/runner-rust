@@ -39,6 +39,8 @@ struct Seen {
     claims: usize,
     assignments: usize,
     beats: usize,
+    configs: usize,
+    reject_relay: bool,
     reports: Vec<Value>,
 }
 
@@ -58,7 +60,23 @@ async fn respond(State(shared): State<Shared>, uri: Uri, body: Bytes) -> Respons
             seen.assignments += 1;
             return Json(json!([])).into_response();
         }
-        "/api/v2/runners/heartbeat" => seen.beats += 1,
+        "/api/v2/config" => seen.configs += 1,
+        "/api/v2/runners/heartbeat" => {
+            if seen.reject_relay {
+                let offer: Value = serde_json::from_slice(&body).unwrap();
+                if let Some(index) = offer["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|name| name == "relay_hints_v1")
+                {
+                    return (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{
+                        "code":"validation","detail":format!("body.capabilities.{index}: unknown")
+                    }}))).into_response();
+                }
+            }
+            seen.beats += 1;
+        }
         "/api/v2/jobs/claim" => {
             seen.claims += 1;
             return Json(json!({"attempt":null})).into_response();
@@ -222,4 +240,39 @@ async fn ready_slows_empty_claims_and_hints_wake_only_the_requested_reads() -> R
         until(&shared, |s| s.assignments > syncs).await;
     })
     .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_read_clock_follows_the_accepted_list_and_config_wake() -> Result<()> {
+    for rejected in [false, true] {
+        let shared = Shared::default();
+        let (send, stream) = mpsc::unbounded_channel();
+        {
+            let mut seen = shared.lock().unwrap();
+            seen.stream = Some(Events(stream));
+            seen.reject_relay = rejected;
+        }
+        fixture(shared.clone(), Value::Null, async |_| {
+            until(&shared, |s| s.claims == 1 && s.stream.is_none()).await;
+            send.send(Bytes::from_static(b"event: ready\ndata: {\"seq\":1}\n\n"))
+                .unwrap();
+            until(&shared, |s| s.beats >= 2 && s.configs == 2).await;
+            let force = Bytes::from_static(b"event: runner\ndata: {\"kind\":\"capacity\"}\n\n");
+            for elapsed in [40, 21] {
+                advance(Duration::from_secs(elapsed)).await;
+                let count = shared.lock().unwrap().beats;
+                send.send(force.clone()).unwrap();
+                until(&shared, |s| s.beats > count).await;
+            }
+            let reads = 2 + usize::from(rejected);
+            assert_eq!(shared.lock().unwrap().configs, reads);
+            send.send(Bytes::from_static(
+                b"event: runner\ndata: {\"kind\":\"config\"}\n\n",
+            ))
+            .unwrap();
+            until(&shared, |s| s.configs == reads + 1).await;
+        })
+        .await?;
+    }
+    Ok(())
 }

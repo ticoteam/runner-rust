@@ -33,6 +33,7 @@ use uuid::Uuid;
 enum Signal {
     Frame(Notice),
     Dropped,
+    KeepAlive,
 }
 
 fn jitter() -> f64 {
@@ -60,6 +61,12 @@ async fn listen(hub: Hub, send: mpsc::Sender<Signal>) {
                 let Ok(messages) = decoder.feed(&chunk) else {
                     break;
                 };
+                if decoder.take_keepalive()
+                    && messages.is_empty()
+                    && send.send(Signal::KeepAlive).await.is_err()
+                {
+                    return;
+                }
                 for m in messages {
                     if m.kind == "expired" {
                         break 'stream;
@@ -309,8 +316,15 @@ impl Supervisor {
             }
         }
         let mut readiness = self.burst.readiness(&self.assignments, &self.jobs).await;
-        let computer =
-            self.computer.allowed(hub, &self.assignments).await && self.burst.computer_logins();
+        let computer = self
+            .computer
+            .allowed(
+                hub,
+                &self.assignments,
+                self.engine.integrations.relay_pushed(),
+            )
+            .await
+            && self.burst.computer_logins();
         if computer {
             readiness["computer_profile"] =
                 json!(local.default_profile.as_deref().unwrap_or_default());
@@ -504,9 +518,13 @@ impl Supervisor {
                     }
                 });
             }
+            let mut side_config = local.integrations;
+            if side_config.is_object() {
+                side_config["pushed"] = json!(self.engine.integrations.relay_pushed());
+            }
             self.side.schedule(
                 hub,
-                local.integrations,
+                side_config,
                 self.start.elapsed().as_secs(),
                 self.report_shutdown.subscribe(),
             );
@@ -539,6 +557,9 @@ impl Supervisor {
             }
         };
         self.negotiation.accepted(&heartbeat);
+        self.engine
+            .integrations
+            .accepted_offers(&body["capabilities"]);
         let sent = body["agent_instructions"]
             .as_object()
             .map_or(0, |m| m.len());
@@ -817,11 +838,25 @@ impl Supervisor {
                     idle = !got && once && !self.claims.pending();
                 },
                 Some(signal)=hints.recv()=>{
-                    let Signal::Frame(hint) = signal else {
-                        polls.dropped(Instant::now(), jitter());
-                        continue;
+                    let hints = &self.engine.integrations;
+                    let hint = match signal {
+                        Signal::Dropped => {
+                            hints.disconnected();
+                            polls.dropped(Instant::now(), jitter());
+                            continue;
+                        }
+                        Signal::KeepAlive => {
+                            hints.heard();
+                            continue;
+                        }
+                        Signal::Frame(hint) => hint,
                     };
-                    if hint.kind == "ready" { polls.ready(); }
+                    if hint.kind == "ready" {
+                        polls.ready();
+                        hints.stream_ready(&hint.data["release"]);
+                    } else {
+                        hints.heard();
+                    }
                     if hint.kind == "pushed" && let Some(bots) = hint.data["bots"].as_array() {
                         self.engine.pushed(bots);
                     }
