@@ -166,6 +166,8 @@ impl Adapter {
 
     fn acp_open(&mut self) {
         let caps = &self.turn.acp.capabilities;
+        // The pinned harness declares no remote transports. Even an agent
+        // advertising HTTP cannot add a server here. No stdio helper is run.
         let mut params = json!({"cwd":self.setting("cwd","."),"mcpServers":[]});
         if caps["sessionCapabilities"]["additionalDirectories"].is_object()
             && let Some(dir) = self.settings["company_skills"]

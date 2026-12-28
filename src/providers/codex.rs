@@ -86,6 +86,9 @@ impl Adapter {
         if !self.effort().is_empty() {
             params["config"]["model_reasoning_effort"] = json!(self.effort());
         }
+        if let crate::integrations::mcp::Launch::Codex(servers) = &self.mcp {
+            params["config"]["mcp_servers"] = servers.clone();
+        }
         if let Some(saved) = &self.thread {
             params["threadId"] = json!(saved);
             params["excludeTurns"] = json!(true);

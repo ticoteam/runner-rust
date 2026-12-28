@@ -114,6 +114,7 @@ pub struct Adapter {
     codex: codex::Session,
     acp_steers: bool,
     pi_thinking: Option<&'static str>,
+    mcp: crate::integrations::mcp::Launch,
     next: u64,
     pending: HashMap<u64, &'static str>,
     out: Vec<Effect>,
@@ -152,10 +153,27 @@ impl Adapter {
             codex: codex::Session::default(),
             acp_steers: false,
             pi_thinking: None,
+            mcp: Default::default(),
             pending: HashMap::new(),
             next: 0,
             out: Vec::new(),
         })
+    }
+
+    pub fn configure_mcp(
+        &mut self,
+        runtime: &str,
+        lease: &crate::integrations::Lease,
+        home: &std::path::Path,
+        cmd: &mut tokio::process::Command,
+    ) -> Result<()> {
+        ensure!(
+            Some(self.runtime) == self::runtime(runtime),
+            "mismatched provider"
+        );
+        self.mcp =
+            crate::integrations::mcp::Launch::prepare(runtime, &self.settings, lease, home, cmd)?;
+        Ok(())
     }
 
     pub fn thread_id(&self) -> Option<&str> {

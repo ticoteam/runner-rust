@@ -136,6 +136,9 @@ impl Adapter {
             ]
             .map(str::to_owned),
         );
+        if let crate::integrations::mcp::Launch::Claude(config) = &self.mcp {
+            args.extend(["--mcp-config".into(), config.clone()]);
+        }
         for dir in list(&self.settings["add_dirs"])
             .iter()
             .filter_map(Value::as_str)

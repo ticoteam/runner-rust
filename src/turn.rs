@@ -1,3 +1,4 @@
+mod leases;
 mod process;
 mod voice;
 use crate::{
@@ -8,7 +9,7 @@ use crate::{
     hub::{Ack, Hub, Refusal, segment},
     integrations::Integrations,
     lifecycle::{Keeper, KeptSession, Phase},
-    placement::{Pressure, Start, renew},
+    placement::{Pressure, Start},
     providers::{Adapter, Effect, choices},
     shared,
     state::{self, Store, flight},
@@ -23,7 +24,7 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    process::{Child, Command},
+    process::Command,
     sync::{Notify, watch},
     time::{Instant, sleep, sleep_until},
 };
@@ -46,7 +47,7 @@ struct Admission {
 struct Worker {
     last_attempt: String,
     claude: bool,
-    child: Child,
+    child: process::Fixture,
     _fixture: Option<tempfile::NamedTempFile>,
     output: process::Output,
     stderr: process::Stderr,
@@ -82,7 +83,7 @@ impl Worker {
         let root = paths.home.as_path();
         let folder = paths.folder.as_path();
         let runtime = settings["runtime"].as_str().context("runtime missing")?;
-        let adapter = Adapter::new(runtime, settings.clone())?;
+        let mut adapter = Adapter::new(runtime, settings.clone())?;
         let mut fixture = None;
         let mut cmd = if python_pi && runtime == "pi" {
             ensure!(
@@ -109,15 +110,15 @@ impl Worker {
             ]);
             cmd
         };
-        cmd.args(adapter.args())
-            .env_clear()
-            .envs(relay.environment());
+        cmd.env_clear().envs(relay.environment());
+        adapter.configure_mcp(runtime, relay, root, &mut cmd)?;
+        cmd.args(adapter.args());
         paths.configure(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn()?;
+        let mut child = process::Fixture::spawn(&mut cmd)?;
         let (output, stderr) = process::pipes(&mut child, runtime)?;
         Ok(Self {
             last_attempt: String::new(),
@@ -148,7 +149,7 @@ impl Worker {
     }
 
     async fn send(&mut self, frame: &Value) -> Result<()> {
-        let input = self.child.stdin.as_mut().context("closed child input")?;
+        let input = self.child.stdin().as_mut().context("closed child input")?;
         input.write_all(format!("{frame}\n").as_bytes()).await?;
         Ok(())
     }
@@ -230,7 +231,7 @@ impl Worker {
             match effect {
                 Effect::Write(frame) => self.send(&frame).await?,
                 Effect::Close => {
-                    self.child.stdin.take();
+                    self.child.stdin().take();
                 }
                 Effect::Terminate => {
                     let _ = self.child.kill().await;
@@ -379,6 +380,7 @@ pub struct Engine {
     pub integrations: Integrations,
     pub slots: crate::admission::Slots,
     pub pressure: Arc<Pressure>,
+    leases: Arc<leases::Leases>,
     goals: crate::providers::native_goals::GoalCounts,
     python_pi: bool,
     bot_workspaces: bool,
@@ -402,6 +404,7 @@ impl Engine {
             snapshot_enabled: Default::default(),
             slots,
             pressure: Arc::default(),
+            leases: Arc::new(leases::Leases::new(&config.url)?),
             goals: Default::default(),
             python_pi: config.integrations["python_pi_fixture"] == true,
             bot_workspaces: config.integrations["bot_workspaces"] == true,
@@ -436,7 +439,7 @@ impl Engine {
         // Send EOF to the whole pool together. A slow exit consumes only
         // the remaining portion of the pool's shared grace period.
         for worker in &mut children {
-            worker.child.stdin.take();
+            worker.child.stdin().take();
         }
         let until = Instant::now() + Duration::from_secs(2);
         for mut worker in children {
@@ -628,7 +631,8 @@ impl Engine {
         }
         let mut lost = control.subscribe();
         let mut supervisors = tokio::task::JoinSet::new();
-        supervisors.spawn(renew(self.hub.clone(), id.into(), control.clone(), lease));
+        self.leases
+            .supervise(&mut supervisors, id, control.clone(), lease);
         let interrupted = control.clone();
         let minutes = attempt["config"]["max_run_minutes"]
             .as_f64()

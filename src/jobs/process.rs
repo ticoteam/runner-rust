@@ -15,8 +15,6 @@ use tokio::{
 
 pub(super) struct Group {
     pub child: Child,
-    #[cfg(unix)]
-    pid: i32,
 }
 
 impl Group {
@@ -24,18 +22,21 @@ impl Group {
         command.kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command.spawn()?;
         Ok(Self {
-            #[cfg(unix)]
-            pid: child.id().expect("new child has process ID").try_into()?,
-            child,
+            child: command.spawn()?,
         })
     }
 
     #[cfg(unix)]
     fn signal(&self, signal: i32) {
-        // SAFETY: this is the private process group established at spawn.
-        unsafe { libc::kill(-self.pid, signal) };
+        // A successful wait releases the leader's numeric identity. Tokio
+        // clears id() at that boundary. Never retain the number for Drop.
+        if let Some(pid) = self.child.id().and_then(|id| i32::try_from(id).ok())
+            && pid > 1
+        {
+            // SAFETY: this is the unreaped child group established at spawn.
+            unsafe { libc::kill(-pid, signal) };
+        }
     }
 
     pub async fn halt(&mut self, grace: Duration) {
@@ -53,8 +54,7 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        // A subprocess may still hold the pipes after the leader exited, or
-        // its caller may have been cancelled during a read.
+        // Cancellation while reading may leave the child holding the pipes.
         #[cfg(unix)]
         self.signal(libc::SIGKILL);
     }

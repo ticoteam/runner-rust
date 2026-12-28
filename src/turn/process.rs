@@ -7,13 +7,14 @@ use std::{
     collections::VecDeque,
     io,
     pin::Pin,
+    process::ExitStatus,
     sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll, ready},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf},
-    process::{Child, ChildStdout},
+    process::{Child, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout},
 };
@@ -21,6 +22,125 @@ use tokio::{
 const FRAME: usize = 64 * 1024 * 1024;
 const DRAIN: Duration = Duration::from_millis(100);
 const SAMPLE: Duration = Duration::from_secs(1);
+
+// Only Worker::launch constructs commands. Keep the raw handle private so even
+// the keeper's synchronous liveness checks cannot reap ahead of group cleanup.
+pub(super) struct Fixture(Child);
+
+impl Fixture {
+    pub(super) fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        // SAFETY: setsid is async-signal-safe. The error path only reads errno.
+        // Spawn fails if we cannot isolate the child from the caller's session.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().map(Self)
+    }
+
+    pub(super) fn stdin(&mut self) -> &mut Option<ChildStdin> {
+        &mut self.0.stdin
+    }
+
+    // Stop only our private group, either on request or once the leader exits.
+    // A true result allows the caller to reap. Never store the numeric id.
+    #[cfg(target_os = "linux")]
+    fn stop_group(&self, force: bool) -> io::Result<bool> {
+        let Some(pid) = self.0.id() else {
+            return Ok(true);
+        };
+        if pid <= 1 || pid > i32::MAX as u32 {
+            return Err(io::Error::other("invalid fixture leader"));
+        }
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        loop {
+            // SAFETY: the buffer is writable and the exact positive child id
+            // comes from our handle. WNOWAIT leaves its identity reserved.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // SAFETY: successful waitid initialized the status, with pid zero
+        // when no exit is pending. No other code owns or waits on this child.
+        if !force && unsafe { info.assume_init().si_pid() } == 0 {
+            return Ok(false);
+        }
+        // SAFETY: setsid made this unreaped leader the group owner. No process
+        // from an unrelated session can join it. Never signal after wait.
+        if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        if !self.stop_group(false)? {
+            return Ok(None);
+        }
+        self.0.try_wait()
+    }
+
+    pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(target_os = "linux")]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            self.0.stdin.take();
+            // Subscribe before probing, including when the child has already
+            // exited. A notification can also be for some other worker.
+            let mut changes = signal(SignalKind::child())?;
+            while !self.stop_group(false)? {
+                if changes.recv().await.is_none() {
+                    return Err(io::Error::other("fixture exit watcher closed"));
+                }
+            }
+        }
+        self.0.wait().await
+    }
+
+    fn start_kill(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.stop_group(true).map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.0.start_kill()
+    }
+
+    pub(super) async fn kill(&mut self) -> io::Result<()> {
+        self.start_kill()?;
+        self.0.wait().await.map(|_| ())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Cancellation cannot await cleanup. Stop the group before Tokio
+        // takes over direct-child termination and reaping on handle drop.
+        let _ = self.start_kill();
+    }
+}
 
 // Interpose below Lines so its cancel-safe partial record and the idle
 // reader share the same budget. Count bytes before LF, including any CR.
@@ -185,7 +305,8 @@ impl Drop for Stderr {
     }
 }
 
-pub(super) fn pipes(child: &mut Child, runtime: &str) -> Result<(Output, Stderr)> {
+pub(super) fn pipes(fixture: &mut Fixture, runtime: &str) -> Result<(Output, Stderr)> {
+    let child = &mut fixture.0;
     let stdout = child.stdout.take().context("missing provider stdout")?;
     let stderr = child.stderr.take().context("missing provider stderr")?;
     let reader = BufReader::new(Bounded::new(stdout, FRAME));

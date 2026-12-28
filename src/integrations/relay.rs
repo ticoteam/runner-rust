@@ -141,7 +141,9 @@ impl Integrations {
                 .iter()
                 .filter_map(|entry| entry["env"].as_str().map(str::to_owned))
                 .collect();
-            let plan = super::mcp::plan(&declarations, &granted, &["http"], &url)?;
+            let transports =
+                super::mcp::transports(config["runtime"].as_str().unwrap_or("codex"), config);
+            let plan = super::mcp::plan(&declarations, &granted, transports, &url)?;
             if !plan.servers.is_empty() {
                 lease.env.insert(
                     "SYNTHETIC_MCP_SERVERS".into(),

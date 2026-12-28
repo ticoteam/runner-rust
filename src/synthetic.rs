@@ -105,6 +105,34 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                         "missing carried input"
                     );
                 }
+                #[cfg(target_os = "linux")]
+                if matches!(case, "orphan-crash" | "orphan-close") {
+                    // This fixture deliberately leaves a descendant holding the
+                    // pipes and a file lock. Only the test runner owns the group.
+                    let cwd = std::env::current_dir()?;
+                    anyhow::ensure!(
+                        cwd.parent()
+                            .is_some_and(|dir| dir.ends_with("runner-state/work"))
+                            && cwd
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|s| Uuid::parse_str(s).is_ok())
+                    );
+                    let (lock, _) = tempfile::Builder::new()
+                        .prefix("writer-")
+                        .tempfile_in(&cwd)?
+                        .keep()?;
+                    lock.try_lock()?;
+                    let mut child = std::process::Command::new(std::env::current_exe()?)
+                        .args(["__synthetic", "codex", "sleep-without-stdout"])
+                        .env_clear()
+                        .stdin(lock)
+                        .spawn()?;
+                    std::thread::spawn(move || child.wait());
+                    if case == "orphan-crash" {
+                        std::process::exit(8);
+                    }
+                }
                 if case == "stderr-crash" {
                     let mut err = std::io::stderr().lock();
                     err.write_all(&vec![b'x'; 256 * 1024])?;
