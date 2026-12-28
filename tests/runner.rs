@@ -38,6 +38,7 @@ struct Data {
     release: bool,
     paused: bool,
     serial: bool,
+    burst: bool,
     start_keys: Vec<String>,
     compute: bool,
     job_receipts: Vec<Value>,
@@ -76,6 +77,10 @@ async fn route(
                 return bad(StatusCode::UNPROCESSABLE_ENTITY, "isolated");
             }
             let mut reply = json!({"start_places":!hub.legacy});
+            if hub.burst {
+                reply["burst_lease"] =
+                    json!({"confirmed_at_ms":1,"run_seconds":1,"draining":false});
+            }
             if hub.serial {
                 reply["turns_at_once"] = json!(1);
             }
@@ -555,5 +560,53 @@ async fn waiting_for_a_place_yields_the_only_local_slot() -> Result<()> {
     let h = f.hub.lock().unwrap();
     assert_eq!(h.starts, ["ready", "blocked"]);
     assert_eq!(h.saved.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn drain_replays_an_unanswered_claim_before_exit() -> Result<()> {
+    let f = Fixture::new(vec![attempt("returned", "codex", "ok")]).await?;
+    f.hub.lock().unwrap().lose_claim = true;
+    let config = runner_rust::state::Config::open(&f.root.path().join("runner.json"))?;
+    let stop = async {
+        while f.hub.lock().unwrap().claims.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(
+        Duration::from_secs(5),
+        runner_rust::supervisor::run(config, false, stop),
+    )
+    .await??;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.claims.len(), 2);
+    assert_eq!(h.claims[0], h.claims[1]);
+    assert!(h.starts.is_empty());
+    assert_eq!(h.events["returned"][0]["payload"]["planned_drain"], true);
+    assert_eq!(h.saved["complete:returned"]["yielded"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn burst_cutoff_yields_only_a_resumable_primary_turn() -> Result<()> {
+    let mut scratch = attempt("scratch", "codex", "hang");
+    scratch["config"]["stateless"] = json!(true);
+    let f = Fixture::new(vec![attempt("ongoing", "codex", "hang"), scratch]).await?;
+    f.hub.lock().unwrap().burst = true;
+    f.run(true).await?;
+    let h = f.hub.lock().unwrap();
+    assert_eq!(h.starts.len(), 2);
+    for key in ["complete:ongoing", "complete:scratch"] {
+        assert_eq!(h.saved[key]["outcome"], "interrupted");
+    }
+    assert_eq!(h.saved["complete:ongoing"]["yielded"], true);
+    assert_eq!(h.saved["complete:ongoing"]["text"], "");
+    assert!(h.saved["complete:scratch"]["yielded"].is_null());
+    assert!(
+        h.saved["complete:scratch"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("review")
+    );
     Ok(())
 }

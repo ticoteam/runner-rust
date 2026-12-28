@@ -371,6 +371,10 @@ impl Plan {
         })
     }
 
+    pub(crate) fn resumable(&self) -> bool {
+        self.slot.is_some() && !self.side
+    }
+
     pub fn session(&self, reused: bool) -> Value {
         let kind = if self.why.is_some() {
             "new"

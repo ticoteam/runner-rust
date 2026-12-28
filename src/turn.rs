@@ -3,6 +3,7 @@ use crate::{
     admission::Permit,
     continuity,
     delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
+    drain::Gate,
     hub::{Ack, Hub, Place, Refusal, Renewal, segment},
     integrations::Integrations,
     lifecycle::{Keeper, Phase},
@@ -30,7 +31,16 @@ pub enum Control {
     Run,
     Interrupt,
     Stop(String),
+    Drain { safe: bool },
     Lost,
+}
+
+struct Admission {
+    gate: Gate,
+    places: bool,
+    routine: bool,
+    resumable: bool,
+    slot: Option<Permit>,
 }
 
 struct Worker {
@@ -311,10 +321,22 @@ impl Engine {
     }
     pub async fn run(
         &self,
+        attempt: Value,
+        control: watch::Sender<Control>,
+        wake: Arc<Notify>,
+        places: bool,
+    ) -> Result<()> {
+        self.managed(attempt, control, wake, places, Gate::default())
+            .await
+    }
+
+    pub(crate) async fn managed(
+        &self,
         mut attempt: Value,
         control: watch::Sender<Control>,
         wake: Arc<Notify>,
         places: bool,
+        gate: Gate,
     ) -> Result<()> {
         continuity::apply_source(&mut attempt)?;
         let id = segment(attempt["id"].as_str().context("missing attempt id")?)?;
@@ -348,7 +370,7 @@ impl Engine {
         let result = tokio::select! {
             biased;
             _=lost.wait_for(|v|*v==Control::Lost)=>Err(LeaseLost.into()),
-            result=self.execute(id,&attempt,control.clone(),wake,places)=>result,
+            result=self.execute(id,&attempt,control.clone(),wake,places,gate)=>result,
         };
         supervisors.shutdown().await;
         if result.as_ref().err().is_some_and(|e| {
@@ -403,24 +425,27 @@ impl Engine {
         &self,
         id: &str,
         body: &Value,
-        managed: bool,
-        routine: bool,
-        slot: &mut Option<Permit>,
+        admission: &mut Admission,
         control: &mut watch::Receiver<Control>,
     ) -> Result<bool> {
         for pass in 0..5 {
             if pass > 0 {
-                slot.take();
+                admission.slot.take();
                 tokio::select! {
                     _=control.wait_for(|v|*v!=Control::Run)=>return Ok(false),
                     _=sleep(Duration::from_secs(1 << (pass-1)))=>(),
                 }
-                *slot = self.reserve(id, control, routine, managed).await?;
-                if slot.is_none() {
+                admission.slot = self
+                    .reserve(id, control, admission.routine, admission.places)
+                    .await?;
+                if admission.slot.is_none() {
                     return Ok(false);
                 }
             }
             if *control.borrow() != Control::Run {
+                return Ok(false);
+            }
+            if !admission.gate.begin(admission.resumable) {
                 return Ok(false);
             }
             let key = if pass == 0 {
@@ -435,7 +460,10 @@ impl Engine {
             {
                 Ok(_) => return Ok(true),
                 Err(e) => match e.downcast_ref::<Refusal>().map(|r| r.code.as_str()) {
-                    Some("start_wait") => continue,
+                    Some("start_wait") => {
+                        admission.gate.refused();
+                        continue;
+                    }
                     Some("burst_draining") => return Ok(false),
                     _ => return Err(e),
                 },
@@ -445,11 +473,34 @@ impl Engine {
     }
 
     async fn unstarted(&self, id: &str, control: &watch::Receiver<Control>) -> Result<()> {
+        if matches!(*control.borrow(), Control::Drain { .. }) {
+            return self.hand_back(id).await;
+        }
         let mut body = json!({"outcome":"interrupted","text":"","last_seq":0});
         if let Control::Stop(reason) = &*control.borrow() {
             body["error"] = json!(reason);
         }
         state::write(&self.store.pending(id)?, &body)?;
+        self.complete(id, &body).await
+    }
+
+    pub(crate) async fn hand_back(&self, id: &str) -> Result<()> {
+        if self.store.done(id)?.exists() {
+            return Ok(());
+        }
+        let pending = self.store.pending(id)?;
+        let body = json!({"outcome":"interrupted","text":"","yielded":true});
+        state::write(&pending, &body)?;
+        let stream = self.delivery.start(&self.store.0, id, self.publisher())?;
+        stream
+            .append(
+                "status",
+                json!({"yielded":"Returning unstarted claim during drain","planned_drain":true}),
+            )
+            .await?;
+        let mut body = body;
+        body["last_seq"] = json!(stream.finish().await?);
+        state::write(&pending, &body)?;
         self.complete(id, &body).await
     }
 
@@ -460,10 +511,11 @@ impl Engine {
         signal: watch::Sender<Control>,
         wake: Arc<Notify>,
         places: bool,
+        gate: Gate,
     ) -> Result<()> {
         let mut control = signal.subscribe();
         let routine = !attempt["routine"].is_null();
-        let mut slot = self
+        let slot = self
             .reserve(
                 id,
                 &mut control,
@@ -474,6 +526,13 @@ impl Engine {
         if slot.is_none() {
             return self.unstarted(id, &control).await;
         }
+        let mut admission = Admission {
+            places,
+            gate,
+            routine,
+            slot,
+            resumable: false,
+        };
         let publisher = self.publisher();
         let stream = self.delivery.start(&self.store.0, id, move |upload| {
             let value = publisher(upload);
@@ -522,9 +581,7 @@ impl Engine {
                             .start(
                                 id,
                                 &json!({"thread_id":attempt["continue_thread"]}),
-                                places,
-                                routine,
-                                &mut slot,
+                                &mut admission,
                                 &mut control,
                             )
                             .await?
@@ -536,6 +593,11 @@ impl Engine {
                     }
                     Err(err) => return Err(err),
                 };
+            admission.resumable = plan.resumable();
+            if !first && !admission.gate.begin(admission.resumable) {
+                report.outcome = "interrupted";
+                break;
+            }
             let keep = plan.keep && relay.environment().is_empty();
             let key = plan.key.clone();
             if let Ok(Some(dir)) =
@@ -563,7 +625,7 @@ impl Engine {
             if first {
                 let started = json!({"thread_id":worker.adapter.thread_id()});
                 if !self
-                    .start(id, &started, places, routine, &mut slot, &mut control)
+                    .start(id, &started, &mut admission, &mut control)
                     .await?
                 {
                     stream.abort().await;
@@ -634,6 +696,25 @@ impl Engine {
             first = false;
         }
         let mut body = report.completion(session);
+        let stopped = control.borrow().clone();
+        if let Control::Drain { safe } = stopped
+            && body["outcome"] == "interrupted"
+        {
+            if safe {
+                stream
+                    .append("status", json!({"yielded":"Drain deadline reached"}))
+                    .await?;
+                body["yielded"] = json!(true);
+                body["text"] = json!("");
+            } else {
+                body["error"] = json!(
+                    "Interrupted during drain. This session requires review before continuing."
+                );
+                stream
+                    .append("diagnostic", json!({"text":body["error"]}))
+                    .await?;
+            }
+        }
         if let Some(source) = source_continuation {
             body["source_continuation"] = source;
         }

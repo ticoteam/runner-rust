@@ -1,6 +1,7 @@
 //! One owner for claiming, admission and draining. Workers own their leases.
 use crate::{
     delivery::notices::{self, Notice, Notices},
+    drain::{Clock, Gate, Wake},
     hub::{Claim, Heartbeat, Hub, Listing, Refusal, segment},
     jobs::{Jobs, Probes, SideJobs, assignment_key},
     lifecycle::{Follower, Update},
@@ -55,6 +56,7 @@ async fn listen(hub: Hub, send: mpsc::Sender<Notice>) {
 }
 
 struct Active {
+    gate: Gate,
     bot: String,
     wake: Arc<Notify>,
     control: watch::Sender<Control>,
@@ -71,7 +73,7 @@ struct Supervisor {
     background: JoinSet<(String, Result<()>)>,
     update: Follower,
     desired: String,
-    deferred: Option<Instant>,
+    clock: Clock,
     start: Instant,
     limit: usize,
     places: bool,
@@ -207,10 +209,14 @@ impl Supervisor {
             .min(256);
         self.engine.slots.set(self.limit);
         self.places = heartbeat.start_places == Some(true);
-        self.closing |= heartbeat.restart == Some(true)
-            || heartbeat
-                .burst_lease
-                .is_some_and(|b| b.draining || b.run_seconds == 0);
+        if heartbeat.restart == Some(true) {
+            self.clock.update(Instant::now());
+            self.closing = true;
+        }
+        if let Some(grant) = heartbeat.burst_lease {
+            self.clock.confirm(started, grant);
+            self.closing |= self.clock.burst_closed(Instant::now());
+        }
         if let Some(list) = heartbeat.compute_jobs {
             self.jobs.reconcile(&json!(list))?;
             for row in list {
@@ -298,8 +304,12 @@ impl Supervisor {
             .take()
             .filter(|(_, _, t)| t.elapsed() < Duration::from_secs(60));
         let repeated = replay.is_some();
+        if !repeated && (self.closing || self.clock.closed(Instant::now())) {
+            return Ok(false);
+        }
         let (key, body, at) =
             replay.unwrap_or_else(|| (Uuid::new_v4().to_string(), body, Instant::now()));
+        let sent = Instant::now();
         let answer: Claim = match self.engine.hub.post("jobs/claim", &body, &key).await {
             Ok(v) => serde_json::from_value(v)?,
             Err(e) => {
@@ -321,7 +331,8 @@ impl Supervisor {
             }
         };
         if let Some(burst) = answer.burst_lease {
-            self.closing |= burst.draining || burst.run_seconds == 0;
+            self.clock.confirm(sent, burst);
+            self.closing |= self.clock.burst_closed(Instant::now());
         }
         let Some(map) = answer.attempt else {
             return Ok(false);
@@ -333,22 +344,17 @@ impl Supervisor {
         let bot = segment(attempt["bot"].as_str().context("missing bot")?)?.to_owned();
         let id = segment(attempt["id"].as_str().context("missing attempt")?)?;
         let lane = format!("{}|{}", bot, attempt["lane"].as_str().unwrap_or("main"));
-        if self.closing || self.active.contains_key(&lane) {
-            self.engine
-                .hub
-                .post(
-                    &format!("attempts/{id}/complete"),
-                    &json!({"outcome":"interrupted","last_seq":0,"text":""}),
-                    &format!("complete:{id}"),
-                )
-                .await?;
+        if self.closing || self.clock.closed(Instant::now()) || self.active.contains_key(&lane) {
+            self.engine.hand_back(id).await?;
             return Ok(false);
         }
+        let gate = Gate::default();
         let (control, _) = watch::channel(Control::Run);
         let wake = Arc::new(Notify::new());
         self.active.insert(
             lane.clone(),
             Active {
+                gate: gate.clone(),
                 bot,
                 control: control.clone(),
                 wake: wake.clone(),
@@ -356,8 +362,12 @@ impl Supervisor {
         );
         let engine = self.engine.clone();
         let places = self.places;
-        self.turns
-            .spawn(async move { (lane, engine.run(attempt, control, wake, places).await) });
+        self.turns.spawn(async move {
+            (
+                lane,
+                engine.managed(attempt, control, wake, places, gate).await,
+            )
+        });
         Ok(true)
     }
 
@@ -373,6 +383,24 @@ impl Supervisor {
         let mut idle = false;
         let mut failure = None;
         loop {
+            let now = Instant::now();
+            self.closing |= self.clock.burst_closed(now);
+            let mut deadline: Option<Instant> = None;
+            for active in self.active.values() {
+                match active.gate.poll(&self.clock, now) {
+                    Wake::Idle => (),
+                    Wake::At(at) => deadline = Some(deadline.map_or(at, |t| t.min(at))),
+                    Wake::Return { safe } => {
+                        active.control.send_if_modified(|v| {
+                            if *v != Control::Run {
+                                return false;
+                            }
+                            *v = Control::Drain { safe };
+                            true
+                        });
+                    }
+                }
+            }
             let busy = !self.active.is_empty() || !self.assigned.is_empty();
             if self.closing && !busy && self.pending.is_none() {
                 break;
@@ -380,15 +408,7 @@ impl Supervisor {
             if once && (idle || self.limit == 0) && !busy && self.pending.is_none() {
                 break;
             }
-            if self
-                .deferred
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(120))
-                && busy
-            {
-                self.update.defer(self.update.observe());
-                self.deferred = None;
-            }
-            let allow = self.update.allow_claim(busy);
+            let allow = !self.closing && self.update.allow_claim(busy || self.pending.is_some());
             if self.update.state == Update::Updating {
                 let result = self
                     .engine
@@ -397,25 +417,21 @@ impl Supervisor {
                     .await;
                 let accepted = result.is_ok_and(|v| v["accepted"] == true);
                 self.update.finished(accepted);
+                self.clock.cancel_update();
                 if accepted {
                     self.closing = true;
                     continue;
                 }
             }
             let capacity = self.active.len() < self.limit * if self.places { 2 } else { 1 };
-            let ask = allow && ((!self.closing && capacity && !idle) || self.pending.is_some());
+            let ask = (allow && capacity && !idle) || self.pending.is_some();
             tokio::select! {
                 biased;
+                _=async{if let Some(at)=deadline {sleep_until(at).await}},if deadline.is_some()=>(),
                 _=&mut shutdown,if !self.closing=>{
                     self.closing=true;
                     self.jobs.close(true);
-                    for active in self.active.values(){
-                        active.control.send_if_modified(|v| {
-                            if *v != Control::Run { return false; }
-                            *v = Control::Interrupt;
-                            true
-                        });
-                    }
+                    self.clock.stop(Instant::now());
                     for id in &self.assigned{self.jobs.stop(id);}
                 },
                 Some(done)=self.turns.join_next()=>{
@@ -461,7 +477,7 @@ impl Supervisor {
                     if let Some(release)=hint.data["release"].as_str().filter(|s|!s.is_empty() && *s!="dev" && *s!=self.desired){
                         self.desired=release.into();
                         self.update.decide(self.update.observe(),true);
-                        self.deferred=Some(Instant::now());
+                        self.clock.update(Instant::now());
                     }
                     for active in self.active.values(){if hint.wakes_turn(&active.bot){active.wake.notify_one();}}
                 },
@@ -494,7 +510,7 @@ pub async fn run(config: Config, once: bool, shutdown: impl Future<Output = ()>)
         background: JoinSet::new(),
         update: Follower::default(),
         desired: String::new(),
-        deferred: None,
+        clock: Clock::default(),
         start: Instant::now(),
         places: false,
         lanes: true,
