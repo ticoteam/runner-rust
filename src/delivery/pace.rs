@@ -1,5 +1,7 @@
 use super::{LIMIT, Row};
+use serde::Serialize;
 use std::collections::VecDeque;
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -97,15 +99,16 @@ impl Clock {
         if self.meter.fixed {
             return paced;
         }
-        if q.len() >= LIMIT
-            || q.iter().any(|p| {
-                !matches!(p.row.kind.as_str(), "delta" | "tokens")
-                    || (!shown && p.row.visible())
-                    || (p.row.kind == "delta" && p.row.payload["voice_turn"].is_string())
-            })
-            || q.iter().map(|p| p.bytes).sum::<usize>() >= 65536
-        {
+        if q.len() >= LIMIT {
             return now;
+        }
+        // This runs for every arriving row, so one pass has to be enough.
+        let mut bytes = 0;
+        for event in q {
+            bytes += event.bytes;
+            if bytes >= 65536 || event.urgent(shown) {
+                return now;
+            }
         }
         paced.min(q[0].written + Duration::from_secs(1))
     }
@@ -119,13 +122,45 @@ pub(super) struct Pending {
 
 impl Pending {
     pub fn new(row: Row, written: Instant) -> Self {
-        let bytes = serde_json::to_vec(&row.payload).unwrap().len();
+        let bytes = encoded(&row.payload);
         Self {
             row,
             written,
             bytes,
         }
     }
+
+    /// Only text after the first visible row and token counts may wait.
+    fn urgent(&self, shown: bool) -> bool {
+        match self.row.kind.as_str() {
+            "delta" => !shown || self.row.payload["voice_turn"].is_string(),
+            "tokens" => false,
+            _ => true,
+        }
+    }
+
+    /// Encoded length of the whole row, without encoding its payload again.
+    pub fn size(&self) -> usize {
+        let digits = self.row.seq.checked_ilog10().unwrap_or_default() as usize + 1;
+        r#"{"seq":,"kind":,"payload":}"#.len() + digits + encoded(&self.row.kind) + self.bytes
+    }
+}
+
+/// Count encoded bytes without building the encoding.
+fn encoded(value: &(impl Serialize + ?Sized)) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).unwrap();
+    count.0
 }
 
 #[cfg(test)]
@@ -149,6 +184,21 @@ mod tests {
         assert!(clock.due(&queue, true, now) > now);
         queue[0].row.payload["voice_turn"] = json!("question");
         assert_eq!(clock.due(&queue, true, now), now);
+    }
+
+    #[test]
+    fn row_size_matches_its_encoding() {
+        for seq in [0, 1, 9, 10, 99, 100, u64::MAX] {
+            for payload in [json!(null), json!({"text":"猫 \"x\"\n","n":1.5})] {
+                let row = Row {
+                    seq,
+                    kind: "a\"b".into(),
+                    payload,
+                };
+                let len = serde_json::to_vec(&row).unwrap().len();
+                assert_eq!(Pending::new(row, Instant::now()).size(), len);
+            }
+        }
     }
 
     #[test]

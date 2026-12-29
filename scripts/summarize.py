@@ -91,7 +91,7 @@ def report():
         "",
         "One cold pass and one restored pass per ubuntu-24.04 x64 job. "
         "Compiler preinstalled. Toolchain installation skipped. "
-        "Cargo default dev and release flags, release debuginfo stripped.",
+        "Dev and release profiles from the manifest, release debuginfo stripped.",
         "",
         "Pair | Cold | Warm | Cores | RAM KiB | Compiler | Image | Tests passed / ignored by pass",
         "---|---|---|---:|---:|---|---|---",

@@ -2,6 +2,7 @@
 use super::storage::inside;
 use anyhow::{Result, bail, ensure};
 use std::{
+    io,
     path::Path,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -13,7 +14,9 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) struct Group {
+/// Owns a child and its private process group. Dropping it, also on
+/// cancellation, stops every member while the leader is still unreaped.
+pub(crate) struct Group {
     pub child: Child,
 }
 
@@ -45,10 +48,15 @@ impl Group {
         #[cfg(not(unix))]
         let _ = self.child.start_kill();
         if timeout(grace, self.child.wait()).await.is_err() {
-            #[cfg(unix)]
-            self.signal(libc::SIGKILL);
-            let _ = self.child.kill().await;
+            let _ = self.kill().await;
         }
+    }
+
+    /// Stop the whole group at once and reap its leader.
+    pub async fn kill(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.signal(libc::SIGKILL);
+        self.child.kill().await
     }
 }
 
@@ -283,4 +291,31 @@ pub(super) async fn git_with_index(
     let (status, text) = tracked_git(work, args, index).await?;
     ensure!(status.success(), "Git {} failed", args[0]);
     Ok(text)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_or_dropping_a_group_ends_its_descendants() -> Result<()> {
+        for dropped in [true, false] {
+            let mut cmd = bare("sh", &std::env::temp_dir());
+            cmd.args(["-c", "sleep 60 & echo ready; wait"]);
+            let mut group = Group::spawn(cmd)?;
+            let mut pipe = group.child.stdout.take().unwrap();
+            let mut ready = [0; 6];
+            pipe.read_exact(&mut ready).await?;
+            if dropped {
+                drop(group);
+            } else {
+                group.kill().await?;
+            }
+            // Every member inherited the pipe, so its end proves they are gone.
+            let mut rest = Vec::new();
+            timeout(Duration::from_secs(10), pipe.read_to_end(&mut rest)).await??;
+            assert!(rest.is_empty());
+        }
+        Ok(())
+    }
 }

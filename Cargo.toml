@@ -33,6 +33,15 @@ uuid = { version = "1", features = ["v4", "serde"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = "0.29.0"
 
+# Keep file and line numbers in backtraces. Dropping all test debug data cut
+# the measured cache archive by two thirds. See docs/test_profile.md. For a
+# debugger session, set CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = "debuginfo"
 

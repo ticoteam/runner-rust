@@ -29,9 +29,11 @@ const QUEUE: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Row {
-    pub seq: u64,
+    // Keep the field order of the old serde_json::Value upload. Recovery
+    // may reuse an idempotency key issued by a previous executable.
     pub kind: String,
     pub payload: Value,
+    pub seq: u64,
 }
 
 impl Row {
@@ -290,6 +292,16 @@ impl Stream {
         rx.await.map_err(|_| self.closed())
     }
 
+    /// End appends and release the uploader from pacing. The final sequence
+    /// is then fixed, so a caller can save it while the last rows are sent.
+    pub async fn close(mut self) -> Draining {
+        let writer = self.writer.take().unwrap();
+        // An append whose caller was cancelled still holds this lock.
+        let last = writer.lock().await.last;
+        drop(writer);
+        Draining { stream: self, last }
+    }
+
     pub async fn finish(mut self) -> Result<u64> {
         self.writer.take();
         (&mut self.worker).await?
@@ -300,6 +312,27 @@ impl Stream {
         let _ = self.stop.take().unwrap().send(());
         self.writer.take();
         let _ = (&mut self.worker).await;
+    }
+}
+
+/// A stream that accepts no more rows. Dropping it stops the upload and
+/// leaves unacknowledged rows for recovery, like an open stream.
+#[must_use = "dropping this stops the upload"]
+pub struct Draining {
+    stream: Stream,
+    last: u64,
+}
+
+impl Draining {
+    pub fn last_seq(&self) -> u64 {
+        self.last
+    }
+
+    /// Wait until the hub has acknowledged every row.
+    pub async fn finish(self) -> Result<()> {
+        let ack = self.stream.finish().await?;
+        ensure!(ack == self.last, "upload ended before the last event");
+        Ok(())
     }
 }
 
@@ -346,7 +379,10 @@ impl Pump {
         let mut done = false;
         let mut cap = LIMIT;
         loop {
-            if queue.is_empty() {
+            if queue.is_empty() && (done || barrier.is_some()) {
+                // Acknowledgments are written without a sync. Make the last
+                // one durable before a caller settles anything on it.
+                self.journal.sync().await?;
                 if let Some(tx) = barrier.take() {
                     let _ = tx.send(ack);
                 }
@@ -405,7 +441,7 @@ impl Pump {
             let range = match flight {
                 Some(range) => range,
                 None => {
-                    let last = fitting(&queue, cap, snapshot)?;
+                    let last = fitting(&queue, cap, snapshot);
                     let range = Flight {
                         last,
                         legacy: false,
@@ -501,7 +537,7 @@ impl Pump {
                         seq > ack && seq <= range.last,
                         "acknowledgment outside sent range"
                     );
-                    self.journal.mark(Entry::Ack(seq)).await?;
+                    self.journal.acknowledge(seq).await?;
                     while queue.front().is_some_and(|p| p.row.seq <= seq) {
                         shown |= queue.pop_front().unwrap().row.visible();
                     }
@@ -514,18 +550,18 @@ impl Pump {
     }
 }
 
-fn fitting(queue: &VecDeque<Pending>, cap: usize, snapshot: u64) -> Result<u64> {
+fn fitting(queue: &VecDeque<Pending>, cap: usize, snapshot: u64) -> u64 {
     let mut size = br#"{"events":[]}"#.len();
     let mut last = queue[0].row.seq;
     for (i, event) in queue.iter().take(cap).enumerate() {
         if event.row.seq > snapshot {
             break;
         }
-        size += serde_json::to_vec(&event.row)?.len() + usize::from(i != 0);
+        size += event.size() + usize::from(i != 0);
         if size > BODY_BYTES && i > 0 {
             break;
         }
         last = event.row.seq;
     }
-    Ok(last)
+    last
 }

@@ -8,6 +8,7 @@ mod side_compat;
 mod storage;
 mod worktrees;
 
+pub(crate) use process::Group;
 pub use repositories::{address, folder, github_origin};
 pub use side::{SideJobs, backoff};
 pub use side_compat::{PendingClose, SideState};
@@ -16,7 +17,7 @@ pub use worktrees::safe_path;
 pub(crate) use worktrees::{Checkout, Checkouts, Relocation, SessionSweep};
 
 use anyhow::{Result, bail, ensure};
-use process::{Group, Tail, drain, log};
+use process::{Tail, drain, log};
 use resources::{Reservation, Resources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

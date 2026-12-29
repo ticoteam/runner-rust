@@ -1,8 +1,9 @@
 //! The experiment accepts only loopback HTTP and a fixed synthetic identity.
 //! Never consult ambient auth, proxy, DNS, cookies or redirect destinations.
+use crate::delivery::Row;
 use anyhow::{Result, ensure};
 use reqwest::{Client, Response, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
 use uuid::Uuid;
@@ -173,6 +174,19 @@ impl Hub {
         };
         self.send(path, Some((body, &identity))).await
     }
+    /// Encode a batch straight from its rows. This is the busiest request, so
+    /// avoid copying every payload into an intermediate JSON tree.
+    pub(crate) async fn publish(&self, attempt: &str, events: &[Row], key: &str) -> Result<Ack> {
+        let path = format!("attempts/{}/events", segment(attempt)?);
+        let request = self
+            .client
+            .post(self.endpoint(&path)?)
+            .bearer_auth("synthetic-runner")
+            .header("Accept", "application/json")
+            .header("Idempotency-Key", key)
+            .json(&Batch { events });
+        Self::bounded_response(request, Duration::from_secs(10)).await
+    }
     async fn send(&self, path: &str, post: Option<(&Value, &str)>) -> Result<Value> {
         Self::response(self.request(path, post)?).await
     }
@@ -204,10 +218,10 @@ impl Hub {
         Ok(())
     }
 
-    async fn bounded_response(
+    async fn bounded_response<T: DeserializeOwned>(
         request: reqwest::RequestBuilder,
         timeout: Duration,
-    ) -> Result<Value> {
+    ) -> Result<T> {
         let req = request.timeout(timeout);
         let Ok(mut response) = req.send().await else {
             return Err(Refusal::parse(0, json!({})).into());
@@ -225,11 +239,11 @@ impl Hub {
             );
             bytes.extend_from_slice(&chunk);
         }
-        let body = serde_json::from_slice(&bytes);
         if !status.is_success() {
-            return Err(Refusal::parse(status.as_u16(), body.unwrap_or(Value::Null)).into());
+            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return Err(Refusal::parse(status.as_u16(), body).into());
         }
-        Ok(body?)
+        Ok(serde_json::from_slice(&bytes)?)
     }
 }
 
@@ -299,9 +313,36 @@ pub struct Signal {
     pub call_id: Option<String>,
 }
 
+#[derive(Serialize)]
+struct Batch<'a> {
+    events: &'a [Row],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_preserves_the_previous_event_request_bytes() -> Result<()> {
+        let rows = [
+            Row {
+                seq: 19,
+                kind: "delta".into(),
+                payload: json!({"text":"hello\n猫"}),
+            },
+            Row {
+                seq: 20,
+                kind: "tool".into(),
+                payload: json!({"status":"ended","id":"call"}),
+            },
+        ];
+        let previous = json!({"events": rows});
+        assert_eq!(
+            serde_json::to_vec(&Batch { events: &rows })?,
+            serde_json::to_vec(&previous)?
+        );
+        Ok(())
+    }
     #[test]
     fn local_only() {
         for url in [

@@ -1,6 +1,7 @@
 //! The updater observes active turns through runner.sqlite. The journal owns
 //! event durability. An ownership table separates local rows from imported data.
 use crate::{
+    delivery::journal,
     hub::segment,
     state::{self, Store},
 };
@@ -36,6 +37,85 @@ pub(crate) fn checked_path(root: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS attempts (
+        id TEXT PRIMARY KEY, payload TEXT NOT NULL, phase TEXT NOT NULL,
+        completion TEXT, ack INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1)
+        WHERE phase NOT IN ('synced','historical');
+    CREATE TABLE IF NOT EXISTS events (
+        attempt_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+        payload TEXT NOT NULL, PRIMARY KEY(attempt_id,seq)
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+        bot TEXT NOT NULL, conversation TEXT NOT NULL, runtime TEXT NOT NULL,
+        thread TEXT NOT NULL, PRIMARY KEY(bot,conversation,runtime)
+    );
+    CREATE TABLE IF NOT EXISTS inputs (
+        attempt_id TEXT NOT NULL, message_id TEXT NOT NULL, phase TEXT NOT NULL,
+        PRIMARY KEY(attempt_id,message_id)
+    );
+    CREATE TABLE IF NOT EXISTS session_epochs (
+        bot TEXT NOT NULL, conversation_id TEXT NOT NULL, session TEXT NOT NULL,
+        epoch INTEGER NOT NULL, PRIMARY KEY(bot,conversation_id,session)
+    );
+    CREATE TABLE IF NOT EXISTS session_cursors (thread TEXT PRIMARY KEY, message TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS session_repo_rules (thread TEXT PRIMARY KEY, digest TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS import_cursors (source TEXT PRIMARY KEY,cursor TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS imports (
+        source TEXT NOT NULL,external_id TEXT NOT NULL,phase TEXT NOT NULL,meeting_id TEXT,
+        PRIMARY KEY(source,external_id)
+    );
+    CREATE TABLE IF NOT EXISTS left_out_reported (
+        bot TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(bot,path)
+    );
+    CREATE TABLE IF NOT EXISTS close_transcript_pending (
+        resource_type TEXT NOT NULL, external_id TEXT NOT NULL,
+        created TEXT NOT NULL, last_checked TEXT NOT NULL, PRIMARY KEY(resource_type,external_id)
+    );
+    CREATE TABLE IF NOT EXISTS journal_owners (id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS journal_inputs (
+        attempt_id TEXT NOT NULL, message_id TEXT NOT NULL, phase TEXT NOT NULL,
+        PRIMARY KEY(attempt_id,message_id)
+    );
+    CREATE TABLE IF NOT EXISTS synced_journals (id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS pruned_journals (id TEXT PRIMARY KEY);
+";
+
+/// Every object that SCHEMA creates.
+const OBJECTS: [&str; 16] = [
+    "attempts",
+    "attempts_unfinished",
+    "events",
+    "sessions",
+    "inputs",
+    "session_epochs",
+    "session_cursors",
+    "session_repo_rules",
+    "import_cursors",
+    "imports",
+    "left_out_reported",
+    "close_transcript_pending",
+    "journal_owners",
+    "journal_inputs",
+    "synced_journals",
+    "pruned_journals",
+];
+
+/// Creation commits everything at once, so a reader finds the whole schema or
+/// none of it. Look on every open, because the file can be replaced or come
+/// from another writer of the shared format.
+fn initialized(db: &Connection) -> Result<bool> {
+    let mut query = db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table','index')")?;
+    let mut rows = query.query([])?;
+    let mut found = 0;
+    while let Some(row) = rows.next()? {
+        found += usize::from(OBJECTS.contains(&row.get_ref(0)?.as_str()?));
+    }
+    Ok(found == OBJECTS.len())
+}
+
 pub(crate) fn open(root: &Path) -> Result<Connection> {
     let path = checked_path(root)?;
     #[cfg(unix)]
@@ -54,54 +134,12 @@ pub(crate) fn open(root: &Path) -> Result<Connection> {
     // closes and removes its WAL sidecars. Leave existing journal modes intact.
     #[cfg(not(target_os = "macos"))]
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
-    db.execute_batch("
-        PRAGMA trusted_schema=OFF;
-        PRAGMA synchronous=FULL;
-        BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS attempts (
-            id TEXT PRIMARY KEY, payload TEXT NOT NULL, phase TEXT NOT NULL,
-            completion TEXT, ack INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1)
-            WHERE phase NOT IN ('synced','historical');
-        CREATE TABLE IF NOT EXISTS events (
-            attempt_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
-            payload TEXT NOT NULL, PRIMARY KEY(attempt_id,seq)
-        );
-        CREATE TABLE IF NOT EXISTS sessions (
-            bot TEXT NOT NULL, conversation TEXT NOT NULL, runtime TEXT NOT NULL,
-            thread TEXT NOT NULL, PRIMARY KEY(bot,conversation,runtime)
-        );
-        CREATE TABLE IF NOT EXISTS inputs (
-            attempt_id TEXT NOT NULL, message_id TEXT NOT NULL, phase TEXT NOT NULL,
-            PRIMARY KEY(attempt_id,message_id)
-        );
-        CREATE TABLE IF NOT EXISTS session_epochs (
-            bot TEXT NOT NULL, conversation_id TEXT NOT NULL, session TEXT NOT NULL,
-            epoch INTEGER NOT NULL, PRIMARY KEY(bot,conversation_id,session)
-        );
-        CREATE TABLE IF NOT EXISTS session_cursors (thread TEXT PRIMARY KEY, message TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS session_repo_rules (thread TEXT PRIMARY KEY, digest TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS import_cursors (source TEXT PRIMARY KEY,cursor TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS imports (
-            source TEXT NOT NULL,external_id TEXT NOT NULL,phase TEXT NOT NULL,meeting_id TEXT,
-            PRIMARY KEY(source,external_id)
-        );
-        CREATE TABLE IF NOT EXISTS left_out_reported (
-            bot TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(bot,path)
-        );
-        CREATE TABLE IF NOT EXISTS close_transcript_pending (
-            resource_type TEXT NOT NULL, external_id TEXT NOT NULL,
-            created TEXT NOT NULL, last_checked TEXT NOT NULL, PRIMARY KEY(resource_type,external_id)
-        );
-        CREATE TABLE IF NOT EXISTS journal_owners (id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS journal_inputs (
-            attempt_id TEXT NOT NULL, message_id TEXT NOT NULL, phase TEXT NOT NULL,
-            PRIMARY KEY(attempt_id,message_id)
-        );
-        CREATE TABLE IF NOT EXISTS synced_journals (id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS pruned_journals (id TEXT PRIMARY KEY);
-        COMMIT;")?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    if !initialized(&db)? {
+        // Another opener may have created it since. This waits for that
+        // transaction, and every statement accepts its result.
+        db.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} COMMIT;"))?;
+    }
     Ok(db)
 }
 
@@ -235,7 +273,13 @@ fn settle(store: &Store, id: &str) -> Result<()> {
         "synced"
     };
     let body: Value = state::read(&store.done(id)?)?;
-    let ack = body["last_seq"].as_i64().unwrap_or_default();
+    // A synced attempt was drained through its last sequence. One without a
+    // lease can stop before that, and only its journal knows how far it got.
+    let ack = if lost || refused {
+        i64::try_from(journal::acknowledged(&store.0, id)?)?
+    } else {
+        body["last_seq"].as_i64().unwrap_or_default()
+    };
     let mut db = open(&store.0)?;
     let tx = db.transaction()?;
     let owned = tx.execute("DELETE FROM journal_owners WHERE id=?1", [id])? == 1;
@@ -284,7 +328,11 @@ pub(crate) fn restore(store: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use crate::delivery::{
+        Row,
+        journal::{Entry, Flight},
+    };
+    use std::{collections::HashSet, time::Instant};
 
     fn count(store: &Store) -> Result<i64> {
         Ok(open(&store.0)?.query_row(
@@ -325,6 +373,130 @@ mod tests {
                 json!({"turns":turns,"claim_and_start_ms":start_ms,
                 "completion_ms":end_ms,"verified":true})
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_initialized_database_opens_without_the_write_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = open(temp.path())?;
+        let created = first
+            .prepare("SELECT name FROM sqlite_schema WHERE sql IS NOT NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        assert_eq!(created, HashSet::from(OBJECTS.map(String::from)));
+        let changes = || first.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0));
+        let before = changes()?;
+        let peer = Connection::open(temp.path().join("runner.sqlite"))?;
+        peer.execute_batch("BEGIN IMMEDIATE")?;
+        // The writer never yields, so needing its lock would be an error.
+        let second = open(temp.path())?;
+        let rows: i64 = second.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))?;
+        assert_eq!(rows, 0);
+        peer.execute_batch("ROLLBACK")?;
+        assert_eq!(changes()?, before);
+
+        // A file from an older or different writer is completed in place.
+        second.execute(
+            "INSERT INTO attempts(id,payload,phase) VALUES('kept','{}','synced')",
+            [],
+        )?;
+        for missing in ["TABLE pruned_journals", "INDEX attempts_unfinished"] {
+            second.execute_batch(&format!("DROP {missing}"))?;
+            assert!(!initialized(&second)?, "{missing}");
+            assert!(initialized(&open(temp.path())?)?, "{missing}");
+        }
+        let kept: String = second.query_row("SELECT id FROM attempts", [], |r| r.get(0))?;
+        assert_eq!(kept, "kept");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_openers_agree_on_one_schema() -> Result<()> {
+        for _ in 0..10 {
+            let temp = tempfile::tempdir()?;
+            // Settle the journal mode first. SQLite does not wait for the busy
+            // timeout when several connections convert the same new file.
+            let empty = Connection::open(temp.path().join("runner.sqlite"))?;
+            #[cfg(not(target_os = "macos"))]
+            empty.execute_batch("PRAGMA journal_mode=WAL;")?;
+            assert!(!initialized(&empty)?);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                let openers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            initialized(&open(temp.path())?)
+                        })
+                    })
+                    .collect();
+                for opener in openers {
+                    assert!(opener.join().unwrap()?);
+                }
+                anyhow::Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_historical_attempt_keeps_only_the_acknowledged_cursor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store(temp.path().to_owned());
+        for name in ["pending", "done", "delivery"] {
+            fs::create_dir(store.0.join(name))?;
+        }
+        let row = |seq| Row {
+            seq,
+            kind: "delta".into(),
+            payload: json!({"text":"x"}),
+        };
+        let sending = |last| {
+            Entry::Sending(Flight {
+                last,
+                legacy: false,
+            })
+        };
+        // The last range was sent, but its answer was a lost lease.
+        let mut log = String::new();
+        for entry in [
+            Entry::Append((1..=5).map(row).collect()),
+            sending(2),
+            Entry::Ack(2),
+            sending(5),
+            Entry::Retired,
+        ] {
+            log += &serde_json::to_string(&entry)?;
+            log.push('\n');
+        }
+        // A publisher stopped while writing its next record.
+        log += r#"{"Append":["#;
+        for (id, fence, log, expected) in [
+            ("lost", "lost", Some(&log), 2),
+            ("refused", "refused", Some(&log), 2),
+            ("unstarted", "lost", None, 0),
+        ] {
+            claim(&store, id, &json!({}))?;
+            let path = store.0.join(format!("delivery/{id}.jsonl"));
+            if let Some(log) = log {
+                fs::write(&path, log)?;
+            }
+            fs::write(store.0.join(format!("delivery/{id}.{fence}")), "")?;
+            state::write(
+                &store.pending(id)?,
+                &json!({"outcome":"completed","last_seq":5}),
+            )?;
+            finish(&store, id)?;
+            let saved: (String, i64) = open(&store.0)?.query_row(
+                "SELECT phase,ack FROM attempts WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(saved, ("historical".into(), expected), "{id}");
+            // Settlement reads the evidence without repairing or creating it.
+            assert_eq!(fs::read_to_string(path).ok().as_ref(), log, "{id}");
         }
         Ok(())
     }

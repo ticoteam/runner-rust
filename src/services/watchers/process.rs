@@ -1,6 +1,7 @@
 //! Fixed cases run in a fresh copy of the development executable. No command
 //! from a manifest is ever used as an executable, argument or file path.
 use super::{Hub, OUTPUT_LIMIT, Run, WatchSpec, cursor, hash, items, stamp};
+use crate::jobs::Group;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -128,16 +129,14 @@ async fn execute(
         .env("HUB_EMPLOYEE", bot)
         .stdin(Stdio::null())
         .stdout(capture.try_clone()?)
-        .stderr(capture.try_clone()?)
-        .kill_on_drop(true);
+        .stderr(capture.try_clone()?);
     if allowed {
         command.env("WATCHER_KEY", GRANT);
     }
-    #[cfg(unix)]
-    command.process_group(0);
     let started = stamp();
-    let mut child = command.spawn()?;
-    let (exit, timed_out) = match timeout(Duration::from_secs(spec.timeout), child.wait()).await {
+    let mut group = Group::spawn(command)?;
+    let finished = timeout(Duration::from_secs(spec.timeout), group.child.wait()).await;
+    let (exit, timed_out) = match finished {
         Ok(status) => {
             let status = status?;
             #[cfg(unix)]
@@ -152,13 +151,7 @@ async fn execute(
             (i64::from(code.unwrap_or(-1)).clamp(-255, 255), false)
         }
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // SAFETY: the unreaped child leads our private process group.
-                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-            }
-            let _ = child.start_kill();
-            child.wait().await?;
+            group.kill().await?;
             (-9, true)
         }
     };

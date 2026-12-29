@@ -25,7 +25,7 @@ use crate::{
     continuity,
     delivery::{Delivery, LeaseLost, Receipt, Stream, Upload},
     drain::Gate,
-    hub::{Ack, Hub, Refusal, segment},
+    hub::{Hub, Refusal, segment},
     integrations::Integrations,
     lifecycle::{Keeper, KeptSession, Phase},
     placement::{Pressure, Start},
@@ -846,8 +846,7 @@ impl Engine {
             let hub = hub.clone();
             let store = store.clone();
             Box::pin(async move {
-                let path = format!("attempts/{}/events", segment(&u.attempt)?);
-                match hub.post(&path, &json!({"events":u.events}), &u.key).await {
+                match hub.publish(&u.attempt, &u.events, &u.key).await {
                     Ok(answer) => {
                         if u.events
                             .iter()
@@ -855,8 +854,7 @@ impl Engine {
                         {
                             flight::mark(&store, &u.attempt, "first_delta_posted");
                         }
-                        Ok(serde_json::from_value::<Ack>(answer)
-                            .map_or(Receipt::Refused, |a| Receipt::Ack(a.ack_seq)))
+                        Ok(Receipt::Ack(answer.ack_seq))
                     }
                     Err(e) => match e.downcast_ref::<Refusal>() {
                         Some(r) if r.status == 413 => Ok(Receipt::TooLarge),
@@ -2344,11 +2342,15 @@ impl Engine {
             body["timings"] = timings;
         }
         let pending = self.store.pending(id)?;
+        // Closing fixes the last sequence and starts the final upload. One
+        // durable write then holds the complete body. Recovery still drains
+        // the journal before it sends a saved result.
+        let draining = stream.close().await;
+        body["last_seq"] = json!(draining.last_seq());
         state::write(&pending, &body)?;
         flight::mark(&self.store, id, "saved");
-        body["last_seq"] = json!(stream.finish().await?);
+        draining.finish().await?;
         flight::mark(&self.store, id, "flushed");
-        state::write(&pending, &body)?;
         let can_upload = *control.borrow() != Control::Lost;
         if can_upload {
             self.upload_failed_tools(Some(id)).await;

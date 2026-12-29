@@ -139,6 +139,45 @@ async fn recovery_preserves_inflight_range_later_writes_and_next_sequence() -> R
 }
 
 #[tokio::test]
+async fn closing_fixes_the_last_sequence_before_the_hub_answers() -> Result<()> {
+    let dir = tempdir()?;
+    let answer = Arc::new(Notify::new());
+    let stream = Delivery::default().start(dir.path(), "a", {
+        let answer = answer.clone();
+        move |upload| {
+            let answer = answer.clone();
+            async move {
+                answer.notified().await;
+                ack(upload).await
+            }
+        }
+    })?;
+    let rows = vec![("delta".into(), json!(1)), ("message".into(), json!(2))];
+    stream.append_batch(rows).await?;
+    let draining = stream.close().await;
+    assert_eq!(draining.last_seq(), 2);
+    answer.notify_one();
+    draining.finish().await?;
+
+    // Dropping a closed stream leaves its rows for recovery.
+    let stream = Delivery::default().start(dir.path(), "b", |_| std::future::pending())?;
+    stream.append("status", json!({})).await?;
+    let draining = stream.close().await;
+    assert_eq!(draining.last_seq(), 1);
+    drop(draining);
+    let replay = async {
+        loop {
+            match Delivery::default().start(dir.path(), "b", ack) {
+                Ok(stream) => break stream.finish().await,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    };
+    assert_eq!(timeout(Duration::from_secs(5), replay).await??, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn corrupt_record_and_unsafe_names_fail_closed() -> Result<()> {
     let dir = tempdir()?;
     let d = Delivery::default();

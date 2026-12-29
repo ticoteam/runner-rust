@@ -4,7 +4,7 @@ The pinned [state module](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd04
 
 ## Native synthetic state
 
-[Settlement](../src/shared.rs) records `synced_journals` ownership in the same SQLite transaction that publishes an accepted completion. The previous active owner must exist. The recovery path uses the same transition if a stop left the accepted completion in `done` before the projection changed. A lost lease leaves a historical attempt. Older, unmarked history stays in place.
+[Settlement](../src/shared.rs) records `synced_journals` ownership in the same SQLite transaction that publishes an accepted completion. The previous active owner must exist. The recovery path uses the same transition if a stop left the accepted completion in `done` before the projection changed. A lost lease leaves a historical attempt. Its SQLite cursor is the last acknowledgment in the journal, because the saved `last_seq` can include rows the hub never accepted. A refused result reads the cursor the same way. Older, unmarked history stays in place.
 
 [Cleanup](../src/retention.rs) runs after settlement commits. It applies the reference rowid window and three-attempt limit. On Unix it opens the temporary runner-state directories without following links. It checks for pending and lost markers, locks both the completion and journal, and replays the journal read-only. A complete native sequence, no pending upload, a matching last acknowledgment and a recognized completion are required. Imported, retired, ambiguous, linked or busy files stay. The native writer stores events in the journal. Separate SQLite events or inputs can belong to another writer, so either blocks deletion of the entire attempt.
 

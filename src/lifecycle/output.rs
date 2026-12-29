@@ -3,8 +3,10 @@
 use crate::providers::{Adapter, CodexPark, CodexPlan};
 use crate::turn::late_reply::{Handoff, Late};
 use futures_util::FutureExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     future::poll_fn,
     io,
@@ -41,13 +43,15 @@ impl Activity {
     }
 
     fn observe(&mut self, line: &str) {
-        // Skip the hot text-delta path. Escaped method names still need JSON decoding.
+        // Skip the hot text-delta path. These names can only hide behind an
+        // escaped slash or code point, never the line breaks and quotes that
+        // fill ordinary text.
         let relevant = match self {
             Self::Codex(..) => line.contains("item/started") || line.contains("item/completed"),
             Self::Acp(..) => line.contains("tool_call"),
             Self::Claude | Self::Pi | Self::Quiet => return,
         };
-        if !relevant && !line.contains('\\') {
+        if !relevant && !line.contains(r"\u") && !line.contains(r"\/") {
             return;
         }
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
@@ -199,6 +203,21 @@ fn track(open: &mut HashSet<String>, id: &str, running: bool) {
     } else {
         open.remove(id);
     }
+}
+
+/// Read only the frame type. The adapter decodes an accepted line in full.
+fn pi_tool_frame(line: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Frame<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: Cow<'a, str>,
+    }
+    serde_json::from_str::<Frame<'_>>(line).is_ok_and(|frame| {
+        matches!(
+            frame.kind.as_ref(),
+            "tool_execution_start" | "tool_execution_end"
+        )
+    })
 }
 
 enum Records<R> {
@@ -391,15 +410,7 @@ where
         }
         let record = poll_fn(|cx| pipe.poll_record(cx)).now_or_never()?;
         match record {
-            Ok(Some(line))
-                if line.len() <= remaining
-                    && serde_json::from_str::<Value>(&line).is_ok_and(|v| {
-                        matches!(
-                            v["type"].as_str(),
-                            Some("tool_execution_start" | "tool_execution_end")
-                        )
-                    }) =>
-            {
+            Ok(Some(line)) if line.len() <= remaining && pi_tool_frame(&line) => {
                 pipe.activity.observe(&line);
                 Some(line)
             }
@@ -571,6 +582,55 @@ where
 mod ready_tests {
     use super::*;
     use tokio::io::{BufReader, duplex};
+
+    #[test]
+    fn escaped_names_are_observed_like_plain_ones() {
+        let observe = |mut activity: Activity, lines: &[&str]| {
+            for line in lines {
+                activity.observe(line);
+            }
+            activity.busy()
+        };
+        let codex = || Activity::Codex(HashSet::new(), CodexPlan::default(), Box::default());
+        let acp = || Activity::Acp(HashSet::new(), None);
+        let item = r#""params":{"item":{"type":"commandExecution","id":"c"}}}"#;
+        let ended = format!(r#"{{"method":"item\/completed",{item}"#);
+        for name in ["item/started", r"item\/started", r"\u0069tem\u002fstarted"] {
+            let started = format!(r#"{{"method":"{name}",{item}"#);
+            assert!(observe(codex(), &[&started]), "{name}");
+            assert!(!observe(codex(), &[&started, &ended]), "{name}");
+        }
+        for name in ["tool_call", r"tool\u005fcall"] {
+            let line = format!(
+                r#"{{"method":"session/update","params":{{"update":{{"sessionUpdate":"{name}","toolCallId":"t","kind":"execute"}}}}}}"#
+            );
+            assert!(observe(acp(), &[&line]), "{name}");
+        }
+        // Text can quote a name without being one.
+        let text =
+            r#"{"method":"item/agentMessage/delta","params":{"delta":"\"item/started\"\n"}}"#;
+        assert!(!observe(codex(), &[text]));
+    }
+
+    #[test]
+    fn only_whole_tool_frames_are_ready() {
+        for line in [
+            r#"{"type":"tool_execution_start","result":{"type":"text"}}"#,
+            r#"{"id":[1,{}],"type":"tool_execution\u005fend"}"#,
+        ] {
+            assert!(pi_tool_frame(line), "{line}");
+        }
+        for line in [
+            "",
+            "message",
+            r#"{"type":"message_end"}"#,
+            r#"{"type":1}"#,
+            r#"{"result":{"type":"tool_execution_end"}}"#,
+            r#"{"type":"tool_execution_end""#,
+        ] {
+            assert!(!pi_tool_frame(line), "{line}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn ready_tool_drain_keeps_boundaries_and_never_waits_for_an_end() -> io::Result<()> {
