@@ -76,11 +76,12 @@ pub fn plan(
             "invalid placeholder"
         );
         let server: Server = serde_json::from_value(mcp.clone())?;
-        let url = Url::parse(&server.url)?;
+        let raw_url = server.url.trim();
+        let url = Url::parse(raw_url)?;
         ensure!(
-            server.url.len() <= 500
-                && !server.url.contains('$')
-                && !server.url.chars().any(char::is_whitespace)
+            raw_url.len() <= 500
+                && !raw_url.contains('$')
+                && !raw_url.chars().any(char::is_whitespace)
                 && url.scheme() == "https"
                 && url.host_str().is_some_and(|h| h.ends_with(".invalid"))
                 && url.username().is_empty()
@@ -260,4 +261,29 @@ fn codex_table(server: &Server) -> Value {
         }
     }
     table
+}
+
+/// Merge granted or remote MCP tables into existing Codex config tables
+/// without ever overwriting an existing entry (such as `tico` or `bot_*`).
+pub fn merge_codex_tables(tables: &mut Map<String, Value>, remote: Map<String, Value>) {
+    for (name, table) in remote {
+        let key = if name != "tico" && !tables.contains_key(&name) {
+            name
+        } else {
+            let base = format!("bot_{name}");
+            if !tables.contains_key(&base) {
+                base
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base}_{suffix}");
+                    if !tables.contains_key(&candidate) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            }
+        };
+        tables.insert(key, table);
+    }
 }

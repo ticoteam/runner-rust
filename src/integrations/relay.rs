@@ -377,8 +377,13 @@ impl Turn {
                     "invalid phase"
                 );
                 if body["wait"] == true {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(3), self.voice.notified()).await;
+                    let notified = self.voice.notified();
+                    tokio::pin!(notified);
+                    // Register before rechecking `stopped` so a concurrent Lease
+                    // drop cannot slip between the check and the await.
+                    if !notified.as_mut().enable() && !self.stopped.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                    }
                 }
                 ensure!(!self.stopped.load(Ordering::Acquire), "closed");
                 let key = format!("voice-input:{}", Uuid::new_v4());

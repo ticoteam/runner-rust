@@ -109,6 +109,10 @@ impl Redactor {
         self.markers.iter().chain(&self.numbers).map(String::as_str)
     }
 
+    pub fn matcher_memory_bytes(&self) -> usize {
+        self.forms().memory_usage()
+    }
+
     fn forms(&self) -> &Forms {
         self.cache.get_or_init(|| Forms::new(&self.markers))
     }
@@ -203,6 +207,37 @@ impl Redactor {
             Ok(FileDecision::Replace(masked))
         }
     }
+}
+
+/// Parse NUL-delimited `git status --porcelain -z` output into workspace paths
+/// that exist on disk and may need scrubbing. Rename/copy source paths are
+/// skipped cleanly without splitting UTF-8 characters, and deletions are omitted.
+pub fn changed_paths(porcelain_z: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let mut fields = porcelain_z.split(|&b| b == 0);
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (entry[0], entry[1]);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = fields.next();
+        }
+        if x == b'D' || y == b'D' {
+            continue;
+        }
+        let raw = &entry[3..];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            paths.push(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw)));
+        }
+        #[cfg(not(unix))]
+        if let Ok(text) = std::str::from_utf8(raw) {
+            paths.push(std::path::PathBuf::from(text));
+        }
+    }
+    paths
 }
 
 /// Watcher and ACP fixtures already select literal values explicitly and

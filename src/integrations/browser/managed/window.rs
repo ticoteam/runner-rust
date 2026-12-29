@@ -157,8 +157,10 @@ pub(in crate::integrations) async fn notebook(
     }
     let mut head = Vec::new();
     while let Some(frame) = socket.next().await {
-        let Message::Binary(bytes) = frame? else {
-            break;
+        let bytes = match frame? {
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Binary(bytes) => bytes,
+            _ => break,
         };
         if bytes.is_empty() || head.len() + bytes.len() > 512 {
             break;
@@ -427,5 +429,38 @@ mod tests {
             assert!(reply.get("url").is_none());
         }
         assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn notebook_skips_ping_and_pong_before_http_request() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{accept_async, client_async, tungstenite::Message};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let ack = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(ack.as_str(), r#"{"ok":true}"#);
+            ws.send(Message::Ping(vec![1, 2].into())).await.unwrap();
+            ws.send(Message::Pong(vec![3, 4].into())).await.unwrap();
+            ws.send(Message::Binary(
+                b"GET / HTTP/1.1\r\nHost: browser.invalid\r\n\r\n"
+                    .to_vec()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let reply = ws.next().await.unwrap().unwrap().into_data();
+            let text = String::from_utf8(reply.to_vec()).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(text.contains("Notebook"), "{text}");
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (socket, _) = client_async(format!("ws://{addr}/"), stream).await.unwrap();
+        notebook(socket, true, true).await.unwrap();
+        server.await.unwrap();
     }
 }

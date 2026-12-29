@@ -1,52 +1,82 @@
 //! Literal matching over fixture encodings. No decoding or reserialization
 //! of the surrounding message, which may contain arbitrary binary data.
-use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, Input, MatchKind};
 use base64::{Engine, engine::general_purpose};
-use std::{borrow::Cow, collections::BTreeSet, fmt::Write, ops::Range};
+use std::{borrow::Cow, cmp::Reverse, collections::BTreeSet, fmt::Write, ops::Range};
+
+/// Index only each literal's opening bytes so NFA transition tables stay
+/// compact regardless of how long a turn's secrets are.
+const HEAD: usize = 32;
+
+const KINDS: [AhoCorasickKind; 2] = [
+    AhoCorasickKind::ContiguousNFA,
+    AhoCorasickKind::NoncontiguousNFA,
+];
+
+fn first_built<T, E>(mut build: impl FnMut(AhoCorasickKind) -> Result<T, E>) -> Option<T> {
+    KINDS.iter().find_map(|kind| build(*kind).ok())
+}
 
 #[derive(Default)]
 pub(super) struct Patterns {
     index: Option<AhoCorasick>,
-    fallback: Vec<Vec<u8>>,
+    /// Every literal whole, longest first, for verifying prefix hits or linear fallback.
+    whole: Vec<Vec<u8>>,
 }
 
 impl Patterns {
     fn compile(input: BTreeSet<Vec<u8>>) -> Self {
-        if input.is_empty() {
+        let mut whole: Vec<Vec<u8>> = input.into_iter().filter(|item| !item.is_empty()).collect();
+        if whole.is_empty() {
             return Self::default();
         }
-        // Avoid a dense transition table. On a construction limit, retain
-        // all literals for direct matching instead of dropping any marker.
-        match AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .kind(Some(AhoCorasickKind::ContiguousNFA))
-            .build(&input)
-        {
-            Ok(index) => Self {
-                index: Some(index),
-                fallback: Vec::new(),
-            },
-            Err(_) => Self::linear(input),
-        }
+        whole.sort_by_key(|item| Reverse(item.len()));
+        let heads: Vec<&[u8]> = whole
+            .iter()
+            .map(|item| &item[..item.len().min(HEAD)])
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Prefer ContiguousNFA, fall back to NoncontiguousNFA on state limits,
+        // and retain all literals for linear matching if neither builds.
+        let index = first_built(|kind| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .kind(Some(kind))
+                .build(&heads)
+        });
+        Self { index, whole }
     }
 
+    #[cfg(test)]
     fn linear(input: BTreeSet<Vec<u8>>) -> Self {
-        // A longer string sorts after every proper prefix.
-        Self {
-            index: None,
-            fallback: input.into_iter().rev().collect(),
-        }
+        let mut whole: Vec<Vec<u8>> = input.into_iter().filter(|item| !item.is_empty()).collect();
+        whole.sort_by_key(|item| Reverse(item.len()));
+        Self { index: None, whole }
+    }
+
+    pub(super) fn memory_usage(&self) -> usize {
+        self.index.as_ref().map_or(0, AhoCorasick::memory_usage)
     }
 
     fn next(&self, bytes: &[u8]) -> Option<Range<usize>> {
         if let Some(index) = &self.index {
-            return index.find(bytes).map(|hit| hit.range());
+            let mut from = 0;
+            while from < bytes.len() {
+                let hit = index.find(Input::new(bytes).range(from..))?;
+                let at = hit.start();
+                if let Some(item) = self.whole.iter().find(|item| bytes[at..].starts_with(item)) {
+                    return Some(at..at + item.len());
+                }
+                from = at + 1;
+            }
+            return None;
         }
-        if self.fallback.is_empty() {
+        if self.whole.is_empty() {
             return None;
         }
         (0..bytes.len()).find_map(|offset| {
-            self.fallback
+            self.whole
                 .iter()
                 .find(|item| bytes[offset..].starts_with(item))
                 .map(|item| offset..offset + item.len())
@@ -146,6 +176,10 @@ impl Forms {
             || self.latin.contains(data)
             || (self.lossy && self.text.contains(String::from_utf8_lossy(data).as_bytes()))
     }
+
+    pub fn memory_usage(&self) -> usize {
+        self.text.memory_usage() + self.wide.memory_usage() + self.latin.memory_usage()
+    }
 }
 
 fn latin1(bytes: &[u8]) -> String {
@@ -236,5 +270,47 @@ mod tests {
             patterns.replace(b"paper-planepaper plane", "*").as_ref(),
             b"** *"
         );
+    }
+
+    #[test]
+    fn a_matcher_falls_back_to_a_noncontiguous_nfa_when_the_contiguous_one_cannot_be_built() {
+        use AhoCorasickKind::{ContiguousNFA, NoncontiguousNFA};
+        let built = first_built(|kind| {
+            if kind == ContiguousNFA {
+                Err("too many states")
+            } else {
+                Ok(kind)
+            }
+        });
+        assert_eq!(built, Some(NoncontiguousNFA));
+        assert_eq!(first_built(|_| Err::<(), _>("nothing builds")), None);
+    }
+
+    #[test]
+    fn a_maskers_tables_stay_small_however_long_its_secrets_are() {
+        let short = Forms::new(&BTreeSet::from([
+            "paper/kite-short-1".to_owned(),
+            "winter-book-short-2".to_owned(),
+        ]));
+        let long_a = format!("eyJzeW50aGV0aWMiOiJ0b2tlbiJ9.{}", "aB3_xY9-".repeat(600));
+        let long_b = format!("eyJzeW50aGV0aWMiOiJ0b2tlbiJ9.{}", "zQ7-mN2_".repeat(600));
+        let long = Forms::new(&BTreeSet::from([long_a.clone(), long_b.clone()]));
+        assert!(
+            long.memory_usage() < 256 * 1024,
+            "expected compact prefix NFA tables, got {} bytes",
+            long.memory_usage()
+        );
+        assert!(
+            long.memory_usage() <= short.memory_usage().saturating_mul(8).max(65_536),
+            "long={} short={}",
+            long.memory_usage(),
+            short.memory_usage()
+        );
+        assert!(long.contains_marker(long_a.as_bytes()));
+        assert!(long.contains_marker(long_b.as_bytes()));
+        let mut near_miss = long_a.clone();
+        near_miss.pop();
+        near_miss.push('!');
+        assert!(!long.contains_marker(near_miss.as_bytes()));
     }
 }

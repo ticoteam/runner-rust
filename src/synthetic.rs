@@ -162,6 +162,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     json!({"id":id,"error":{"code":-32600,"message":"invalid value for `sandbox_mode`: `DangerFullAccess` is not in the allowed set [ReadOnly]"}}),
                 )?;
             }
+            ("codex", "thread/start" | "thread/resume" | "thread/fork")
+                if case == "signed-out" =>
+            {
+                send(
+                    json!({"id":id,"error":{"code":-32000,"message":"401 Unauthorized","codexErrorInfo":"unauthorized"}}),
+                )?;
+            }
             ("codex", "turn/start") if case == "requirements-turn" => {
                 send(
                     json!({"id":id,"error":{"code":-32600,"message":"invalid thread settings override: invalid value for `approval_policy`: `Granular(Synthetic { rules: false })` is not in the allowed set [Never]"}}),
@@ -1496,6 +1503,13 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     );
                 }
                 if case == "hang" && method == "prompt" {
+                    continue;
+                }
+                if case == "limit" && method == "prompt" {
+                    send(json!({"type":"message_end","message":{"role":"assistant",
+                        "content":[],"stopReason":"error","errorMessage":"Usage limit reached"}}))?;
+                    send(json!({"type":"agent_end"}))?;
+                    send(json!({"type":"agent_settled"}))?;
                     continue;
                 }
                 if case == "measure-prompt" {

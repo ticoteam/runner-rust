@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// Wait before retrying an account read that produced no answer.
+pub const READ_COOLDOWN: i64 = 600;
+
 /// Project a fixed allowlist from a synthetic sign-in status. Only addresses
 /// under example.test are kept. An unrecognized status names no account.
 pub(super) fn account(status: &Value) -> Option<Value> {
@@ -59,7 +62,7 @@ impl Entry {
 
     /// Another account on the same login drops what was kept for the last
     /// one. A plan alone names no account to compare with.
-    pub(super) fn identify(&mut self, account: Value) -> Result<()> {
+    pub(super) fn identify(&mut self, mut account: Value) -> Result<()> {
         let identity = identity_of(&account);
         if self.state.identity.is_some_and(|known| known != identity) {
             self.state = LoginState {
@@ -70,6 +73,16 @@ impl Entry {
             };
             self.models = None;
             self.pending = None;
+            self.read_at = None;
+            self.read_tried_at = None;
+        } else if account.get("plan").is_none()
+            && let Some(plan) = self
+                .account
+                .as_ref()
+                .and_then(|prior| prior.get("plan"))
+                .filter(|v| v.is_string())
+        {
+            account["plan"] = plan.clone();
         }
         self.state.identity = Some(identity);
         self.account = Some(account);
@@ -90,6 +103,9 @@ impl Entry {
         self.account = None;
         self.models = None;
         self.pending = None;
+        self.read_at = None;
+        self.read_tried_at = None;
+        self.read_in_flight = false;
         Ok(())
     }
 }
@@ -102,6 +118,21 @@ pub struct Reading {
     generation: u64,
     revision: u64,
     identity: Option<[u8; 32]>,
+    claimed: bool,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.claimed = false;
+            let _ = self.accounts.access(false, |reg| {
+                if let Some(entry) = reg.entries.get_mut(&self.login) {
+                    entry.read_in_flight = false;
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 impl Accounts {
@@ -120,7 +151,49 @@ impl Accounts {
                 revision: entry.state.revision,
                 identity: entry.state.identity,
                 login,
+                claimed: false,
             })
+        })
+    }
+
+    /// Single-flight read reservation with cooldown. A second overlapping
+    /// probe or an immediate retry after a failed read returns `Ok(None)`
+    /// until `READ_COOLDOWN` elapses or the login signs out.
+    pub fn claim_read(&self, profile: &str, runtime: &str, now: i64) -> Result<Option<Reading>> {
+        self.access(false, |reg| {
+            let binding = reg.profiles.get(profile).context("unknown profile")?;
+            let login = Login::new(runtime, binding);
+            let entry = reg.entries.get_mut(&login).context("runtime unavailable")?;
+            ensure!(entry.source.is_some(), "sign-in unavailable");
+            if entry.read_in_flight
+                || entry
+                    .read_tried_at
+                    .is_some_and(|at| now.saturating_sub(at) < READ_COOLDOWN)
+            {
+                return Ok(None);
+            }
+            entry.read_in_flight = true;
+            entry.read_tried_at = Some(now);
+            Ok(Some(Reading {
+                accounts: self.clone(),
+                id: entry.state.id,
+                generation: entry.state.generation,
+                revision: entry.state.revision,
+                identity: entry.state.identity,
+                login,
+                claimed: true,
+            }))
+        })
+    }
+
+    /// Timestamp of the last confirmed account read for this login. A turn's
+    /// `plan_type` window never counts as an account read.
+    pub fn read_checked_at(&self, profile: &str, runtime: &str) -> Result<Option<i64>> {
+        self.access(false, |reg| {
+            let binding = reg.profiles.get(profile).context("unknown profile")?;
+            let login = Login::new(runtime, binding);
+            let entry = reg.entries.get(&login).context("runtime unavailable")?;
+            Ok(entry.read_at)
         })
     }
 }
@@ -135,8 +208,17 @@ impl Reading {
 
     /// Like `finish`. A kept answer says whether the login is signed in, as
     /// decided under the same lock that checked its freshness.
-    pub(super) fn settle(self, status: &Value, limits: &[Value], now: i64) -> Result<Option<bool>> {
+    pub(super) fn settle(
+        mut self,
+        status: &Value,
+        limits: &[Value],
+        now: i64,
+    ) -> Result<Option<bool>> {
+        let claimed = std::mem::replace(&mut self.claimed, false);
         self.accounts.access(true, |reg| {
+            if claimed && let Some(entry) = reg.entries.get_mut(&self.login) {
+                entry.read_in_flight = false;
+            }
             if let Some(storage) = &self.accounts.storage {
                 storage.registered()?;
             }
@@ -159,6 +241,7 @@ impl Reading {
             if let Some(account) = answer {
                 entry.identify(account)?;
                 entry.state.active = true;
+                entry.read_at = Some(now);
                 for event in limits.iter().filter(|e| e["kind"] == "rate_limits") {
                     entry.keep_window(event, None, None, now);
                 }

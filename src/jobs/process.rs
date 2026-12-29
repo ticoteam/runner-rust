@@ -52,6 +52,56 @@ impl Group {
         }
     }
 
+    /// A watcher must not leave a writer behind once it returns. On Linux
+    /// observe the leader's exit while its process group is still reserved.
+    pub(crate) async fn wait_and_stop_descendants(
+        &mut self,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(target_os = "linux")]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut changes = signal(SignalKind::child())?;
+            while !self.leader_exited()? {
+                if changes.recv().await.is_none() {
+                    return Err(std::io::Error::other("watcher exit watcher closed"));
+                }
+            }
+            // Terminate any lingering descendants in this private group before
+            // reaping the leader and releasing its pgid.
+            self.signal(libc::SIGKILL);
+        }
+        self.child.wait().await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leader_exited(&self) -> std::io::Result<bool> {
+        let Some(pid) = self.child.id() else {
+            return Ok(true);
+        };
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        loop {
+            // SAFETY: writable siginfo_t and our unreaped child pid. WNOWAIT
+            // keeps the leader reserved until we have signalled the group.
+            let res = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if res == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        // SAFETY: waitid succeeded; si_pid() == 0 means the leader is still running.
+        Ok(unsafe { info.assume_init().si_pid() } != 0)
+    }
+
     /// Stop the whole group at once and reap its leader.
     pub async fn kill(&mut self) -> io::Result<()> {
         #[cfg(unix)]

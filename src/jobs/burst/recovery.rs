@@ -230,4 +230,45 @@ mod tests {
         assert_eq!(git(&repo.source, &["rev-parse", "HEAD"]).await?, original);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_rebase_onto_the_base_is_not_a_committed_secret_and_the_bots_own_commit_still_is()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let jobs = Jobs::new(tmp.path())?;
+        let name = "fixture/rebase";
+        let input = json!({"repo":name,"files":{"AGENTS.md":"init\n"}});
+        jobs.worktree("seed", &input).await?;
+        jobs.worktree("sync", &input).await?;
+        let repo = Repository::new(&jobs.root, name)?;
+        let secret = "granted-secret-value";
+
+        // Bot writes a clean commit on its local checkout.
+        std::fs::write(repo.base.join("task.txt"), "the task's work\n")?;
+        git(&repo.base, &["add", "task.txt"]).await?;
+        git(&repo.base, &["commit", "-m", "task work"]).await?;
+
+        // Meanwhile someone else lands a commit on the base branch holding a
+        // value this turn treats as a secret.
+        std::fs::write(repo.source.join("main.txt"), format!("path={secret}\n"))?;
+        git(&repo.source, &["add", "main.txt"]).await?;
+        git(&repo.source, &["commit", "-m", "upstream main"]).await?;
+
+        // Fetch upstream and rebase the bot's clean commit onto origin/main.
+        repo.fetch_burst_base().await?;
+        git(&repo.base, &["rebase", TRACKING]).await?;
+        let screen = Redactor::new([secret]);
+        repo.verify_burst(Some(&screen)).await?;
+        let published = git(&repo.source, &["rev-parse", "HEAD"]).await?;
+        assert_eq!(published, git(&repo.base, &["rev-parse", "HEAD"]).await?);
+
+        // Now the bot's own commit introduces that secret: screening must block it.
+        std::fs::write(repo.base.join("bot.txt"), format!("leaked={secret}\n"))?;
+        git(&repo.base, &["add", "bot.txt"]).await?;
+        git(&repo.base, &["commit", "-m", "bot leak"]).await?;
+        let err = repo.verify_burst(Some(&screen)).await.unwrap_err();
+        assert_eq!(err.to_string(), "commit needs manual review");
+        assert_eq!(git(&repo.source, &["rev-parse", "HEAD"]).await?, published);
+        Ok(())
+    }
 }

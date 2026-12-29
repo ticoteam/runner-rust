@@ -90,6 +90,7 @@ impl Engine {
                 .and_then(|id| self.limits.launch(id)),
         )
         .ok()?;
+        next.login_stamp = worker.login_stamp;
         next.attach_capture(retry.capture, retry.settings);
         next.skills = worker.skills.take();
         *worker = next;
@@ -130,9 +131,15 @@ impl std::fmt::Display for NotSpawned {
     }
 }
 
+enum OpenOutcome {
+    Ready(Vec<Effect>),
+    Failed(Vec<Effect>),
+}
+
 struct Worker {
     directories: crate::isolation::Directories,
     scope: Option<limits::Scope>,
+    login_stamp: Option<crate::accounts::LoginStamp>,
     relay_keys: Vec<String>,
     last_attempt: String,
     capture: Option<capture::Capture>,
@@ -253,6 +260,7 @@ impl Worker {
         Ok(Self {
             directories,
             scope,
+            login_stamp: None,
             relay_keys: ["SYNTHETIC_RELAY_TOKEN", "TICOAI_GATEWAY_KEY"]
                 .into_iter()
                 .filter_map(|name| relay.environment().get(name).cloned())
@@ -318,16 +326,19 @@ impl Worker {
         mut batch: Vec<Effect>,
         store: &Store,
         id: &str,
-    ) -> Result<Vec<Effect>> {
+    ) -> Result<OpenOutcome> {
         let mut held = Vec::new();
         while self.adapter.opening() {
             // A resumed ACP conversation can open and then refuse a required
             // selection. Preserve that terminal batch, including its cause.
-            if !self.adapter.active() && self.adapter.acp_selection_failed() {
+            if !self.adapter.active() {
                 held.extend(batch);
-                return Ok(held);
+                return Ok(if self.adapter.acp_selection_failed() {
+                    OpenOutcome::Ready(held)
+                } else {
+                    OpenOutcome::Failed(held)
+                });
             }
-            ensure!(self.adapter.active(), "provider rejected session");
             for effect in batch {
                 match effect {
                     Effect::Write(frame) => self.send(&frame).await?,
@@ -356,7 +367,7 @@ impl Worker {
             "invalid provider thread"
         );
         held.extend(batch);
-        Ok(held)
+        Ok(OpenOutcome::Ready(held))
     }
 
     // Compact a known session without exposing the maintenance response as
@@ -365,7 +376,9 @@ impl Worker {
         let opening = Instant::now() + Duration::from_secs(30);
         let batch = self.adapter.begin_compaction();
         let mut effects =
-            tokio::time::timeout_at(opening, self.open_session(batch, store, id)).await??;
+            match tokio::time::timeout_at(opening, self.open_session(batch, store, id)).await?? {
+                OpenOutcome::Ready(effects) | OpenOutcome::Failed(effects) => effects,
+            };
         loop {
             let deadline = self.adapter.compaction_deadline().unwrap_or(opening);
             for effect in effects {
@@ -1241,6 +1254,8 @@ impl Engine {
         let mut primary_limited = false;
         let mut first = true;
         let mut requirement = None;
+        let mut primary_refusal: Option<Report> = None;
+        let mut prestart_failed = false;
         let mut acknowledged = false;
         let mut had_provider = false;
         let capture = capture::Capture::new(&attempt["config"]);
@@ -1591,6 +1606,8 @@ impl Engine {
                 && attempt["message"]["refs"]["command"].is_null()
                 && matches!(runtime, "codex" | "pi" | "claude" | "claude-code");
             let mut worker = if let Some(w) = warm.as_mut()
+                && w.login_stamp == Some(account.stamp())
+                && account.current()
                 && (w.skills == skill_dir || (runtime == "codex" && w.adapter.confirmed()))
                 && w.plan_home.as_ref().map(|h| h.slot) == account.antigravity_slot
                 && w.adapter.acp_compatible(&settings)
@@ -1663,7 +1680,10 @@ impl Engine {
                     home,
                     self.limits.launch(id),
                 ) {
-                    Ok(worker) => worker,
+                    Ok(mut worker) => {
+                        worker.login_stamp = Some(account.stamp());
+                        worker
+                    }
                     Err(error) if error.is::<NotSpawned>() && acknowledged && first => {
                         // No prompt reached this provider. Keep the accepted
                         // admission and never mark a spawn error as a quota hold.
@@ -1762,11 +1782,13 @@ impl Engine {
                             None,
                             self.limits.launch(id),
                         )?;
+                        worker.login_stamp = Some(account.stamp());
                         worker.attach_capture(&capture, &settings);
                         reused = false;
                     }
                 }
                 if first && !admission.start.acquire(self, id, &mut control).await? {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     stream.abort().await;
                     return self.unstarted(id, &control, held.is_some()).await;
                 }
@@ -1817,16 +1839,20 @@ impl Engine {
             };
             let mut effects = match prepared {
                 None => {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     stream.abort().await;
                     return self.unstarted(id, &control, held.is_some()).await;
                 }
-                Some(Ok(Ok(effects))) => effects,
+                Some(Ok(Ok(OpenOutcome::Ready(effects)))) => effects,
                 Some(_) if worker.adapter.codex_requirement().is_some() => {
                     requirement = worker.adapter.codex_requirement().map(str::to_owned);
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     account.finish(&self.hub, id).await?;
                     break;
                 }
                 Some(_) if !acknowledged && settings["require_existing_session"] == true => {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
+                    account.finish(&self.hub, id).await?;
                     acknowledged = self
                         .start(
                             id,
@@ -1839,14 +1865,125 @@ impl Engine {
                     report.error = json!("continuation thread unavailable");
                     break;
                 }
+                Some(Ok(Ok(OpenOutcome::Failed(failed_effects)))) => {
+                    let refusal_note = worker.adapter.codex_refusal().map(str::to_owned);
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
+                    let failed = failed_effects.into_iter().find_map(|effect| match effect {
+                        Effect::Event(event) if event["kind"] == "turn_failed" => Some(event),
+                        _ => None,
+                    });
+                    if let Some(ev) = failed {
+                        let _ = account.try_record(&ev);
+                        account.finish(&self.hub, id).await?;
+                        let sign_in_refused = ev["code"] == "api_error_401"
+                            || ev["auth_rejected"] == true
+                            || ev["class"] == "permission_error";
+                        let limit = ev["limit"] == true;
+                        if sign_in_refused || limit {
+                            if index > 0 && !acknowledged && let Some(hold) = &held {
+                                hold.announce(&stream).await?;
+                            }
+                            let mut payload = ev.clone();
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.remove("kind");
+                            }
+                            stream.append("error", payload).await?;
+                            let mut failed_report = Report {
+                                meter: std::mem::take(&mut report.meter),
+                                inputs_seen: std::mem::take(&mut report.inputs_seen),
+                                undelivered: std::mem::take(&mut report.undelivered),
+                                outcome: "failed",
+                                error: ev["error"].clone(),
+                                limit,
+                                resets_at: ev["resets_at"].as_str().map(str::to_owned),
+                                failure: ev["class"].as_str().map(|kind| {
+                                    json!({
+                                        "kind":kind,"code":ev["code"],"retryable":ev["retryable"],
+                                        "capacity":limit && ev["capacity"]==true
+                                    })
+                                }),
+                                ..Default::default()
+                            };
+                            if index == 0
+                                && grant.is_none()
+                                && call.is_none()
+                                && continuity::may_fallback(attempt, true, false, false)
+                            {
+                                if !limit {
+                                    options.clear();
+                                    if let Some(hop) = unavailable.take() {
+                                        options.push_back((1, hop));
+                                    }
+                                }
+                                if let Some((_, next)) = options.front() {
+                                    primary_limited = limit && routes.company;
+                                    held::transition(
+                                        &stream,
+                                        &settings,
+                                        next,
+                                        limit,
+                                        primary_limited,
+                                    )
+                                    .await?;
+                                    report.meter = std::mem::take(&mut failed_report.meter);
+                                    report.inputs_seen =
+                                        std::mem::take(&mut failed_report.inputs_seen);
+                                    report.undelivered =
+                                        std::mem::take(&mut failed_report.undelivered);
+                                    primary_refusal = Some(failed_report);
+                                    continue;
+                                }
+                            }
+                            if index > 0 {
+                                fallback = settings["harness"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| settings["runtime"].as_str())
+                                    .map(|s| json!(s));
+                            }
+                            report = failed_report;
+                            prestart_failed = true;
+                            break;
+                        }
+                    } else {
+                        account.finish(&self.hub, id).await?;
+                    }
+                    if index > 0 && let Some(mut saved) = primary_refusal.take() {
+                        saved.meter = std::mem::take(&mut report.meter);
+                        saved.inputs_seen = std::mem::take(&mut report.inputs_seen);
+                        saved.undelivered = std::mem::take(&mut report.undelivered);
+                        report = saved;
+                        fallback = None;
+                        prestart_failed = true;
+                    } else {
+                        report.outcome = "failed";
+                        report.error = json!(
+                            refusal_note
+                                .as_deref()
+                                .unwrap_or("Provider session could not be opened")
+                        );
+                    }
+                    break;
+                }
                 Some(_) => {
-                    report.outcome = "failed";
-                    report.error = json!(
-                        worker
-                            .adapter
-                            .codex_refusal()
-                            .unwrap_or("Provider session could not be opened")
-                    );
+                    let refusal_note = worker.adapter.codex_refusal().map(str::to_owned);
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
+                    account.finish(&self.hub, id).await?;
+                    if index > 0 && let Some(mut saved) = primary_refusal.take() {
+                        saved.meter = std::mem::take(&mut report.meter);
+                        saved.inputs_seen = std::mem::take(&mut report.inputs_seen);
+                        saved.undelivered = std::mem::take(&mut report.undelivered);
+                        report = saved;
+                        fallback = None;
+                        prestart_failed = true;
+                    } else {
+                        report.outcome = "failed";
+                        report.error = json!(
+                            refusal_note
+                                .as_deref()
+                                .unwrap_or("Provider session could not be opened")
+                        );
+                    }
                     break;
                 }
             };
@@ -1870,10 +2007,12 @@ impl Engine {
                         .start(id, &started, &mut admission, &mut control)
                         .await?
                 {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     stream.abort().await;
                     return self.unstarted(id, &control, held.is_some()).await;
                 }
                 acknowledged = true;
+                primary_refusal = None;
                 if let Some(hold) = &held {
                     hold.announce(&stream).await?;
                 }
@@ -1917,9 +2056,11 @@ impl Engine {
             {
                 Ok(started) => report.handoff = started,
                 Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::lost) => {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     return Err(error);
                 }
                 Err(_) => {
+                    self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     if let Some(account) = report.account.take() {
                         account.finish(&self.hub, id).await?;
                     }
@@ -2149,6 +2290,14 @@ impl Engine {
             held::transition(&stream, &settings, next, true, routes.company).await?;
             first = false;
         }
+        if !had_provider && !acknowledged && let Some(mut saved) = primary_refusal.take() {
+            saved.meter = std::mem::take(&mut report.meter);
+            saved.inputs_seen = std::mem::take(&mut report.inputs_seen);
+            saved.undelivered = std::mem::take(&mut report.undelivered);
+            report = saved;
+            fallback = None;
+            prestart_failed = true;
+        }
         let writable = !space.disposable() && *control.borrow() == Control::Run;
         let pass = checkout.as_ref().is_some_and(|c| c.is_pass());
         if let Some(selected) = &checkout
@@ -2234,7 +2383,9 @@ impl Engine {
                 }
             }
         } else if !acknowledged {
-            if let Some(hold) = &held
+            if prestart_failed {
+                // Preserve the structured pre-start sign-in or quota refusal.
+            } else if let Some(hold) = &held
                 && *control.borrow() == Control::Run
             {
                 hold.unavailable(&stream, &mut report, None).await?;

@@ -23,7 +23,7 @@ mod readiness;
 mod reading;
 mod storage;
 mod subscriptions;
-pub use reading::Reading;
+pub use reading::{READ_COOLDOWN, Reading};
 use subscriptions::{Grant, Pending, Projection, RefreshPoll};
 
 const RUNTIMES: [&str; 4] = ["codex", "claude", "antigravity", "pi"];
@@ -108,6 +108,9 @@ struct Entry {
     account: Option<Value>,
     models: Option<Vec<Value>>,
     claude_version: Option<Value>,
+    read_at: Option<i64>,
+    read_tried_at: Option<i64>,
+    read_in_flight: bool,
     state: LoginState,
     pending: Option<Pending>,
 }
@@ -313,6 +316,13 @@ impl std::fmt::Display for LoginLimited {
 }
 
 impl std::error::Error for LoginLimited {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoginStamp {
+    id: Uuid,
+    revision: u64,
+    generation: u64,
+}
 
 pub struct Lease {
     pub(crate) claude_version: Option<String>,
@@ -640,6 +650,14 @@ impl Accounts {
 }
 
 impl Lease {
+    pub(crate) fn stamp(&self) -> LoginStamp {
+        LoginStamp {
+            id: self.id,
+            revision: self.revision,
+            generation: self.generation.load(Ordering::Relaxed),
+        }
+    }
+
     fn matches(&self, entry: &Entry) -> bool {
         entry.state.id == self.id
             && entry.state.active

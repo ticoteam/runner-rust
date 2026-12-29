@@ -16,7 +16,10 @@ mod tools;
 pub(crate) use claude::ClaudeStderr;
 pub use claude::flags as claude_flags;
 pub(crate) use codex::{CodexPark, CodexPlan, ResumeFailure};
-pub use failure::{failure, is_limit};
+pub use failure::{
+    edge_summary, failure, is_auth_rejected, is_auth_retryable, is_capacity, is_edge_outage,
+    is_limit, is_login_changed,
+};
 pub use models::{claude as claude_models, listed_models};
 pub(crate) use pi::pi_gateway;
 pub(crate) use routing::named_route;
@@ -98,6 +101,24 @@ fn iso(v: &Value) -> Value {
     v.as_i64()
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .map_or(Value::Null, |t| json!(t.to_rfc3339()))
+}
+
+/// The bot's `output_style` from its run config, or None when unset or Default.
+pub fn output_style(config: &Value) -> Option<String> {
+    config["output_style"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .map(str::to_owned)
+}
+
+/// The bot's `verbosity` from its run config: low, medium or high, else None.
+/// Codex rejects any other `model_verbosity`, so invalid values are omitted.
+pub fn verbosity(config: &Value) -> Option<String> {
+    config["verbosity"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "low" | "medium" | "high"))
 }
 
 fn copy_nonempty(to: &mut Value, key: &str, from: &Value) {

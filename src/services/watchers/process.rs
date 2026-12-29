@@ -135,7 +135,11 @@ async fn execute(
     }
     let started = stamp();
     let mut group = Group::spawn(command)?;
-    let finished = timeout(Duration::from_secs(spec.timeout), group.child.wait()).await;
+    let finished = timeout(
+        Duration::from_secs(spec.timeout),
+        group.wait_and_stop_descendants(),
+    )
+    .await;
     let (exit, timed_out) = match finished {
         Ok(status) => {
             let status = status?;
@@ -411,5 +415,62 @@ mod tests {
         assert!(workers.changed_problem(&first, None).is_none());
         assert!(workers.changed_problem(&first, late()).is_some());
         assert!(workers.changed_problem(&other, late()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watcher_group_kills_detached_grandchild_on_drop_and_timeout() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        for kill_explicitly in [false, true] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 30 & echo ready; exec sleep 30"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut group = Group::spawn(cmd)?;
+            let stdout = group.child.stdout.take().context("missing stdout")?;
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            timeout(Duration::from_secs(3), reader.read_line(&mut line)).await??;
+            assert_eq!(line.trim(), "ready");
+            if kill_explicitly {
+                timeout(Duration::from_secs(3), group.kill()).await??;
+            } else {
+                drop(group);
+            }
+            let mut rest = Vec::new();
+            let n = timeout(Duration::from_secs(3), reader.read_to_end(&mut rest)).await??;
+            assert_eq!(n, 0, "detached grandchild kept stdout open");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_group_kills_detached_grandchild_after_leader_exit() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo ready; exit 0"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut group = Group::spawn(cmd)?;
+        let stdout = group.child.stdout.take().context("missing stdout")?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        timeout(Duration::from_secs(3), reader.read_line(&mut line)).await??;
+        assert_eq!(line.trim(), "ready");
+        let status = timeout(Duration::from_secs(3), group.wait_and_stop_descendants()).await??;
+        assert!(status.success());
+        let mut rest = Vec::new();
+        let n = timeout(Duration::from_secs(3), reader.read_to_end(&mut rest)).await??;
+        assert_eq!(n, 0, "detached grandchild survived leader exit");
+        Ok(())
     }
 }

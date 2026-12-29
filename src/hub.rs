@@ -25,10 +25,20 @@ pub struct Refusal {
 impl Refusal {
     pub fn parse(status: u16, body: Value) -> Self {
         let error = body.get("error").unwrap_or(&body);
+        let default_code = if status == 0 {
+            "unavailable"
+        } else {
+            "protocol"
+        };
+        let detail = error["detail"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .unwrap_or_default()
+            .into();
         Self {
             status,
-            code: error["code"].as_str().unwrap_or("protocol").into(),
-            detail: error["detail"].as_str().unwrap_or_default().into(),
+            code: error["code"].as_str().unwrap_or(default_code).into(),
+            detail,
             fields: error.clone(),
         }
     }

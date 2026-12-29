@@ -2,6 +2,7 @@ use super::*;
 
 mod compaction;
 mod context;
+mod elicitation;
 pub(super) use compaction::Compaction;
 mod failures;
 #[cfg(test)]
@@ -259,11 +260,9 @@ impl Adapter {
                 "model_auto_compact_token_limit":if limit > 0 { limit } else { 250_000 }}
         });
         copy_nonempty(&mut params, "model", &self.settings["model"]);
-        copy_nonempty(
-            &mut params["config"],
-            "model_verbosity",
-            &self.settings["verbosity"],
-        );
+        if let Some(level) = verbosity(&self.settings) {
+            params["config"]["model_verbosity"] = json!(level);
+        }
         if !self.effort().is_empty() {
             params["config"]["model_reasoning_effort"] = json!(self.effort());
         }
@@ -551,7 +550,7 @@ impl Adapter {
         if !msg["id"].is_null() {
             // Keep human questions out of the unattended approval path.
             let result = match method {
-                "mcpServer/elicitation/request" => json!({"action":"cancel","content":null}),
+                "mcpServer/elicitation/request" => elicitation::reply(p),
                 "item/tool/requestUserInput" => json!({"answers":{}}),
                 "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {

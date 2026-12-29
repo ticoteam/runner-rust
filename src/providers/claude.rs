@@ -377,8 +377,7 @@ impl Adapter {
         if let Some(dir) = self.claude_memory_dir() {
             fields.push(format!(r#""autoMemoryDirectory": {}"#, json!(dir)));
         }
-        let style = self.setting("output_style", "Default");
-        if !style.eq_ignore_ascii_case("default") {
+        if let Some(style) = output_style(&self.settings) {
             fields.push(format!(r#""outputStyle": {}"#, json!(style)));
         }
         format!("{{{}}}", fields.join(", "))

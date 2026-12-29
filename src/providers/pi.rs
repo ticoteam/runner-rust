@@ -258,11 +258,26 @@ impl Adapter {
         ]
         .map(str::to_owned)
         .to_vec();
-        for dir in list(&self.settings["skill_roots"])
+        let mut skill_dirs: Vec<String> = list(&self.settings["skill_roots"])
             .iter()
             .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if let Some(dir) = self.settings["company_skills"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            args.extend(["--skill".into(), dir.to_owned()]);
+            let root = std::path::Path::new(dir)
+                .join(".claude/skills")
+                .display()
+                .to_string();
+            if !skill_dirs.contains(&root) {
+                skill_dirs.push(root);
+            }
+        }
+        for dir in skill_dirs {
+            args.extend(["--skill".into(), dir]);
         }
         args
     }
