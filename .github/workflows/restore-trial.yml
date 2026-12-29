@@ -1,0 +1,101 @@
+name: Investigate managed restore
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/workflows/restore-trial.yml']
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ['71b658e3f9392f6f5db1cf47abe3b22cb4c05676', '${{ github.sha }}']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - name: Repeat the full restore target with concurrent Git fixtures
+        env:
+          BUILD_REVISION: ${{ matrix.source }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BUILD_REVISION"
+          cargo test --locked --test managed_restore --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
+          exe=$(jq -r 'select(.target.name == "managed_restore" and .executable != null) | .executable' "$RUNNER_TEMP/build.jsonl")
+          test -x "$exe"
+          for pass in $(seq 1 40); do
+            echo "restore sample $pass"
+            if ! "$exe" --test-threads 4 > "$RUNNER_TEMP/restore.log" 2>&1; then
+              grep -E '^test [a-z_]+ \.\.\. FAILED$|^Error: (another runner owns this state|resource busy|action never read the current link|heartbeat never took the action|deadline has elapsed)$' "$RUNNER_TEMP/restore.log" || true
+              grep -oE 'panicked at tests/managed_restore.rs:[0-9]+:[0-9]+' "$RUNNER_TEMP/restore.log" || true
+              exit 1
+            fi
+            grep -Fxq 'test a_restore_defers_even_a_failing_setup_until_prepare ... ok' "$RUNNER_TEMP/restore.log"
+          done
+      - name: Repeat the package cache check with concurrent Git fixtures
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          cargo test --locked --test cleanup_protections --no-run --message-format=json > "$RUNNER_TEMP/cache.jsonl"
+          exe=$(jq -r 'select(.target.name == "cleanup_protections" and .executable != null) | .executable' "$RUNNER_TEMP/cache.jsonl")
+          test -x "$exe"
+          for pass in $(seq 1 100); do
+            echo "cleanup sample $pass"
+            if ! "$exe" --test-threads 4 > "$RUNNER_TEMP/cleanup.log" 2>&1; then
+              grep -E '^test [a-z_]+ \.\.\. FAILED$' "$RUNNER_TEMP/cleanup.log" || true
+              grep -oE 'panicked at tests/cleanup_protections.rs:[0-9]+:[0-9]+' "$RUNNER_TEMP/cleanup.log" || true
+              if grep -q '^workspace/tasks/done/app/node_modules blocked=.*"in_use"' "$RUNNER_TEMP/cleanup.log"; then echo 'node_modules cleanup in_use'; fi
+              exit 1
+            fi
+            grep -Fxq 'test package_files_named_for_tokens_go_and_sign_ins_beside_them_stay ... ok' "$RUNNER_TEMP/cleanup.log"
+          done
+      - name: Model a descriptor copied during process launch
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          # Separate control after the unmodified suite, in this job only.
+          cat >> src/state.rs <<'EOF'
+
+          #[cfg(test)]
+          #[test]
+          fn copied_supervisor_lock() -> anyhow::Result<()> {
+              let dir = tempfile::tempdir()?;
+              let store = Store(dir.path().to_owned());
+              let owner = store.acquire()?;
+              let inherited = owner.${{ matrix.source == github.sha && 'duplicate' || 'try_clone' }}()?;
+              assert!(store.acquire().is_err());
+              drop(owner);
+              let next = store.acquire();
+              assert_eq!(next.is_ok(), ${{ matrix.source == github.sha }});
+              drop(inherited);
+              drop(next);
+              store.acquire()?;
+              Ok(())
+          }
+          EOF
+          cat >> src/disk_cleanup/folders.rs <<'EOF'
+
+          #[cfg(test)]
+          #[test]
+          fn copied_task_lock() -> anyhow::Result<()> {
+              let dir = tempfile::tempdir()?;
+              let path = dir.path().join("lock");
+              let owner = try_lock(&path).unwrap();
+              let inherited = owner.${{ matrix.source == github.sha && 'duplicate' || 'try_clone' }}()?;
+              assert!(try_lock(&path).is_none());
+              drop(owner);
+              let next = try_lock(&path);
+              assert_eq!(next.is_some(), ${{ matrix.source == github.sha }});
+              drop(inherited);
+              drop(next);
+              assert!(try_lock(&path).is_some());
+              Ok(())
+          }
+          EOF
+          cargo test --locked --lib -- --exact state::copied_supervisor_lock disk_cleanup::folders::copied_task_lock | tee "$RUNNER_TEMP/lock.log"
+          grep -Fq '2 passed' "$RUNNER_TEMP/lock.log"

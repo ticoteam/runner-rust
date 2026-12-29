@@ -1,0 +1,75 @@
+{
+  "run": 52304999837,
+  "CONTROL": [
+    {
+      "phase": "exit_control",
+      "round": 0,
+      "run": "52304999837",
+      "revision": "6daa2d3017b45a1c9a95a133435f5cec9fc8e74b",
+      "job": "verify",
+      "exit_code": 7,
+      "wall_s": 0.018431345,
+      "user_s": 0.012575999999999999,
+      "system_s": 0.004837,
+      "cpu_cores": 0.94474928443909,
+      "maxrss_kib": 12980,
+      "in_blocks": 0,
+      "out_blocks": 0,
+      "voluntary": 1,
+      "involuntary": 0
+    }
+  ],
+  "RESOURCE": [
+    {
+      "phase": "build",
+      "round": 0,
+      "run": "52304999837",
+      "revision": "6daa2d3017b45a1c9a95a133435f5cec9fc8e74b",
+      "job": "verify",
+      "exit_code": 101,
+      "wall_s": 45.220838114,
+      "user_s": 108.858436,
+      "system_s": 18.631419,
+      "cpu_cores": 2.819272271747882,
+      "maxrss_kib": 586512,
+      "in_blocks": 804856,
+      "out_blocks": 2280880,
+      "voluntary": 21524,
+      "involuntary": 21998
+    },
+    {
+      "phase": "inventory",
+      "round": 0,
+      "run": "52304999837",
+      "revision": "6daa2d3017b45a1c9a95a133435f5cec9fc8e74b",
+      "job": "verify",
+      "exit_code": 0,
+      "wall_s": 0.560705541,
+      "user_s": 0.538175,
+      "system_s": 0.022210999999999998,
+      "cpu_cores": 0.9994301090739531,
+      "maxrss_kib": 15884,
+      "in_blocks": 0,
+      "out_blocks": 960,
+      "voluntary": 18,
+      "involuntary": 4
+    },
+    {
+      "phase": "formatting",
+      "round": 0,
+      "run": "52304999837",
+      "revision": "6daa2d3017b45a1c9a95a133435f5cec9fc8e74b",
+      "job": "verify",
+      "exit_code": 0,
+      "wall_s": 0.826580334,
+      "user_s": 0.518236,
+      "system_s": 0.053682,
+      "cpu_cores": 0.6919085495687586,
+      "maxrss_kib": 62784,
+      "in_blocks": 12144,
+      "out_blocks": 0,
+      "voluntary": 126,
+      "involuntary": 9
+    }
+  ]
+}

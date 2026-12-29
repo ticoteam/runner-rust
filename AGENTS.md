@@ -9,3 +9,7 @@ Keep work on the Mac lightweight. Never build locally. All builds, suites, broad
 ## Scope
 
 Follow COMPARISON.md. Track every feature, test, omission and remaining gap. Use idiomatic design and keep the implementation independent. Preserve licenses and notices for any reused public material. No copies of the reference runner disguised as an adapter.
+
+## SQLite integer boundaries
+
+Read SQLite INTEGER values with rusqlite as `i64`, including counts and sequence numbers in tests. Use a checked conversion such as `usize::try_from(ack)?` before comparing to a collection length. Use `i64::try_from(count)?` when binding a Rust size. See `Attempt::check` in [tests/drain_start.rs](tests/drain_start.rs). This dependency does not implement `FromSql` for `usize`. Record any recurrence in [the development log](docs/development.md).

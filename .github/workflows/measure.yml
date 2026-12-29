@@ -1,0 +1,82 @@
+name: Measure development runner
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/measure-revision']
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 88d0a149579bd153065937329df201df785daced
+
+jobs:
+  pair:
+    name: Pair ${{ matrix.round }}
+    if: >-
+      github.repository == 'ticoteam/runner-rust' && !github.event.repository.fork &&
+      github.actor == 'mchusma' && github.triggering_actor == 'mchusma' &&
+      github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+    outputs:
+      pair1: ${{ steps.measure.outputs.pair1 }}
+      pair2: ${{ steps.measure.outputs.pair2 }}
+      pair3: ${{ steps.measure.outputs.pair3 }}
+      pair4: ${{ steps.measure.outputs.pair4 }}
+      pair5: ${{ steps.measure.outputs.pair5 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            contracts/runner
+            runner_support
+            runner-rs/src
+            runner-rs/tests/fixtures
+            runner-rs/harnesses
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: frozen
+          persist-credentials: false
+      - name: Cold build, snapshot and warm repeat
+        id: measure
+        env:
+          ROUND: ${{ matrix.round }}
+          REFERENCE: ${{ github.workspace }}/reference
+          TICO_FIXTURES: ${{ github.workspace }}/reference/runner-rs/tests/fixtures
+          BUILD_REVISION: ${{ env.SOURCE_SHA }}
+        working-directory: frozen
+        run: python3 ../scripts/measure.py
+
+  report:
+    needs: pair
+    if: >-
+      always() && github.repository == 'ticoteam/runner-rust' && !github.event.repository.fork &&
+      github.actor == 'mchusma' && github.triggering_actor == 'mchusma' &&
+      github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Summarize this attempt
+        env:
+          PAIRS: ${{ toJSON(needs.pair.outputs) }}
+          PUSHED_AT: ${{ github.event.repository.pushed_at }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/summarize.py

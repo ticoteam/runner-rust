@@ -1,0 +1,41 @@
+name: Managed Pi receipt loss
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/tool-retry-revision']
+permissions:
+  contents: read
+jobs:
+  trace:
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    env:
+      ROUND: 1
+      BUILD_REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build release with diagnostics enabled by the synthetic hub
+        run: |
+          rustc -Vv
+          uname -sm
+          nproc
+          grep MemTotal /proc/meminfo
+          python3 scripts/sample.py release cargo build --release --locked --bin tico-runner
+      - name: Compare immediate, buffered and delayed controls
+        run: |
+          failed=0
+          for size in 1 10 30; do
+            for mix in python-controls python-retry python-buffered python-delayed; do
+              python3 scripts/turns.py "$mix" "$size" || failed=1
+            done
+          done
+          exit "$failed"
+      - name: Keep only numeric tool rows
+        if: always() && hashFiles('samples/pi-*.controls.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pi-tool-traces
+          path: samples/pi-*.controls.json
+          if-no-files-found: error

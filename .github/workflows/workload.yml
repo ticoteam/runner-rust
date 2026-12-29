@@ -1,0 +1,65 @@
+name: Synthetic upload workload
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths: ['.github/workload-revision']
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Round ${{ matrix.round }}
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the optimized runner and workload in a fresh checkout
+        env:
+          ROUND: ${{ matrix.round }}
+          BUILD_REVISION: ${{ github.sha }}
+        id: build
+        run: python3 scripts/sample.py release cargo build --locked --release --bin tico-runner --example pace --example import
+      - name: Measure shared state adapters
+        env:
+          ROUND: ${{ matrix.round }}
+        run: |
+          python3 scripts/sample.py projection cargo test --locked --release --lib shared::tests::observe_projected_lifecycle -- --nocapture
+          python3 scripts/sample.py import target/release/examples/import
+      - name: Measure idle runner
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/idle.py
+      - name: Check concurrent synthetic providers with the release runner
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/turns.py
+      - name: Measure each load and check every row
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 scripts/workload.py
+      - name: Attribute managed Pi fragment latency
+        if: success() || (failure() && steps.build.outcome == 'success')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: |
+          failed=0
+          for turns in 1 10 30; do
+            python3 scripts/turns.py python-paced "$turns" || failed=1
+            python3 scripts/turns.py python-controls "$turns" || failed=1
+          done
+          exit "$failed"
+      - name: Keep numeric fragment samples
+        if: always() && hashFiles('samples/pi-*.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pi-fragments-${{ matrix.round }}
+          path: samples/pi-*.json
+          if-no-files-found: error

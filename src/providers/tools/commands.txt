@@ -1,0 +1,187 @@
+# Command words of the teamwork CLI at tico c4cf6bd11319fd042c6d2156ad8bdc991ba35327.
+# Each line is a path and the words that may follow it. A star marks a command that only reads.
+# Interface data condensed from runner-rs/src/hosts/hub_paths.rs, Apache-2.0, see NOTICE.
+: access ack agent alerts api assistant audit auth automation automations availability billing
+: board* bot bots brief browser calendar call catalog* changelog chat classify cloud company compute
+: computer computers* contacts context conversation credential db decision decisions doc docs email
+: event-types events external feedback file files finance find* fleet fleet-check gateway
+: general-manager github goal goals* grokbot group health history human improve inbound inbox
+: integration integrations* judge letter listen listening live login mail maintenance mcp meeting
+: meetings mention* message needs-you note notes* notice ok org origin outbound page page-history*
+: people permissions person pin pipeline pool products proposal queries reach recent* relay release
+: repo requirement risk risks rule rules run say seat service-key settings setup skill slack sleep
+: social stage stats status subscription support tag task tasks team template thread token tool
+: tools trigger turns* unnote update updates* upgrade usage webhook whoami*
+access: request stats*
+agent: pair
+agent pair: approve decline show*
+alerts: company confirm remove set show* test verify
+assistant: learn learned morning proposals propose read send withdraw
+auth: add list remove status use
+automation: create delete discard guide* held inbox list* question-sets recent-runs restore run
+automation: runs* show* stats* template templates* update versions*
+automations: create delete discard guide* held inbox list* question-sets recent-runs restore run
+automations: runs* show* stats* template templates* update versions*
+availability: approve book bookings* cancel create decline list* retry set-times slots* update
+billing: show*
+bot: access app-shot app-view archive branch browser-exit budget check copy create go-live
+bot: go-live-all list* mail model onboarded owners pause place profile quarantine-clear ready
+bot: recent* register release repo-create repos restore resume scope set setup-done show* status
+bot: task-model turns-at-once update
+bot status: history* list* set
+bots: access app-shot app-view archive branch browser-exit budget check copy create go-live
+bots: go-live-all list* mail model owners pause place profile quarantine-clear ready recent* release
+bots: repo-create repos restore resume scope setup-done show* status task-model turns-at-once update
+bots status: history* list* set
+browser: back click close download needs-you open press read* screenshot scroll type upload
+calendar: add cancel free* list* move schedule search* status* upcoming*
+call: bot end follow-up join leave list* note notes* retry show* start token
+call bot: add remove
+changelog: list mark-read
+chat: goal send
+cloud: replace set show*
+company: show*
+compute: get* list* move run show* stop
+computer: browser-exit list* performance* restart turns-at-once versions*
+contacts: activity* attribute describe* find* get* history* link link-type merge names* note owner
+contacts: record rules* self* status type types* unlink unmerge upsert
+contacts attribute: add
+contacts link-type: add
+contacts type: add
+context: search* show*
+conversation: show*
+credential: add cancel delete grant import list* login request revoke set update
+credential login: add delete edit share
+decision: ask outcome readout
+doc: archive ask ask-status fetch history* link-list list* read* search* write
+docs: links*
+email: archive attachment* attachment-file attachments* cancel discard draft draft-show*
+email: draft-update drafts* forward important inbox* label label-create label-delete label-rename
+email: labels* lint* mailboxes* mark-read mark-unread message* not-important not-spam original*
+email: policy reply search* send sends* spam star thread* trash unarchive unlabel unstar unsubscribe
+email: untrash
+events: tail
+external: sync
+feedback: give list* markers* reasons* remove rule rule-draft
+file: approved archive delete import link list* meta publish read* review search* show* signings*
+file: tag touch
+file meta: rm set
+files: add-link
+finance: act action* brief* inbox* metric* report* search*
+gateway: ads catalog* companies digest email-check fetch image job* listings people places reconcile
+gateway: reviews search seo social video video-status
+gateway ads: advertisers google linkedin meta tiktok
+gateway companies: jobs lookup search
+gateway listings: airbnb zillow
+gateway people: email search trace
+gateway seo: ai-answer backlinks keywords rankings serp traffic trends
+gateway social: instagram linkedin reddit tiktok x youtube
+general-manager: bot status
+github: check connect create-bot-repo disconnect finish installed status
+goal: auto checkin checkin-list* checkins company* create list* needs-you* read-back refresh save
+goal: show* status update
+goal checkin: list*
+grokbot: sync
+group: access delete list* update
+health: check* findings* metrics* ready* report
+history: list*
+human: access add availability* availability-set hours-set invite leaving* list* remove show*
+improve: ask-to brief decide decline propose show*
+inbound: audience code* create-email cursor* inboxes* list* read* search* wait*
+inbox: mark rules show*
+inbox rules: set show*
+letter: cancel list* quote send show*
+listening: items* save sources*
+live: brief stats*
+login: code copy fill
+mail: list* read*
+maintenance: run runs* set status*
+mcp: stats*
+meeting: approve delete dismiss granola import link pending read* restore search* unlink
+meeting granola: status* sync
+meetings: transcript
+message: list mark-read redact send
+needs-you: show*
+note: create delete list*
+notice: list*
+ok: use
+org: order reports-to show*
+origin: show*
+outbound: cancel confirm-sent list* policy* policy-set send show*
+page: access archive card data duplicate link list* publish show* unlink
+page data: get* list* rm set
+permissions: check* me* resource* show*
+pin: add list* remove update
+pipeline: create events* list* log* note remove save show* update
+pipeline note: add edit list* retire
+pool: add create delete list* remove set show*
+products: add list* show* update
+proposal: create decide list*
+reach: set show*
+relay: set status* wake-url
+relay wake-url: off set show*
+release: now schedule
+repo: claim default grant list* product-create refresh review revoke setup-command show tick untick
+requirement: add list* remove update
+risk: add link list* matter matters* obligations* show* unlink update
+risks: add link list* matter matters* obligations* show* unlink update
+rule: accept add appeal ask check due edit history* list* make ok read retire skip suggested*
+rule: withdraw
+rule due: add edit list* satisfied
+rules: accept add appeal ask check due edit history* list* make ok read retire skip suggested*
+rules: withdraw
+rules due: add edit list* satisfied
+run: export list* restart
+seat: close create list* update
+service-key: create list* revoke
+settings: burst-autoscale burst-rehome find* plan-exit-routing set show*
+setup: complete show
+skill: copy list submit
+slack: channel
+slack channel: add list* remove
+sleep: set status*
+social: accounts* analytics* comments* connect conversations* mentions* post post-delete post-get*
+social: post-update posts* queue-set queue-slots* reply-comment reply-dm reply-review reviews*
+social: status* upload
+stage: add move remove show* update
+stats: weekly*
+subscription: exit* list* set set-exit show*
+support: file report send
+tag: create list* show* update
+task: after answer approve ask attach cap caps* child close comment comment-delete comment-edit
+task: comment-moderate comment-withdraw context* create delete deleted* done file follow give label
+task: link list* meetings* model move queue readers reassign relate release request requester-remove
+task: requester-save requesters* restore run send-back show* snooze tree* unfollow unlink unrelate
+task: unsnooze update wait worktree
+task cap: set
+task readers: add list* remove
+task worktree: add attach setup
+tasks: after answer approve ask attach cap caps* child close comment comment-delete comment-edit
+tasks: comment-moderate comment-withdraw context* create delete deleted* done file follow give label
+tasks: link list* meetings* model move queue readers reassign relate release request
+tasks: requester-remove requester-save requesters* restore run send-back show* snooze tree* unfollow
+tasks: unlink unrelate unsnooze update wait worktree
+tasks cap: set
+tasks readers: add list* remove
+tasks worktree: add attach setup
+team: budget icon show*
+template: list*
+thread: bot-status* catch-up* create delete dm* dm-group edit follow home* link-slack list* members
+thread: open-earlier pin post react read reply search* show* slack-resume sub task unfollow unpin
+thread: unreact update upload
+thread members: add list* remove
+token: create list revoke
+tool: activity add call check classify create delete detail* edit find* google* guide* guide-archive
+tool: guide-write index level list* mcp mine paste propose-grant query-search remove report setting
+tool: show* sign-in template templates* ungroup update vendor* website
+tool mcp: add probe*
+tool mine: add list* remove
+tool setting: add change remove
+tool website: add delete edit show*
+trigger: create delete deliveries* delivery* list* recover relay replay rotate show* sign update
+trigger relay: create delete rotate
+update: create list* post redo settings show*
+upgrade: check start status*
+usage: limits* show*
+webhook: create delete enable example list* pause recover replay resume retry rotate send sends*
+webhook: show* update

@@ -1,0 +1,113 @@
+name: Verify development runner
+on:
+  push:
+    branches: [mchusma/runner-rust]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'ticoteam/runner-rust' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-rust'
+    runs-on: ubuntu-24.04
+    env:
+      REFERENCE: ${{ github.workspace }}/reference
+      TICO_FIXTURES: ${{ github.workspace }}/reference/runner-rs/tests/fixtures
+      FV_TRACE_DIR: ${{ github.workspace }}/.traces
+      CARGO_TERM_COLOR: never
+      BUILD_REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            contracts/runner
+            runner_support
+            runner-rs/src
+            runner-rs/tests/fixtures
+            runner-rs/harnesses
+          persist-credentials: false
+      - name: Worker and compiler
+        run: |
+          uname -sm
+          nproc
+          grep MemTotal /proc/meminfo
+          df -h --output=avail /
+          rustc -Vv
+          mkdir .traces
+          python3 scripts/sample.py --self-check
+      - name: Render recorded checkpoint measurements
+        if: hashFiles('docs/results/ci-checkpoint*.json') != ''
+        run: |
+          mkdir reports
+          for series in docs/results/ci-checkpoint*.json; do
+            python3 scripts/sample.py report_generation python3 scripts/ci_report.py "$series" > "reports/$(basename "$series" .json).md"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: hashFiles('reports/*.md') != ''
+        with:
+          name: checkpoint-reports
+          path: reports/*.md
+          if-no-files-found: error
+      - name: Locked build
+        id: build
+        run: python3 scripts/sample.py build cargo build --locked
+      - name: Synthetic tests
+        shell: bash
+        run: |
+          set -o pipefail
+          export DRAIN_METRICS="$RUNNER_TEMP/update-drain.json"
+          export DRAIN_START_METRICS="$RUNNER_TEMP/start-drain.json"
+          python3 scripts/sample.py tests cargo test --locked --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/runner-tests.log"
+      - name: Retain managed drain timing samples
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: update-drain
+          path: |
+            ${{ runner.temp }}/update-drain.json
+            ${{ runner.temp }}/start-drain.json
+          if-no-files-found: error
+      - name: Map reference assertions
+        if: always() && hashFiles('reference/runner-rs/src/main.rs') != ''
+        run: |
+          python3 scripts/sample.py inventory python3 scripts/coverage.py "$RUNNER_TEMP/runner-tests.log" > coverage.md
+          head -25 coverage.md
+          python3 scripts/test_coverage.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && hashFiles('coverage.md') != ''
+        with:
+          name: test-inventory
+          path: coverage.md
+          if-no-files-found: error
+      - name: Check traces and negative controls
+        if: always() && hashFiles('.traces/*.jsonl') != ''
+        run: |
+          python3 scripts/sample.py proof_setup npm install --prefix "$RUNNER_TEMP/proofs" --ignore-scripts --no-audit --no-fund everystate@0.4.14
+          PATH="$RUNNER_TEMP/proofs/node_modules/.bin:$PATH" python3 scripts/sample.py proofs python3 scripts/proof.py
+      - name: Check paced Pi marker accounting
+        if: always() && !cancelled()
+        run: python3 scripts/sample.py pi_marker_checks python3 scripts/test_pi_latency.py
+      - name: Validate CI report controls
+        if: always()
+        run: python3 scripts/sample.py report_checks python3 scripts/test_ci_report.py
+      - name: Clippy
+        if: always() && steps.build.outcome == 'success'
+        run: python3 scripts/sample.py clippy cargo clippy --locked --all-targets --keep-going -- -D warnings
+      - name: Formatting
+        if: always() && hashFiles('Cargo.toml') != ''
+        run: |
+          python3 scripts/sample.py formatting cargo fmt --all
+          git diff -- src tests examples > "$RUNNER_TEMP/format.patch"
+          git diff --exit-code --stat -- src tests examples
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: formatting-review
+          path: ${{ runner.temp }}/format.patch
+          if-no-files-found: ignore

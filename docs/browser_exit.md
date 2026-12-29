@@ -1,0 +1,9 @@
+# Browser exit in a synthetic runner
+
+This fixture exercises the receiver role against the same loopback hub as the supervisor. A local Boolean `integrations.browser_exit_fixture` enables the offer at position 17. A heartbeat must accept the name and explicitly select `browser_exit`. Changing selection closes the listener and cancels in-flight reads. The default configuration opens no socket.
+
+The [channel owner](../src/integrations/channels.rs) handles both model and browser WebSockets. Only model control messages carry the model header. Every connection has the original loopback peer. Names from frames never determine a network address. A browser open can use the implicit browser kind. Only the label `browser.invalid` on port 80 can select the simulated site. The [renderer](../src/integrations/browser/managed/window.rs) reads one bounded, fixed-format HTTP request, then uses the same titles and labels as the in-memory managed browser. Serving a page involves no DNS, external site, TCP forwarding, proxy configuration or local file.
+
+The [managed test](../tests/model_fixture.rs) exercises a disabled offer, an unselected offer, explicit selection, an ignored cross-kind notice, a refused destination, two fragmented GETs and a missing page. It checks the exact bytes for both pages. It leaves one accepted read pending before removing selection and expects both sockets to close. The synthetic model provider must receive no calls during this sequence.
+
+This covers part of the [pinned open and selection protocol](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/browser_exit.rs#L789-L960). The fixture does not implement the system browser wrapper, network sharing, site dialing, public address discovery, TLS, bot-side proxy lifecycle, or arbitrary bidirectional traffic. Reconnect timing, concurrent saturation and ticket replay prevention remain unverified. These gaps remain open in the comparison.

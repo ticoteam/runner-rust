@@ -1,0 +1,50 @@
+[package]
+name = "runner-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+aho-corasick = "1"
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+futures-util = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+libc = "0.2"
+regex = "1"
+rusqlite = { version = "0.41", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yaml-rust2 = "0.10"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+toml = "0.9"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = "0.29.0"
+
+# Keep file and line numbers in backtraces. Dropping all test debug data cut
+# the measured cache archive by two thirds. See docs/test_profile.md. For a
+# debugger session, set CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = "debuginfo"
+
+[[bin]]
+name = "tico-runner"
+path = "src/main.rs"

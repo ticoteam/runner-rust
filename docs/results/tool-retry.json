@@ -1,0 +1,3470 @@
+[
+  {
+    "turns": 1,
+    "mix": "python-controls",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5320,
+    "runner_rss_kib": 20164,
+    "admitted_ms": 28.559672000028513,
+    "first_completed_ms": 20039.910512999995,
+    "last_completed_ms": 20039.91224500004,
+    "wall_s": 20.04845836300001,
+    "user_s": 0.14102299999999998,
+    "system_s": 0.123121,
+    "cpu_cores": 0.013175277381301554,
+    "maxrss_kib": 21988,
+    "in_blocks": 0,
+    "out_blocks": 10200,
+    "voluntary": 10888,
+    "involuntary": 16,
+    "starts": 1,
+    "completions": 1,
+    "events": 347,
+    "releases": 0,
+    "tool_rows": 8,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 2000,
+    "delta_rows": 334,
+    "uploads": 342,
+    "row_width": [
+      6,
+      6,
+      6,
+      16
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.073,
+      0.07877,
+      0.08767,
+      0.27517
+    ],
+    "precommit_ms": [
+      30.3221,
+      50.63169,
+      52.37662,
+      164.21202
+    ],
+    "queue_ms": [
+      0.3342,
+      5.45614,
+      48.9644,
+      50.12398
+    ],
+    "send_ms": [
+      3.24055,
+      3.42833,
+      3.45682,
+      3.5682
+    ],
+    "total_ms": [
+      33.86801,
+      54.99195,
+      93.91466,
+      208.88324
+    ],
+    "first_ms": [
+      4.90235,
+      4.90235,
+      4.90235,
+      4.90235
+    ],
+    "first_precommit_ms": [
+      1.38699,
+      1.38699,
+      1.38699,
+      1.38699
+    ],
+    "tool_ms": [
+      4.55405,
+      8.54564,
+      8.54564,
+      8.54564
+    ],
+    "first_start_ms": [
+      4.34512,
+      4.34512,
+      4.34512,
+      4.34512
+    ],
+    "tool_from_commit_ms": [
+      3.73117,
+      7.19189,
+      7.19189,
+      7.19189
+    ],
+    "first_end_ms": [
+      8.21162,
+      8.21162,
+      8.21162,
+      8.21162
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.071110332000046,
+    "harness_user_s": 0.06142199999999999,
+    "harness_system_s": 0.039878,
+    "harness_cpu_cores": 0.0050470551117689786,
+    "harness_maxrss_kib": 23524,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1810,
+    "harness_involuntary": 1
+  },
+  {
+    "turns": 1,
+    "mix": "python-retry",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5392,
+    "runner_rss_kib": 20244,
+    "admitted_ms": 36.93006899999318,
+    "first_completed_ms": 20048.458452000035,
+    "last_completed_ms": 20048.459594000007,
+    "wall_s": 20.056947228000013,
+    "user_s": 0.132596,
+    "system_s": 0.116203,
+    "cpu_cores": 0.012404629536675961,
+    "maxrss_kib": 21292,
+    "in_blocks": 0,
+    "out_blocks": 9952,
+    "voluntary": 10674,
+    "involuntary": 5,
+    "starts": 1,
+    "completions": 1,
+    "events": 348,
+    "releases": 0,
+    "replayed": 1,
+    "retry_receipt_ms": [
+      1004.269023
+    ],
+    "tool_rows": 8,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 2000,
+    "delta_rows": 335,
+    "uploads": 326,
+    "row_width": [
+      6,
+      6,
+      6,
+      14
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06323,
+      0.07623,
+      0.08157,
+      0.6203
+    ],
+    "precommit_ms": [
+      30.29847,
+      51.39568,
+      52.62898,
+      143.5991
+    ],
+    "queue_ms": [
+      0.31341,
+      54.85735,
+      779.03681,
+      956.8603
+    ],
+    "send_ms": [
+      3.22105,
+      3.49017,
+      3.53646,
+      3.60889
+    ],
+    "total_ms": [
+      33.99669,
+      112.04179,
+      813.00388,
+      1012.97946
+    ],
+    "first_ms": [
+      5.1925,
+      5.1925,
+      5.1925,
+      5.1925
+    ],
+    "first_precommit_ms": [
+      1.64776,
+      1.64776,
+      1.64776,
+      1.64776
+    ],
+    "tool_ms": [
+      4.38572,
+      1012.98518,
+      1012.98518,
+      1012.98518
+    ],
+    "first_start_ms": [
+      4.30408,
+      4.30408,
+      4.30408,
+      4.30408
+    ],
+    "tool_from_commit_ms": [
+      3.68732,
+      1011.66047,
+      1011.66047,
+      1011.66047
+    ],
+    "first_end_ms": [
+      1012.98518,
+      1012.98518,
+      1012.98518,
+      1012.98518
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.07767775100001,
+    "harness_user_s": 0.070987,
+    "harness_system_s": 0.022803000000000004,
+    "harness_cpu_cores": 0.004671356974803951,
+    "harness_maxrss_kib": 23212,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1782,
+    "harness_involuntary": 1
+  },
+  {
+    "turns": 1,
+    "mix": "python-buffered",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5320,
+    "runner_rss_kib": 20208,
+    "admitted_ms": 25.134452000031615,
+    "first_completed_ms": 20036.390034000022,
+    "last_completed_ms": 20036.391315999994,
+    "wall_s": 20.044771486000002,
+    "user_s": 0.122498,
+    "system_s": 0.11602399999999999,
+    "cpu_cores": 0.011899462169802855,
+    "maxrss_kib": 21352,
+    "in_blocks": 0,
+    "out_blocks": 9952,
+    "voluntary": 10678,
+    "involuntary": 6,
+    "starts": 1,
+    "completions": 1,
+    "events": 348,
+    "releases": 0,
+    "replayed": 1,
+    "retry_receipt_ms": [
+      1004.568425
+    ],
+    "tool_rows": 8,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 2000,
+    "delta_rows": 335,
+    "uploads": 326,
+    "row_width": [
+      6,
+      6,
+      6,
+      9
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06361,
+      0.07593,
+      0.07952,
+      0.19435
+    ],
+    "precommit_ms": [
+      30.29411,
+      51.38145,
+      58.45545,
+      97.69184
+    ],
+    "queue_ms": [
+      0.28518,
+      54.04792,
+      777.99374,
+      956.87051
+    ],
+    "send_ms": [
+      3.22843,
+      3.59992,
+      3.59992,
+      3.77254
+    ],
+    "total_ms": [
+      33.92661,
+      96.69397,
+      812.92713,
+      1012.90456
+    ],
+    "first_ms": [
+      4.65939,
+      4.65939,
+      4.65939,
+      4.65939
+    ],
+    "first_precommit_ms": [
+      1.17862,
+      1.17862,
+      1.17862,
+      1.17862
+    ],
+    "tool_ms": [
+      4.07275,
+      1012.91582,
+      1012.91582,
+      1012.91582
+    ],
+    "first_start_ms": [
+      3.95872,
+      3.95872,
+      3.95872,
+      3.95872
+    ],
+    "tool_from_commit_ms": [
+      3.50223,
+      1011.93201,
+      1011.93201,
+      1011.93201
+    ],
+    "first_end_ms": [
+      1012.91582,
+      1012.91582,
+      1012.91582,
+      1012.91582
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.066207437000003,
+    "harness_user_s": 0.077915,
+    "harness_system_s": 0.013691000000000002,
+    "harness_cpu_cores": 0.0045651875317050715,
+    "harness_maxrss_kib": 23016,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1795,
+    "harness_involuntary": 1
+  },
+  {
+    "turns": 1,
+    "mix": "python-delayed",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5280,
+    "runner_rss_kib": 20176,
+    "admitted_ms": 26.861594000024525,
+    "first_completed_ms": 20839.03736100001,
+    "last_completed_ms": 20839.040005000017,
+    "wall_s": 20.847371189,
+    "user_s": 0.11442999999999999,
+    "system_s": 0.146777,
+    "cpu_cores": 0.012529493413434515,
+    "maxrss_kib": 21356,
+    "in_blocks": 0,
+    "out_blocks": 9936,
+    "voluntary": 10758,
+    "involuntary": 4,
+    "starts": 1,
+    "completions": 1,
+    "events": 346,
+    "releases": 0,
+    "replayed": 1,
+    "retry_receipt_ms": [
+      1004.09234
+    ],
+    "tool_rows": 8,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 2000,
+    "delta_rows": 333,
+    "uploads": 326,
+    "row_width": [
+      6,
+      6,
+      7,
+      16
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06258,
+      0.07559,
+      0.08457,
+      0.38426
+    ],
+    "precommit_ms": [
+      30.31065,
+      51.42206,
+      79.9972,
+      179.09987
+    ],
+    "queue_ms": [
+      0.28645,
+      51.19351,
+      577.72217,
+      757.63491
+    ],
+    "send_ms": [
+      3.30767,
+      3.3987,
+      3.62891,
+      3.86746
+    ],
+    "total_ms": [
+      34.02487,
+      105.21809,
+      612.64257,
+      812.44178
+    ],
+    "first_ms": [
+      4.68941,
+      4.68941,
+      4.68941,
+      4.68941
+    ],
+    "first_precommit_ms": [
+      1.24876,
+      1.24876,
+      1.24876,
+      1.24876
+    ],
+    "tool_ms": [
+      4.32589,
+      812.50385,
+      812.50385,
+      812.50385
+    ],
+    "first_start_ms": [
+      4.40619,
+      4.40619,
+      4.40619,
+      4.40619
+    ],
+    "tool_from_commit_ms": [
+      3.69847,
+      811.96302,
+      811.96302,
+      811.96302
+    ],
+    "first_end_ms": [
+      812.50385,
+      812.50385,
+      812.50385,
+      812.50385
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.870810753,
+    "harness_user_s": 0.085344,
+    "harness_system_s": 0.019558999999999997,
+    "harness_cpu_cores": 0.005026302104000492,
+    "harness_maxrss_kib": 23020,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1819,
+    "harness_involuntary": 4
+  },
+  {
+    "turns": 10,
+    "mix": "python-controls",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 105112,
+    "runner_rss_kib": 21888,
+    "admitted_ms": 86.78879100000358,
+    "first_completed_ms": 20138.758602999984,
+    "last_completed_ms": 20273.945147999995,
+    "wall_s": 20.30666981600001,
+    "user_s": 0.8521099999999999,
+    "system_s": 0.547491,
+    "cpu_cores": 0.06892321649398306,
+    "maxrss_kib": 22544,
+    "in_blocks": 0,
+    "out_blocks": 44560,
+    "voluntary": 69827,
+    "involuntary": 410,
+    "starts": 10,
+    "completions": 10,
+    "events": 3489,
+    "releases": 0,
+    "tool_rows": 80,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 20000,
+    "delta_rows": 3359,
+    "uploads": 480,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      4,
+      4,
+      4
+    ],
+    "late_ms": [
+      0.06048,
+      0.06477,
+      0.07632,
+      0.52108
+    ],
+    "precommit_ms": [
+      30.22206,
+      51.31066,
+      51.94007,
+      75.55909
+    ],
+    "queue_ms": [
+      246.96315,
+      478.43504,
+      499.33088,
+      517.41416
+    ],
+    "send_ms": [
+      3.38177,
+      5.1315,
+      9.68058,
+      81.40856
+    ],
+    "total_ms": [
+      277.64965,
+      507.67916,
+      540.14129,
+      581.34606
+    ],
+    "first_ms": [
+      32.85408,
+      72.38958,
+      72.38958,
+      72.38958
+    ],
+    "first_precommit_ms": [
+      0.27286,
+      34.63338,
+      34.63338,
+      34.63338
+    ],
+    "tool_ms": [
+      7.79371,
+      11.88471,
+      28.56022,
+      28.56022
+    ],
+    "first_start_ms": [
+      4.20955,
+      5.64241,
+      5.64241,
+      5.64241
+    ],
+    "tool_from_commit_ms": [
+      6.86591,
+      11.00955,
+      18.59655,
+      18.59655
+    ],
+    "first_end_ms": [
+      8.81088,
+      11.88471,
+      11.88471,
+      11.88471
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.37443231000003,
+    "harness_user_s": 0.16074899999999998,
+    "harness_system_s": 0.045852000000000004,
+    "harness_cpu_cores": 0.010140208907739607,
+    "harness_maxrss_kib": 38612,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 3036,
+    "harness_involuntary": 46
+  },
+  {
+    "turns": 10,
+    "mix": "python-retry",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 106352,
+    "runner_rss_kib": 21988,
+    "admitted_ms": 286.7878519999749,
+    "first_completed_ms": 20301.63757700001,
+    "last_completed_ms": 20373.89591300001,
+    "wall_s": 20.39701431399999,
+    "user_s": 0.981154,
+    "system_s": 0.622242,
+    "cpu_cores": 0.0786093481779571,
+    "maxrss_kib": 22784,
+    "in_blocks": 0,
+    "out_blocks": 44112,
+    "voluntary": 69631,
+    "involuntary": 196,
+    "starts": 10,
+    "completions": 10,
+    "events": 3484,
+    "releases": 0,
+    "replayed": 10,
+    "retry_receipt_ms": [
+      1003.588412,
+      1003.615973,
+      1004.397354,
+      1005.635248,
+      1005.906253,
+      1006.266061,
+      1006.29153,
+      1006.467621,
+      1006.997979,
+      1007.007427
+    ],
+    "tool_rows": 80,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 20000,
+    "delta_rows": 3354,
+    "uploads": 457,
+    "row_width": [
+      6,
+      6,
+      6,
+      9
+    ],
+    "first_row_width": [
+      1,
+      7,
+      7,
+      7
+    ],
+    "late_ms": [
+      0.06214,
+      0.06794,
+      0.07407,
+      2.42186
+    ],
+    "precommit_ms": [
+      30.24373,
+      51.36453,
+      57.38324,
+      92.80267
+    ],
+    "queue_ms": [
+      250.98916,
+      490.08107,
+      780.10824,
+      960.17735
+    ],
+    "send_ms": [
+      3.51958,
+      9.88659,
+      13.60358,
+      20.5898
+    ],
+    "total_ms": [
+      284.76493,
+      528.33033,
+      818.00547,
+      1017.96388
+    ],
+    "first_ms": [
+      43.81918,
+      90.72916,
+      90.72916,
+      90.72916
+    ],
+    "first_precommit_ms": [
+      11.2493,
+      66.85837,
+      66.85837,
+      66.85837
+    ],
+    "tool_ms": [
+      9.21152,
+      1014.77359,
+      1017.96956,
+      1017.96956
+    ],
+    "first_start_ms": [
+      4.3715,
+      4.69249,
+      4.69249,
+      4.69249
+    ],
+    "tool_from_commit_ms": [
+      8.17374,
+      1013.72033,
+      1017.25493,
+      1017.25493
+    ],
+    "first_end_ms": [
+      1014.74551,
+      1017.96956,
+      1017.96956,
+      1017.96956
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.46419984399995,
+    "harness_user_s": 0.181846,
+    "harness_system_s": 0.05790499999999999,
+    "harness_cpu_cores": 0.011715630311844045,
+    "harness_maxrss_kib": 38636,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 3331,
+    "harness_involuntary": 58
+  },
+  {
+    "turns": 10,
+    "mix": "python-buffered",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 104460,
+    "runner_rss_kib": 21816,
+    "admitted_ms": 89.06437899997854,
+    "first_completed_ms": 20092.441460999966,
+    "last_completed_ms": 20217.911276999985,
+    "wall_s": 20.262697348000017,
+    "user_s": 0.943413,
+    "system_s": 0.558074,
+    "cpu_cores": 0.07410104263084208,
+    "maxrss_kib": 22712,
+    "in_blocks": 0,
+    "out_blocks": 44160,
+    "voluntary": 68842,
+    "involuntary": 867,
+    "starts": 10,
+    "completions": 10,
+    "events": 3480,
+    "releases": 0,
+    "replayed": 10,
+    "retry_receipt_ms": [
+      1003.708293,
+      1003.978252,
+      1004.182928,
+      1004.300208,
+      1004.681703,
+      1005.075496,
+      1005.085816,
+      1005.418193,
+      1005.472409,
+      1009.064149
+    ],
+    "tool_rows": 80,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 20000,
+    "delta_rows": 3350,
+    "uploads": 462,
+    "row_width": [
+      6,
+      6,
+      6,
+      14
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.061,
+      0.06536,
+      0.10739,
+      1.07943
+    ],
+    "precommit_ms": [
+      30.23567,
+      51.38643,
+      52.41206,
+      142.89245
+    ],
+    "queue_ms": [
+      251.85767,
+      491.67119,
+      778.83717,
+      961.64677
+    ],
+    "send_ms": [
+      3.40761,
+      6.11394,
+      16.20282,
+      30.61962
+    ],
+    "total_ms": [
+      284.82401,
+      528.96029,
+      819.93506,
+      1019.90908
+    ],
+    "first_ms": [
+      33.95864,
+      43.63287,
+      43.63287,
+      43.63287
+    ],
+    "first_precommit_ms": [
+      0.29425,
+      4.12421,
+      4.12421,
+      4.12421
+    ],
+    "tool_ms": [
+      7.84305,
+      1015.16878,
+      1019.92052,
+      1019.92052
+    ],
+    "first_start_ms": [
+      4.25257,
+      4.51104,
+      4.51104,
+      4.51104
+    ],
+    "tool_from_commit_ms": [
+      6.88028,
+      1014.20685,
+      1018.95748,
+      1018.95748
+    ],
+    "first_end_ms": [
+      1014.70685,
+      1019.92052,
+      1019.92052,
+      1019.92052
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.336790156999996,
+    "harness_user_s": 0.16766699999999998,
+    "harness_system_s": 0.060846000000000004,
+    "harness_cpu_cores": 0.011236433981758179,
+    "harness_maxrss_kib": 38864,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 3048,
+    "harness_involuntary": 73
+  },
+  {
+    "turns": 10,
+    "mix": "python-delayed",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 104720,
+    "runner_rss_kib": 22096,
+    "admitted_ms": 104.81380599998147,
+    "first_completed_ms": 20912.37758599999,
+    "last_completed_ms": 20988.11329900002,
+    "wall_s": 21.012784553000017,
+    "user_s": 0.876867,
+    "system_s": 0.622834,
+    "cpu_cores": 0.07137088357886799,
+    "maxrss_kib": 23028,
+    "in_blocks": 0,
+    "out_blocks": 44392,
+    "voluntary": 68195,
+    "involuntary": 395,
+    "starts": 10,
+    "completions": 10,
+    "events": 3490,
+    "releases": 0,
+    "replayed": 10,
+    "retry_receipt_ms": [
+      1004.168816,
+      1004.485493,
+      1004.522773,
+      1004.614863,
+      1004.729602,
+      1004.779736,
+      1004.886973,
+      1005.885763,
+      1007.642654,
+      1009.925871
+    ],
+    "tool_rows": 80,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 20000,
+    "delta_rows": 3360,
+    "uploads": 470,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "late_ms": [
+      0.06102,
+      0.06565,
+      0.07325,
+      0.64288
+    ],
+    "precommit_ms": [
+      24.51509,
+      51.50874,
+      52.29004,
+      77.6726
+    ],
+    "queue_ms": [
+      249.71235,
+      485.51106,
+      579.38617,
+      762.70241
+    ],
+    "send_ms": [
+      3.38424,
+      5.53422,
+      9.78936,
+      30.65558
+    ],
+    "total_ms": [
+      279.38464,
+      517.14367,
+      620.67448,
+      820.54139
+    ],
+    "first_ms": [
+      32.7761,
+      63.84835,
+      63.84835,
+      63.84835
+    ],
+    "first_precommit_ms": [
+      0.27407,
+      18.34058,
+      18.34058,
+      18.34058
+    ],
+    "tool_ms": [
+      4.17277,
+      815.69814,
+      820.57274,
+      820.57274
+    ],
+    "first_start_ms": [
+      4.1892,
+      6.04966,
+      6.04966,
+      6.04966
+    ],
+    "tool_from_commit_ms": [
+      3.63662,
+      815.34054,
+      820.27297,
+      820.27297
+    ],
+    "first_end_ms": [
+      815.18565,
+      820.57274,
+      820.57274,
+      820.57274
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 21.08421417400001,
+    "harness_user_s": 0.183402,
+    "harness_system_s": 0.039491,
+    "harness_cpu_cores": 0.010571558330822708,
+    "harness_maxrss_kib": 38860,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 3268,
+    "harness_involuntary": 61
+  },
+  {
+    "turns": 30,
+    "mix": "python-controls",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 329132,
+    "runner_rss_kib": 24376,
+    "admitted_ms": 243.07272499999044,
+    "first_completed_ms": 20263.943045999953,
+    "last_completed_ms": 20502.617006999968,
+    "wall_s": 20.553418790999956,
+    "user_s": 3.004838,
+    "system_s": 2.125588,
+    "cpu_cores": 0.24961423946883907,
+    "maxrss_kib": 26692,
+    "in_blocks": 0,
+    "out_blocks": 121872,
+    "voluntary": 197496,
+    "involuntary": 1527,
+    "starts": 30,
+    "completions": 30,
+    "events": 10470,
+    "releases": 0,
+    "tool_rows": 240,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 60000,
+    "delta_rows": 10080,
+    "uploads": 842,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      1,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06423,
+      0.07275,
+      0.09064,
+      1.83045
+    ],
+    "precommit_ms": [
+      22.46315,
+      51.20454,
+      51.55685,
+      67.30736
+    ],
+    "queue_ms": [
+      487.66806,
+      948.20419,
+      993.94796,
+      1002.28465
+    ],
+    "send_ms": [
+      3.62954,
+      7.95107,
+      25.07891,
+      93.13074
+    ],
+    "total_ms": [
+      524.64669,
+      976.09353,
+      1025.82166,
+      1072.55369
+    ],
+    "first_ms": [
+      99.8229,
+      155.77027,
+      160.27836,
+      160.27836
+    ],
+    "first_precommit_ms": [
+      0.27659,
+      8.75541,
+      23.94926,
+      23.94926
+    ],
+    "tool_ms": [
+      8.60863,
+      16.85412,
+      18.56919,
+      18.72428
+    ],
+    "first_start_ms": [
+      5.57024,
+      9.06423,
+      10.09041,
+      10.09041
+    ],
+    "tool_from_commit_ms": [
+      7.76524,
+      16.03851,
+      17.86074,
+      17.93704
+    ],
+    "first_end_ms": [
+      11.57163,
+      17.31648,
+      18.56322,
+      18.56322
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.76028715299998,
+    "harness_user_s": 0.393518,
+    "harness_system_s": 0.12524,
+    "harness_cpu_cores": 0.024987997332447134,
+    "harness_maxrss_kib": 71880,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5392,
+    "harness_voluntary": 6850,
+    "harness_involuntary": 223
+  },
+  {
+    "turns": 30,
+    "mix": "python-retry",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 330324,
+    "runner_rss_kib": 24368,
+    "admitted_ms": 251.54991200002996,
+    "first_completed_ms": 20263.936491000037,
+    "last_completed_ms": 20502.489660000036,
+    "wall_s": 20.554280354000014,
+    "user_s": 2.631048,
+    "system_s": 1.7915169999999998,
+    "cpu_cores": 0.21516515897572333,
+    "maxrss_kib": 27136,
+    "in_blocks": 0,
+    "out_blocks": 121392,
+    "voluntary": 199467,
+    "involuntary": 1581,
+    "starts": 30,
+    "completions": 30,
+    "events": 10470,
+    "releases": 0,
+    "replayed": 30,
+    "retry_receipt_ms": [
+      1003.941182,
+      1003.973856,
+      1004.141917,
+      1004.229013,
+      1004.491819,
+      1004.718725,
+      1004.764081,
+      1005.128783,
+      1005.195321,
+      1005.465715,
+      1005.478194,
+      1005.613606,
+      1005.620693,
+      1005.910425,
+      1005.914285,
+      1006.191985,
+      1007.159361,
+      1007.224858,
+      1007.379614,
+      1007.384712,
+      1007.410826,
+      1007.463079,
+      1007.79468,
+      1007.794724,
+      1007.850974,
+      1007.926192,
+      1009.031317,
+      1010.26863,
+      1010.60587,
+      1011.022396
+    ],
+    "tool_rows": 240,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 60000,
+    "delta_rows": 10080,
+    "uploads": 814,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      2,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06122,
+      0.06659,
+      0.0715,
+      0.5171
+    ],
+    "precommit_ms": [
+      22.05684,
+      51.09281,
+      51.66282,
+      60.57836
+    ],
+    "queue_ms": [
+      491.20185,
+      947.55693,
+      993.1337,
+      1001.65086
+    ],
+    "send_ms": [
+      3.55598,
+      6.52417,
+      24.41612,
+      93.30132
+    ],
+    "total_ms": [
+      524.70262,
+      976.06687,
+      1026.22371,
+      1059.0596
+    ],
+    "first_ms": [
+      97.92991,
+      161.85565,
+      172.03657,
+      172.03657
+    ],
+    "first_precommit_ms": [
+      0.30369,
+      17.01489,
+      25.20678,
+      25.20678
+    ],
+    "tool_ms": [
+      7.70849,
+      1017.01025,
+      1022.33712,
+      1023.09696
+    ],
+    "first_start_ms": [
+      4.51572,
+      5.98008,
+      6.66338,
+      6.66338
+    ],
+    "tool_from_commit_ms": [
+      7.03936,
+      1016.13267,
+      1021.34552,
+      1022.07872
+    ],
+    "first_end_ms": [
+      1016.50743,
+      1022.71758,
+      1023.09696,
+      1023.09696
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.761109887999964,
+    "harness_user_s": 0.367993,
+    "harness_system_s": 0.12039599999999998,
+    "harness_cpu_cores": 0.023524224024376053,
+    "harness_maxrss_kib": 72164,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5392,
+    "harness_voluntary": 6409,
+    "harness_involuntary": 227
+  },
+  {
+    "turns": 30,
+    "mix": "python-buffered",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 331216,
+    "runner_rss_kib": 24496,
+    "admitted_ms": 251.2772090000226,
+    "first_completed_ms": 20283.478709999996,
+    "last_completed_ms": 20515.690581000003,
+    "wall_s": 20.57807384800003,
+    "user_s": 2.407734,
+    "system_s": 1.7323529999999998,
+    "cpu_cores": 0.20118923814642503,
+    "maxrss_kib": 26852,
+    "in_blocks": 0,
+    "out_blocks": 121488,
+    "voluntary": 196685,
+    "involuntary": 1401,
+    "starts": 30,
+    "completions": 30,
+    "events": 10470,
+    "releases": 0,
+    "replayed": 30,
+    "retry_receipt_ms": [
+      1004.38166,
+      1004.504837,
+      1004.57137,
+      1005.000731,
+      1005.005961,
+      1005.040958,
+      1005.334029,
+      1005.338553,
+      1006.155172,
+      1006.22075,
+      1006.224198,
+      1006.588126,
+      1006.984999,
+      1008.024259,
+      1008.245932,
+      1008.650224,
+      1009.311527,
+      1009.626962,
+      1009.784811,
+      1009.805618,
+      1009.820855,
+      1010.361235,
+      1011.225373,
+      1012.03335,
+      1012.70468,
+      1013.040569,
+      1013.713792,
+      1014.662791,
+      1014.804697,
+      1015.416082
+    ],
+    "tool_rows": 240,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 60000,
+    "delta_rows": 10080,
+    "uploads": 814,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      3,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06033,
+      0.06542,
+      0.1328,
+      0.90164
+    ],
+    "precommit_ms": [
+      27.82262,
+      51.04092,
+      51.45022,
+      75.49675
+    ],
+    "queue_ms": [
+      490.49091,
+      949.5402,
+      998.28718,
+      1002.42901
+    ],
+    "send_ms": [
+      3.54926,
+      12.49025,
+      22.81645,
+      93.07216
+    ],
+    "total_ms": [
+      524.98515,
+      977.65548,
+      1025.81686,
+      1069.56924
+    ],
+    "first_ms": [
+      107.93733,
+      159.35882,
+      169.80062,
+      169.80062
+    ],
+    "first_precommit_ms": [
+      0.27409,
+      27.6487,
+      28.12116,
+      28.12116
+    ],
+    "tool_ms": [
+      10.82761,
+      1024.575,
+      1033.691,
+      1036.3481
+    ],
+    "first_start_ms": [
+      4.58788,
+      7.5644,
+      9.726,
+      9.726
+    ],
+    "tool_from_commit_ms": [
+      10.01516,
+      1023.77482,
+      1032.95329,
+      1035.58181
+    ],
+    "first_end_ms": [
+      1023.00335,
+      1034.35011,
+      1036.3481,
+      1036.3481
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.785961248000035,
+    "harness_user_s": 0.367048,
+    "harness_system_s": 0.11572999999999999,
+    "harness_cpu_cores": 0.023226157031657677,
+    "harness_maxrss_kib": 72060,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5400,
+    "harness_voluntary": 6960,
+    "harness_involuntary": 284
+  },
+  {
+    "turns": 30,
+    "mix": "python-delayed",
+    "round": 1,
+    "revision": "0b32a3e70c967cf206ef199e04996eb320f06f6c",
+    "run": "52380174847",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 329884,
+    "runner_rss_kib": 24368,
+    "admitted_ms": 241.8487190000178,
+    "first_completed_ms": 21055.390474999967,
+    "last_completed_ms": 21286.679473000047,
+    "wall_s": 21.35109519599996,
+    "user_s": 2.221865,
+    "system_s": 1.6138,
+    "cpu_cores": 0.17964722487484372,
+    "maxrss_kib": 28784,
+    "in_blocks": 0,
+    "out_blocks": 120784,
+    "voluntary": 195084,
+    "involuntary": 1588,
+    "starts": 30,
+    "completions": 30,
+    "events": 10338,
+    "releases": 0,
+    "replayed": 30,
+    "retry_receipt_ms": [
+      1003.88461,
+      1004.397296,
+      1004.458578,
+      1004.483155,
+      1004.554141,
+      1004.665618,
+      1005.422244,
+      1005.428804,
+      1005.846081,
+      1006.203309,
+      1006.226512,
+      1006.344693,
+      1006.405246,
+      1007.002512,
+      1007.074279,
+      1007.881085,
+      1007.918948,
+      1008.196149,
+      1008.351137,
+      1008.858889,
+      1009.304632,
+      1009.522703,
+      1011.179293,
+      1011.215643,
+      1012.048624,
+      1012.243906,
+      1012.714657,
+      1012.836561,
+      1013.101822,
+      1013.477439
+    ],
+    "tool_rows": 240,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 60000,
+    "delta_rows": 9948,
+    "uploads": 844,
+    "row_width": [
+      6,
+      6,
+      6,
+      38
+    ],
+    "first_row_width": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "late_ms": [
+      0.05967,
+      0.06488,
+      0.10297,
+      0.80577
+    ],
+    "precommit_ms": [
+      30.22944,
+      51.2224,
+      181.99867,
+      385.69231
+    ],
+    "queue_ms": [
+      506.72276,
+      954.64536,
+      1001.72735,
+      1212.33205
+    ],
+    "send_ms": [
+      3.52648,
+      33.19785,
+      70.56098,
+      93.08681
+    ],
+    "total_ms": [
+      538.13144,
+      1004.23833,
+      1181.61351,
+      1427.03661
+    ],
+    "first_ms": [
+      98.55757,
+      155.98381,
+      175.69134,
+      175.69134
+    ],
+    "first_precommit_ms": [
+      0.27396,
+      15.02446,
+      17.05678,
+      17.05678
+    ],
+    "tool_ms": [
+      4.37412,
+      820.51941,
+      827.96689,
+      831.58172
+    ],
+    "first_start_ms": [
+      4.60958,
+      8.09269,
+      8.82278,
+      8.82278
+    ],
+    "tool_from_commit_ms": [
+      3.83723,
+      820.27105,
+      827.71762,
+      831.27006
+    ],
+    "first_end_ms": [
+      819.42311,
+      828.14039,
+      831.58172,
+      831.58172
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 21.733396075999963,
+    "harness_user_s": 0.374232,
+    "harness_system_s": 0.085397,
+    "harness_cpu_cores": 0.021148512565303364,
+    "harness_maxrss_kib": 72604,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5408,
+    "harness_voluntary": 6761,
+    "harness_involuntary": 249
+  },
+  {
+    "turns": 1,
+    "mix": "python-controls",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5512,
+    "runner_rss_kib": 20076,
+    "admitted_ms": 36.46854400000166,
+    "first_completed_ms": 20054.877233000014,
+    "last_completed_ms": 20054.879116999986,
+    "wall_s": 20.065264891000027,
+    "user_s": 0.18726199999999998,
+    "system_s": 0.20322199999999999,
+    "cpu_cores": 0.019460694993124444,
+    "maxrss_kib": 21952,
+    "in_blocks": 0,
+    "out_blocks": 10136,
+    "voluntary": 10845,
+    "involuntary": 5,
+    "starts": 1,
+    "completions": 1,
+    "events": 349,
+    "releases": 0,
+    "tool_rows": 8,
+    "first_pair_together": 1,
+    "pairs_together": 4,
+    "fragments": 2000,
+    "delta_rows": 336,
+    "uploads": 339,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.069,
+      0.1019,
+      0.10361,
+      0.15696
+    ],
+    "precommit_ms": [
+      24.60157,
+      51.55479,
+      51.95,
+      56.48991
+    ],
+    "queue_ms": [
+      0.422,
+      0.67579,
+      3.55199,
+      4.5161
+    ],
+    "send_ms": [
+      3.24856,
+      3.29686,
+      3.32699,
+      3.6368
+    ],
+    "total_ms": [
+      30.19219,
+      55.21847,
+      55.94322,
+      60.31544
+    ],
+    "first_ms": [
+      5.24364,
+      5.24364,
+      5.24364,
+      5.24364
+    ],
+    "first_precommit_ms": [
+      1.69762,
+      1.69762,
+      1.69762,
+      1.69762
+    ],
+    "tool_ms": [
+      4.61116,
+      5.04967,
+      5.04967,
+      5.04967
+    ],
+    "first_start_ms": [
+      4.47563,
+      4.47563,
+      4.47563,
+      4.47563
+    ],
+    "tool_from_commit_ms": [
+      3.62266,
+      3.69286,
+      3.69286,
+      3.69286
+    ],
+    "first_end_ms": [
+      4.44173,
+      4.44173,
+      4.44173,
+      4.44173
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.07946730599997,
+    "harness_user_s": 0.082261,
+    "harness_system_s": 0.03736199999999999,
+    "harness_cpu_cores": 0.005957478760617085,
+    "harness_maxrss_kib": 23232,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1786,
+    "harness_involuntary": 3
+  },
+  {
+    "turns": 1,
+    "mix": "python-retry",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5520,
+    "runner_rss_kib": 20164,
+    "admitted_ms": 37.32258900004126,
+    "first_completed_ms": 20055.240389000006,
+    "last_completed_ms": 20055.241972000033,
+    "wall_s": 20.065001551000023,
+    "user_s": 0.181742,
+    "system_s": 0.204199,
+    "cpu_cores": 0.019234536265498817,
+    "maxrss_kib": 21424,
+    "in_blocks": 0,
+    "out_blocks": 9880,
+    "voluntary": 10757,
+    "involuntary": 6,
+    "starts": 1,
+    "completions": 1,
+    "events": 349,
+    "releases": 0,
+    "replayed": 1,
+    "retry_receipt_ms": [
+      1005.176948
+    ],
+    "tool_rows": 8,
+    "first_pair_together": 1,
+    "pairs_together": 4,
+    "fragments": 2000,
+    "delta_rows": 336,
+    "uploads": 323,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06874,
+      0.09842,
+      0.10452,
+      0.50781
+    ],
+    "precommit_ms": [
+      26.3704,
+      51.55854,
+      51.80467,
+      59.21346
+    ],
+    "queue_ms": [
+      0.41935,
+      43.93098,
+      824.08106,
+      1002.10168
+    ],
+    "send_ms": [
+      3.25375,
+      3.6202,
+      3.6202,
+      3.8562
+    ],
+    "total_ms": [
+      34.2385,
+      84.87931,
+      858.42711,
+      1058.36096
+    ],
+    "first_ms": [
+      6.19975,
+      6.19975,
+      6.19975,
+      6.19975
+    ],
+    "first_precommit_ms": [
+      2.65016,
+      2.65016,
+      2.65016,
+      2.65016
+    ],
+    "tool_ms": [
+      4.81111,
+      8.21499,
+      8.21499,
+      8.21499
+    ],
+    "first_start_ms": [
+      4.59146,
+      4.59146,
+      4.59146,
+      4.59146
+    ],
+    "tool_from_commit_ms": [
+      3.73119,
+      3.74298,
+      3.74298,
+      3.74298
+    ],
+    "first_end_ms": [
+      4.56362,
+      4.56362,
+      4.56362,
+      4.56362
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.083913058000007,
+    "harness_user_s": 0.079924,
+    "harness_system_s": 0.039767,
+    "harness_cpu_cores": 0.005959545814321457,
+    "harness_maxrss_kib": 23216,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1768,
+    "harness_involuntary": 2
+  },
+  {
+    "turns": 1,
+    "mix": "python-buffered",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 5224,
+    "runner_rss_kib": 19820,
+    "admitted_ms": 35.596021000003475,
+    "first_completed_ms": 20053.318098000032,
+    "last_completed_ms": 20053.319911000017,
+    "wall_s": 20.062850902000037,
+    "user_s": 0.196431,
+    "system_s": 0.21584399999999998,
+    "cpu_cores": 0.020549173296149095,
+    "maxrss_kib": 21344,
+    "in_blocks": 0,
+    "out_blocks": 9880,
+    "voluntary": 10760,
+    "involuntary": 6,
+    "starts": 1,
+    "completions": 1,
+    "events": 349,
+    "releases": 0,
+    "replayed": 1,
+    "retry_receipt_ms": [
+      1004.112138
+    ],
+    "tool_rows": 8,
+    "first_pair_together": 1,
+    "pairs_together": 4,
+    "fragments": 2000,
+    "delta_rows": 336,
+    "uploads": 323,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06882,
+      0.09868,
+      0.10105,
+      0.30548
+    ],
+    "precommit_ms": [
+      23.13284,
+      51.50805,
+      51.76114,
+      59.07801
+    ],
+    "queue_ms": [
+      0.3718,
+      42.12804,
+      822.94225,
+      1000.80733
+    ],
+    "send_ms": [
+      3.34308,
+      3.68922,
+      3.68922,
+      3.68922
+    ],
+    "total_ms": [
+      34.2138,
+      82.88035,
+      857.27224,
+      1057.22256
+    ],
+    "first_ms": [
+      5.36482,
+      5.36482,
+      5.36482,
+      5.36482
+    ],
+    "first_precommit_ms": [
+      1.81933,
+      1.81933,
+      1.81933,
+      1.81933
+    ],
+    "tool_ms": [
+      4.52456,
+      4.6446,
+      4.6446,
+      4.6446
+    ],
+    "first_start_ms": [
+      4.56307,
+      4.56307,
+      4.56307,
+      4.56307
+    ],
+    "tool_from_commit_ms": [
+      3.61543,
+      3.72284,
+      3.72284,
+      3.72284
+    ],
+    "first_end_ms": [
+      4.54831,
+      4.54831,
+      4.54831,
+      4.54831
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.081809563000036,
+    "harness_user_s": 0.100437,
+    "harness_system_s": 0.039854999999999995,
+    "harness_cpu_cores": 0.006986023822199899,
+    "harness_maxrss_kib": 23008,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1783,
+    "harness_involuntary": 2
+  },
+  {
+    "turns": 1,
+    "mix": "python-delayed",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 1,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 1,
+    "child_rss_sum_kib": 9044,
+    "runner_rss_kib": 19792,
+    "admitted_ms": 39.76831199997832,
+    "first_completed_ms": 20850.78854200003,
+    "last_completed_ms": 20850.790285000017,
+    "wall_s": 20.860991780000006,
+    "user_s": 0.178616,
+    "system_s": 0.22441599999999998,
+    "cpu_cores": 0.019319886813166647,
+    "maxrss_kib": 21348,
+    "in_blocks": 0,
+    "out_blocks": 10024,
+    "voluntary": 10868,
+    "involuntary": 8,
+    "starts": 1,
+    "completions": 1,
+    "events": 349,
+    "releases": 0,
+    "replayed": 1,
+    "retry_receipt_ms": [
+      1005.099772
+    ],
+    "tool_rows": 8,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 2000,
+    "delta_rows": 336,
+    "uploads": 330,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06867,
+      0.09866,
+      0.10315,
+      0.3103
+    ],
+    "precommit_ms": [
+      25.34314,
+      51.49114,
+      51.75496,
+      57.95391
+    ],
+    "queue_ms": [
+      0.3578,
+      24.08798,
+      579.97156,
+      757.75905
+    ],
+    "send_ms": [
+      3.29298,
+      3.42934,
+      3.55022,
+      3.79748
+    ],
+    "total_ms": [
+      34.11176,
+      58.98979,
+      613.96383,
+      813.75411
+    ],
+    "first_ms": [
+      5.59013,
+      5.59013,
+      5.59013,
+      5.59013
+    ],
+    "first_precommit_ms": [
+      2.02614,
+      2.02614,
+      2.02614,
+      2.02614
+    ],
+    "tool_ms": [
+      4.52769,
+      813.81157,
+      813.81157,
+      813.81157
+    ],
+    "first_start_ms": [
+      4.40993,
+      4.40993,
+      4.40993,
+      4.40993
+    ],
+    "tool_from_commit_ms": [
+      3.78465,
+      813.1763,
+      813.1763,
+      813.1763
+    ],
+    "first_end_ms": [
+      813.81157,
+      813.81157,
+      813.81157,
+      813.81157
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.883033048000016,
+    "harness_user_s": 0.08582000000000001,
+    "harness_system_s": 0.046772999999999995,
+    "harness_cpu_cores": 0.006349317155953002,
+    "harness_maxrss_kib": 22884,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 192,
+    "harness_voluntary": 1816,
+    "harness_involuntary": 4
+  },
+  {
+    "turns": 10,
+    "mix": "python-controls",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 107012,
+    "runner_rss_kib": 21996,
+    "admitted_ms": 129.86758799996778,
+    "first_completed_ms": 20136.433255999975,
+    "last_completed_ms": 20218.135665999966,
+    "wall_s": 20.243918017,
+    "user_s": 1.4604089999999998,
+    "system_s": 0.881529,
+    "cpu_cores": 0.11568600495385023,
+    "maxrss_kib": 22564,
+    "in_blocks": 0,
+    "out_blocks": 43568,
+    "voluntary": 68433,
+    "involuntary": 462,
+    "starts": 10,
+    "completions": 10,
+    "events": 3490,
+    "releases": 0,
+    "tool_rows": 80,
+    "first_pair_together": 10,
+    "pairs_together": 40,
+    "fragments": 20000,
+    "delta_rows": 3360,
+    "uploads": 440,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "late_ms": [
+      0.06592,
+      0.07905,
+      0.08604,
+      0.38939
+    ],
+    "precommit_ms": [
+      24.49751,
+      51.37737,
+      51.73147,
+      59.53717
+    ],
+    "queue_ms": [
+      243.38766,
+      475.91275,
+      497.89312,
+      508.23125
+    ],
+    "send_ms": [
+      3.41509,
+      4.58673,
+      6.62349,
+      30.6311
+    ],
+    "total_ms": [
+      275.11164,
+      505.3929,
+      537.39911,
+      563.19875
+    ],
+    "first_ms": [
+      36.16596,
+      66.24654,
+      66.24654,
+      66.24654
+    ],
+    "first_precommit_ms": [
+      0.32519,
+      6.26771,
+      6.26771,
+      6.26771
+    ],
+    "tool_ms": [
+      4.5481,
+      5.70843,
+      7.19568,
+      7.19568
+    ],
+    "first_start_ms": [
+      4.49384,
+      7.1387,
+      7.1387,
+      7.1387
+    ],
+    "tool_from_commit_ms": [
+      3.78661,
+      4.53211,
+      4.72614,
+      4.72614
+    ],
+    "first_end_ms": [
+      4.45523,
+      7.11257,
+      7.11257,
+      7.11257
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.34516388100002,
+    "harness_user_s": 0.20198,
+    "harness_system_s": 0.07646099999999999,
+    "harness_cpu_cores": 0.013685856827136744,
+    "harness_maxrss_kib": 38480,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1776,
+    "harness_voluntary": 2899,
+    "harness_involuntary": 79
+  },
+  {
+    "turns": 10,
+    "mix": "python-retry",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 107700,
+    "runner_rss_kib": 21916,
+    "admitted_ms": 137.44473299999527,
+    "first_completed_ms": 20170.572538000044,
+    "last_completed_ms": 20222.689446000004,
+    "wall_s": 20.249029930000006,
+    "user_s": 1.2905229999999999,
+    "system_s": 0.996636,
+    "cpu_cores": 0.11295153436518227,
+    "maxrss_kib": 22640,
+    "in_blocks": 0,
+    "out_blocks": 43472,
+    "voluntary": 68586,
+    "involuntary": 377,
+    "starts": 10,
+    "completions": 10,
+    "events": 3490,
+    "releases": 0,
+    "replayed": 10,
+    "retry_receipt_ms": [
+      1004.774797,
+      1004.886148,
+      1005.19543,
+      1005.199228,
+      1005.408306,
+      1005.415358,
+      1005.416212,
+      1007.934461,
+      1008.930781,
+      1009.644993
+    ],
+    "tool_rows": 80,
+    "first_pair_together": 10,
+    "pairs_together": 39,
+    "fragments": 20000,
+    "delta_rows": 3360,
+    "uploads": 432,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "late_ms": [
+      0.06583,
+      0.07116,
+      0.07658,
+      0.44601
+    ],
+    "precommit_ms": [
+      25.62869,
+      51.40599,
+      52.32364,
+      58.84063
+    ],
+    "queue_ms": [
+      252.29932,
+      489.91733,
+      823.23755,
+      1002.19502
+    ],
+    "send_ms": [
+      3.43087,
+      6.68185,
+      9.95542,
+      30.79437
+    ],
+    "total_ms": [
+      283.33616,
+      523.95422,
+      863.51164,
+      1063.46444
+    ],
+    "first_ms": [
+      29.17573,
+      65.86511,
+      65.86511,
+      65.86511
+    ],
+    "first_precommit_ms": [
+      0.35789,
+      14.83841,
+      14.83841,
+      14.83841
+    ],
+    "tool_ms": [
+      4.54153,
+      9.13759,
+      12.21578,
+      12.21578
+    ],
+    "first_start_ms": [
+      4.43424,
+      8.90363,
+      8.90363,
+      8.90363
+    ],
+    "tool_from_commit_ms": [
+      3.77915,
+      6.95509,
+      8.72509,
+      8.72509
+    ],
+    "first_end_ms": [
+      4.40265,
+      8.87388,
+      8.87388,
+      8.87388
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.341695963000006,
+    "harness_user_s": 0.221049,
+    "harness_system_s": 0.059289,
+    "harness_cpu_cores": 0.013781446763825072,
+    "harness_maxrss_kib": 38676,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 2944,
+    "harness_involuntary": 63
+  },
+  {
+    "turns": 10,
+    "mix": "python-buffered",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 106564,
+    "runner_rss_kib": 22080,
+    "admitted_ms": 125.96665500001336,
+    "first_completed_ms": 20137.04441100003,
+    "last_completed_ms": 20209.168844000033,
+    "wall_s": 20.23210214200003,
+    "user_s": 1.259387,
+    "system_s": 1.036917,
+    "cpu_cores": 0.11349804305470952,
+    "maxrss_kib": 22484,
+    "in_blocks": 0,
+    "out_blocks": 43424,
+    "voluntary": 69652,
+    "involuntary": 583,
+    "starts": 10,
+    "completions": 10,
+    "events": 3490,
+    "releases": 0,
+    "replayed": 10,
+    "retry_receipt_ms": [
+      1004.202921,
+      1004.383162,
+      1004.578065,
+      1004.646222,
+      1004.6983,
+      1004.701435,
+      1004.740999,
+      1005.026219,
+      1005.101845,
+      1005.327255
+    ],
+    "tool_rows": 80,
+    "first_pair_together": 10,
+    "pairs_together": 40,
+    "fragments": 20000,
+    "delta_rows": 3360,
+    "uploads": 431,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      3,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06597,
+      0.07415,
+      0.08132,
+      1.07551
+    ],
+    "precommit_ms": [
+      24.2941,
+      51.43529,
+      51.92125,
+      58.48457
+    ],
+    "queue_ms": [
+      252.03745,
+      489.55275,
+      822.45455,
+      1001.51117
+    ],
+    "send_ms": [
+      3.41619,
+      4.87804,
+      7.0093,
+      30.77999
+    ],
+    "total_ms": [
+      284.15781,
+      524.61812,
+      860.36116,
+      1060.32375
+    ],
+    "first_ms": [
+      32.53099,
+      70.8266,
+      70.8266,
+      70.8266
+    ],
+    "first_precommit_ms": [
+      0.35608,
+      29.0747,
+      29.0747,
+      29.0747
+    ],
+    "tool_ms": [
+      4.42692,
+      4.80315,
+      6.34192,
+      6.34192
+    ],
+    "first_start_ms": [
+      4.50973,
+      4.76387,
+      4.76387,
+      4.76387
+    ],
+    "tool_from_commit_ms": [
+      3.77248,
+      4.1206,
+      4.23981,
+      4.23981
+    ],
+    "first_end_ms": [
+      4.49934,
+      4.75086,
+      4.75086,
+      4.75086
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.322521585000004,
+    "harness_user_s": 0.204704,
+    "harness_system_s": 0.066699,
+    "harness_cpu_cores": 0.013354789604471218,
+    "harness_maxrss_kib": 38496,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 2824,
+    "harness_involuntary": 56
+  },
+  {
+    "turns": 10,
+    "mix": "python-delayed",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 10,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 10,
+    "child_rss_sum_kib": 107888,
+    "runner_rss_kib": 21804,
+    "admitted_ms": 132.20796399997425,
+    "first_completed_ms": 20939.35032799999,
+    "last_completed_ms": 21015.91956300001,
+    "wall_s": 21.042068247999964,
+    "user_s": 1.300914,
+    "system_s": 1.003335,
+    "cpu_cores": 0.1095067734237112,
+    "maxrss_kib": 22424,
+    "in_blocks": 0,
+    "out_blocks": 44392,
+    "voluntary": 69847,
+    "involuntary": 450,
+    "starts": 10,
+    "completions": 10,
+    "events": 3490,
+    "releases": 0,
+    "replayed": 10,
+    "retry_receipt_ms": [
+      1003.941456,
+      1004.317201,
+      1004.330213,
+      1004.515577,
+      1004.886135,
+      1004.958919,
+      1005.055885,
+      1005.882403,
+      1006.608211,
+      1006.983088
+    ],
+    "tool_rows": 80,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 20000,
+    "delta_rows": 3360,
+    "uploads": 470,
+    "row_width": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "first_row_width": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "late_ms": [
+      0.06583,
+      0.07153,
+      0.07756,
+      0.9518
+    ],
+    "precommit_ms": [
+      24.60289,
+      51.38811,
+      52.1641,
+      58.87079
+    ],
+    "queue_ms": [
+      247.65119,
+      485.77212,
+      579.97906,
+      763.71763
+    ],
+    "send_ms": [
+      3.40376,
+      5.89686,
+      8.29122,
+      30.90742
+    ],
+    "total_ms": [
+      279.35125,
+      515.92034,
+      618.62847,
+      818.45056
+    ],
+    "first_ms": [
+      37.05494,
+      70.84696,
+      70.84696,
+      70.84696
+    ],
+    "first_precommit_ms": [
+      0.35899,
+      19.6874,
+      19.6874,
+      19.6874
+    ],
+    "tool_ms": [
+      4.28009,
+      815.31307,
+      818.51043,
+      818.51043
+    ],
+    "first_start_ms": [
+      4.34214,
+      4.51944,
+      4.51944,
+      4.51944
+    ],
+    "tool_from_commit_ms": [
+      3.67389,
+      814.92837,
+      818.12709,
+      818.12709
+    ],
+    "first_end_ms": [
+      813.68077,
+      818.51043,
+      818.51043,
+      818.51043
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 21.125729154,
+    "harness_user_s": 0.216139,
+    "harness_system_s": 0.06760200000000001,
+    "harness_cpu_cores": 0.013431063038421839,
+    "harness_maxrss_kib": 38624,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 1784,
+    "harness_voluntary": 3146,
+    "harness_involuntary": 61
+  },
+  {
+    "turns": 30,
+    "mix": "python-controls",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 332136,
+    "runner_rss_kib": 24228,
+    "admitted_ms": 349.7305399999959,
+    "first_completed_ms": 20373.296819000017,
+    "last_completed_ms": 20635.60041200003,
+    "wall_s": 20.694742676000033,
+    "user_s": 4.237304,
+    "system_s": 2.387404,
+    "cpu_cores": 0.32011550487567847,
+    "maxrss_kib": 27156,
+    "in_blocks": 0,
+    "out_blocks": 119112,
+    "voluntary": 192201,
+    "involuntary": 2071,
+    "starts": 30,
+    "completions": 30,
+    "events": 10469,
+    "releases": 0,
+    "tool_rows": 240,
+    "first_pair_together": 26,
+    "pairs_together": 113,
+    "fragments": 60000,
+    "delta_rows": 10079,
+    "uploads": 725,
+    "row_width": [
+      6,
+      6,
+      6,
+      8
+    ],
+    "first_row_width": [
+      1,
+      3,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06545,
+      0.07492,
+      0.09055,
+      1.80102
+    ],
+    "precommit_ms": [
+      25.67568,
+      51.26377,
+      52.04203,
+      72.3367
+    ],
+    "queue_ms": [
+      505.88822,
+      950.31298,
+      1000.65096,
+      1007.52218
+    ],
+    "send_ms": [
+      3.58516,
+      8.31646,
+      31.90378,
+      90.78448
+    ],
+    "total_ms": [
+      530.02977,
+      982.03553,
+      1034.34886,
+      1087.32206
+    ],
+    "first_ms": [
+      99.8438,
+      146.34288,
+      152.8378,
+      152.8378
+    ],
+    "first_precommit_ms": [
+      0.32691,
+      21.15175,
+      21.32765,
+      21.32765
+    ],
+    "tool_ms": [
+      4.9038,
+      10.19037,
+      13.2356,
+      13.91176
+    ],
+    "first_start_ms": [
+      4.99293,
+      13.2356,
+      13.91176,
+      13.91176
+    ],
+    "tool_from_commit_ms": [
+      4.02404,
+      9.01321,
+      10.7947,
+      10.89071
+    ],
+    "first_end_ms": [
+      5.30998,
+      13.21447,
+      13.89029,
+      13.89029
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.923672109999984,
+    "harness_user_s": 0.44704199999999994,
+    "harness_system_s": 0.20487,
+    "harness_cpu_cores": 0.031156672527306223,
+    "harness_maxrss_kib": 72072,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5400,
+    "harness_voluntary": 6071,
+    "harness_involuntary": 216
+  },
+  {
+    "turns": 30,
+    "mix": "python-retry",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 332316,
+    "runner_rss_kib": 24464,
+    "admitted_ms": 350.16128899997057,
+    "first_completed_ms": 20370.507570999962,
+    "last_completed_ms": 20623.706352999987,
+    "wall_s": 20.68184286799999,
+    "user_s": 3.790764,
+    "system_s": 2.6155619999999997,
+    "cpu_cores": 0.30975605224775193,
+    "maxrss_kib": 27520,
+    "in_blocks": 0,
+    "out_blocks": 119040,
+    "voluntary": 195366,
+    "involuntary": 1640,
+    "starts": 30,
+    "completions": 30,
+    "events": 10469,
+    "releases": 0,
+    "replayed": 30,
+    "retry_receipt_ms": [
+      1003.887565,
+      1004.011463,
+      1004.063341,
+      1004.129963,
+      1004.246425,
+      1004.570303,
+      1004.619935,
+      1004.82777,
+      1004.840422,
+      1004.997137,
+      1005.18251,
+      1008.805359,
+      1008.89579,
+      1011.294912,
+      1012.075278,
+      1012.080221,
+      1014.086834,
+      1014.119028,
+      1014.231887,
+      1014.465723,
+      1015.218771,
+      1015.540644,
+      1017.155829,
+      1017.178357,
+      1018.274289,
+      1020.965547,
+      1021.005154,
+      1021.938175,
+      1023.212034,
+      1024.297753
+    ],
+    "tool_rows": 240,
+    "first_pair_together": 28,
+    "pairs_together": 112,
+    "fragments": 60000,
+    "delta_rows": 10079,
+    "uploads": 727,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      3,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06517,
+      0.07577,
+      0.08338,
+      1.96837
+    ],
+    "precommit_ms": [
+      25.12571,
+      51.25067,
+      51.89085,
+      65.59394
+    ],
+    "queue_ms": [
+      505.34958,
+      949.15014,
+      1000.79655,
+      1005.08231
+    ],
+    "send_ms": [
+      3.60984,
+      11.76265,
+      26.5563,
+      89.92844
+    ],
+    "total_ms": [
+      528.75714,
+      982.55337,
+      1035.44064,
+      1074.09116
+    ],
+    "first_ms": [
+      88.13924,
+      156.85947,
+      158.93776,
+      158.93776
+    ],
+    "first_precommit_ms": [
+      0.32937,
+      24.94636,
+      25.45532,
+      25.45532
+    ],
+    "tool_ms": [
+      4.83825,
+      11.21924,
+      13.80334,
+      1035.92851
+    ],
+    "first_start_ms": [
+      4.91848,
+      7.9513,
+      8.47124,
+      8.47124
+    ],
+    "tool_from_commit_ms": [
+      4.00681,
+      7.76938,
+      10.86507,
+      1034.9436
+    ],
+    "first_end_ms": [
+      4.9009,
+      1023.75561,
+      1035.92851,
+      1035.92851
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.91084705100002,
+    "harness_user_s": 0.5038400000000001,
+    "harness_system_s": 0.16646599999999998,
+    "harness_cpu_cores": 0.03205542072806391,
+    "harness_maxrss_kib": 72048,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5400,
+    "harness_voluntary": 6618,
+    "harness_involuntary": 271
+  },
+  {
+    "turns": 30,
+    "mix": "python-buffered",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 330168,
+    "runner_rss_kib": 24532,
+    "admitted_ms": 336.6444179999917,
+    "first_completed_ms": 20346.082842999975,
+    "last_completed_ms": 20603.70551599999,
+    "wall_s": 20.668695131999982,
+    "user_s": 4.300094,
+    "system_s": 2.19044,
+    "cpu_cores": 0.3140272745109648,
+    "maxrss_kib": 26952,
+    "in_blocks": 0,
+    "out_blocks": 118984,
+    "voluntary": 196977,
+    "involuntary": 1610,
+    "starts": 30,
+    "completions": 30,
+    "events": 10469,
+    "releases": 0,
+    "replayed": 30,
+    "retry_receipt_ms": [
+      1003.920678,
+      1004.336843,
+      1004.482697,
+      1004.565423,
+      1004.575862,
+      1004.654524,
+      1005.767326,
+      1005.769831,
+      1006.08206,
+      1007.711035,
+      1008.142105,
+      1009.321846,
+      1010.450127,
+      1012.243513,
+      1012.332354,
+      1012.530711,
+      1013.033964,
+      1013.072641,
+      1013.10187,
+      1013.338742,
+      1014.040056,
+      1014.61412,
+      1014.614287,
+      1014.812152,
+      1015.798205,
+      1016.24087,
+      1016.296454,
+      1016.770701,
+      1017.997404,
+      1018.78354
+    ],
+    "tool_rows": 240,
+    "first_pair_together": 30,
+    "pairs_together": 120,
+    "fragments": 60000,
+    "delta_rows": 10079,
+    "uploads": 724,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      2,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06518,
+      0.07914,
+      0.08496,
+      1.37615
+    ],
+    "precommit_ms": [
+      24.97568,
+      51.26827,
+      51.97201,
+      60.29127
+    ],
+    "queue_ms": [
+      505.28933,
+      949.38938,
+      1000.71263,
+      1003.97867
+    ],
+    "send_ms": [
+      3.588,
+      10.74115,
+      24.09523,
+      93.90074
+    ],
+    "total_ms": [
+      528.24041,
+      982.39363,
+      1035.23393,
+      1070.76494
+    ],
+    "first_ms": [
+      87.09388,
+      151.71636,
+      159.67409,
+      159.67409
+    ],
+    "first_precommit_ms": [
+      0.34465,
+      15.92389,
+      24.42641,
+      24.42641
+    ],
+    "tool_ms": [
+      4.73733,
+      9.29438,
+      10.30645,
+      10.99506
+    ],
+    "first_start_ms": [
+      4.81033,
+      9.63929,
+      9.91563,
+      9.91563
+    ],
+    "tool_from_commit_ms": [
+      3.9941,
+      7.49824,
+      8.57198,
+      9.51609
+    ],
+    "first_end_ms": [
+      4.79666,
+      9.6281,
+      9.90392,
+      9.90392
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 20.90049583000001,
+    "harness_user_s": 0.487206,
+    "harness_system_s": 0.171258,
+    "harness_cpu_cores": 0.03150470713019441,
+    "harness_maxrss_kib": 72016,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5400,
+    "harness_voluntary": 6205,
+    "harness_involuntary": 267
+  },
+  {
+    "turns": 30,
+    "mix": "python-delayed",
+    "round": 1,
+    "revision": "32280c1a01266ddba4349fdf217d2c21dc1ea6b2",
+    "run": "52380544432",
+    "errors": 0,
+    "assignments": 2,
+    "desired": 2,
+    "streams": 1,
+    "verified": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "configs": 1,
+    "python_processes": 30,
+    "snapshot_point": "before_started_ack",
+    "deferred_claude": 0,
+    "children": 30,
+    "child_rss_sum_kib": 331564,
+    "runner_rss_kib": 24380,
+    "admitted_ms": 342.430185000012,
+    "first_completed_ms": 21169.285326000023,
+    "last_completed_ms": 21408.970232,
+    "wall_s": 21.477452412000048,
+    "user_s": 4.181007,
+    "system_s": 2.2437329999999998,
+    "cpu_cores": 0.2991388306562057,
+    "maxrss_kib": 26552,
+    "in_blocks": 0,
+    "out_blocks": 121896,
+    "voluntary": 196450,
+    "involuntary": 1630,
+    "starts": 30,
+    "completions": 30,
+    "events": 10470,
+    "releases": 0,
+    "replayed": 30,
+    "retry_receipt_ms": [
+      1004.911694,
+      1005.332868,
+      1006.174908,
+      1006.655215,
+      1006.872339,
+      1006.877571,
+      1006.880768,
+      1006.916973,
+      1006.986061,
+      1007.002685,
+      1007.325899,
+      1007.751147,
+      1008.151174,
+      1008.325641,
+      1008.500289,
+      1008.867743,
+      1008.868009,
+      1008.881759,
+      1009.347072,
+      1009.540944,
+      1009.675225,
+      1009.877737,
+      1010.132703,
+      1010.45087,
+      1011.862214,
+      1012.131881,
+      1012.194808,
+      1014.24319,
+      1015.372368,
+      1016.653803
+    ],
+    "tool_rows": 240,
+    "first_pair_together": 0,
+    "pairs_together": 0,
+    "fragments": 60000,
+    "delta_rows": 10080,
+    "uploads": 843,
+    "row_width": [
+      6,
+      6,
+      6,
+      7
+    ],
+    "first_row_width": [
+      1,
+      3,
+      3,
+      3
+    ],
+    "late_ms": [
+      0.06524,
+      0.07523,
+      0.083,
+      0.81982
+    ],
+    "precommit_ms": [
+      24.59281,
+      51.11574,
+      51.91605,
+      65.89369
+    ],
+    "queue_ms": [
+      486.80179,
+      949.54419,
+      999.5892,
+      1007.19312
+    ],
+    "send_ms": [
+      3.58685,
+      9.72236,
+      22.94274,
+      92.26968
+    ],
+    "total_ms": [
+      519.46729,
+      979.51044,
+      1031.91261,
+      1076.93351
+    ],
+    "first_ms": [
+      89.96133,
+      153.01386,
+      157.2363,
+      157.2363
+    ],
+    "first_precommit_ms": [
+      0.34607,
+      21.26112,
+      27.51941,
+      27.51941
+    ],
+    "tool_ms": [
+      4.51567,
+      823.87327,
+      832.90499,
+      835.22531
+    ],
+    "first_start_ms": [
+      4.85501,
+      8.57769,
+      11.1777,
+      11.1777
+    ],
+    "tool_from_commit_ms": [
+      3.88579,
+      823.58476,
+      832.58539,
+      834.90817
+    ],
+    "first_end_ms": [
+      823.65056,
+      833.26795,
+      835.22531,
+      835.22531
+    ],
+    "remaining": 0,
+    "scripts_left": 0,
+    "harness_wall_s": 21.711537812000074,
+    "harness_user_s": 0.52118,
+    "harness_system_s": 0.177419,
+    "harness_cpu_cores": 0.03217639423099182,
+    "harness_maxrss_kib": 71888,
+    "harness_in_blocks": 0,
+    "harness_out_blocks": 5400,
+    "harness_voluntary": 6856,
+    "harness_involuntary": 257
+  }
+]
