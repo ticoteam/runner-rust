@@ -325,7 +325,24 @@ pub struct Signal {
 
 #[derive(Serialize)]
 struct Batch<'a> {
+    #[serde(serialize_with = "wire_rows")]
     events: &'a [Row],
+}
+
+// Previous uploads passed through a sorted JSON object. A recovered request
+// must keep that order under the original key, independently of journal order.
+fn wire_rows<S: serde::Serializer>(rows: &[Row], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct WireRow<'a> {
+        kind: &'a str,
+        payload: &'a Value,
+        seq: u64,
+    }
+    serializer.collect_seq(rows.iter().map(|row| WireRow {
+        kind: &row.kind,
+        payload: &row.payload,
+        seq: row.seq,
+    }))
 }
 
 #[cfg(test)]
@@ -347,6 +364,10 @@ mod tests {
             },
         ];
         let previous = json!({"events": rows});
+        assert_eq!(
+            serde_json::to_string(&rows[0])?,
+            r#"{"seq":19,"kind":"delta","payload":{"text":"hello\n猫"}}"#
+        );
         assert_eq!(
             serde_json::to_vec(&Batch { events: &rows })?,
             serde_json::to_vec(&previous)?

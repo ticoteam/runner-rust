@@ -453,7 +453,12 @@ mod tests {
             ))
             .await
             .unwrap();
-            let reply = ws.next().await.unwrap().unwrap().into_data();
+            // Tungstenite automatically answers the ping while reading.
+            let pong = ws.next().await.unwrap().unwrap();
+            assert_eq!(pong, Message::Pong(vec![1, 2].into()));
+            let Message::Binary(reply) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected the binary HTTP response");
+            };
             let text = String::from_utf8(reply.to_vec()).unwrap();
             assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
             assert!(text.contains("Notebook"), "{text}");

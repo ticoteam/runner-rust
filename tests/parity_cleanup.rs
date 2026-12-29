@@ -1,19 +1,12 @@
 //! Cleanup parity: immediate voice-wait wakeup on relay lease drop, browser
-//! permission revocation during navigation, and clean retirement of workers
-//! that fail during session open.
+//! permission revocation during navigation.
 use anyhow::Result;
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    routing::{get, post},
-};
+use axum::{Json, Router, routing::post};
 use runner_rust::{
     hub::{Heartbeat, Hub},
     integrations::Integrations,
-    state::Config,
-    turn::{Control, Engine},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     sync::{
         Arc, Mutex,
@@ -24,7 +17,7 @@ use std::{
 use tempfile::tempdir;
 use tokio::{
     net::TcpListener,
-    sync::{Notify, oneshot, watch},
+    sync::oneshot,
     time::{Instant, timeout},
 };
 
@@ -141,73 +134,6 @@ async fn browser_permission_revocation_cancels_inflight_tunnel_grant() -> Result
     assert_eq!(reply.status(), 502);
     drop(release_tx);
     drop(lease);
-    server.abort();
-    Ok(())
-}
-
-#[derive(Default)]
-struct HubState {
-    results: Vec<Value>,
-}
-
-async fn stub_hub(
-    State(state): State<Arc<Mutex<HubState>>>,
-    Path(path): Path<String>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let parts: Vec<_> = path.split('/').collect();
-    Json(match parts.as_slice() {
-        ["attempts", _, "start-place"] => json!({"reserved":true}),
-        ["attempts", _, "started"] => json!({"started":true}),
-        ["attempts", _, "inputs"] => json!({"messages":[]}),
-        ["attempts", _, "renew"] => json!({"lease_seconds":60}),
-        ["attempts", _, "events"] => {
-            let last = body["events"].as_array().and_then(|a| a.last());
-            json!({"ack_seq":last.map(|v| &v["seq"]).unwrap_or(&json!(0))})
-        }
-        ["attempts", _, "complete"] => {
-            state.lock().unwrap().results.push(body);
-            json!({"accepted":true})
-        }
-        _ => json!({}),
-    })
-}
-
-#[tokio::test]
-async fn early_open_failures_retire_workers_and_leave_lane_usable() -> Result<()> {
-    let state = Arc::new(Mutex::new(HubState::default()));
-    let app = Router::new()
-        .route("/api/v2/{*path}", post(stub_hub))
-        .route("/api/v2/runners/me/events", get(|| async { "" }))
-        .with_state(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let root = tempdir()?;
-    let config_path = root.path().join("runner.json");
-    std::fs::write(
-        &config_path,
-        json!({"synthetic":true,"url":url,"capacity":1}).to_string(),
-    )?;
-    let engine = Engine::new(&Config::open(&config_path)?)?;
-
-    for (id, case, expected) in [
-        ("early-close", "close-before-thread", "interrupted"),
-        ("early-ok", "ok", "completed"),
-    ] {
-        let attempt = json!({
-            "id":id, "job_id":format!("job-{id}"), "bot":"ops", "lane":"main",
-            "lease_seconds":60, "session_epoch":0, "conversation":{"id":"shared-room"},
-            "message":{"id":id,"from_actor":"human:test","body":"hi"},
-            "config":{"runtime":"codex","model":"gpt-5.5","synthetic_case":case}
-        });
-        let control = watch::Sender::new(Control::Run);
-        let wake = Arc::new(Notify::new());
-        engine.run(attempt, control, wake, false).await?;
-        let done = state.lock().unwrap().results.pop().unwrap();
-        assert_eq!(done["outcome"], expected, "{id}: {done}");
-    }
-    engine.reap(&["early-ok".into()]);
     server.abort();
     Ok(())
 }

@@ -29,11 +29,10 @@ const QUEUE: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Row {
-    // Keep the field order of the old serde_json::Value upload. Recovery
-    // may reuse an idempotency key issued by a previous executable.
+    // Retention checks the exact journal representation before deleting it.
+    pub seq: u64,
     pub kind: String,
     pub payload: Value,
-    pub seq: u64,
 }
 
 impl Row {

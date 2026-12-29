@@ -143,16 +143,19 @@ fn output_style_and_verbosity_normalize_valid_values_and_drop_defaults_or_invali
     let mut high = Adapter::new("codex", json!({"verbosity": "HIGH"})).unwrap();
     high.begin("hi");
     let open_high = writes(high.receive(json!({"id": 1, "result": {}})));
-    assert_eq!(open_high[0]["params"]["config"]["model_verbosity"], "high");
+    let config = |frames: &[Value]| {
+        frames
+            .iter()
+            .find(|f| f["method"] == "thread/start")
+            .expect("missing thread/start")["params"]["config"]
+            .clone()
+    };
+    assert_eq!(config(&open_high)["model_verbosity"], "high");
 
     let mut invalid = Adapter::new("codex", json!({"verbosity": "loud"})).unwrap();
     invalid.begin("hi");
     let open_invalid = writes(invalid.receive(json!({"id": 1, "result": {}})));
-    assert!(
-        open_invalid[0]["params"]["config"]
-            .get("model_verbosity")
-            .is_none()
-    );
+    assert!(config(&open_invalid).get("model_verbosity").is_none());
 
     // Verify Claude includes Concise and omits Default/blank output styles.
     let concise = Adapter::new("claude", json!({"output_style": "Concise"})).unwrap();

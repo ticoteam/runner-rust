@@ -10,8 +10,7 @@ use axum::{
 use runner_rust::{
     accounts::{Accounts, READ_COOLDOWN},
     continuity::{self, Plan},
-    state::{Config, Store, flight},
-    turn::{Control, Engine},
+    state::{Config, Store},
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,16 +18,12 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{
-    net::TcpListener,
-    process::Command,
-    sync::{Notify, watch},
-    time::timeout,
-};
+use tokio::{net::TcpListener, process::Command, time::timeout};
 
 #[derive(Default)]
 struct TurnLog {
-    claim: Option<Value>,
+    queue: std::collections::VecDeque<Value>,
+    accounts: Option<Accounts>,
     started: Vec<Value>,
     events: Vec<Value>,
     results: Vec<Value>,
@@ -44,7 +39,39 @@ async fn handle(
     let route: Vec<_> = path.split('/').collect();
     Json(match route.as_slice() {
         ["runners", "heartbeat"] => json!({"turns_at_once":1}),
-        ["jobs", "claim"] => json!({"attempt":log.claim.take()}),
+        ["jobs", "claim"] => {
+            let row = log.queue.pop_front();
+            if let Some(next) = &row {
+                log.events.clear();
+                // The preceding turn has left the lane. Update the shared
+                // account store before the same supervisor sees its successor.
+                if let Some(accounts) = log.accounts.as_ref() {
+                    match next["id"].as_str() {
+                        Some(id @ ("c3" | "c4")) => {
+                            let email = if id == "c3" {
+                                "one@example.test"
+                            } else {
+                                "two@example.test"
+                            };
+                            let status = json!({"loggedIn":true,"email":email});
+                            assert!(
+                                accounts
+                                    .start_reading("lab", "claude")
+                                    .unwrap()
+                                    .finish(&status, &[], chrono::Utc::now().timestamp())
+                                    .unwrap()
+                            );
+                        }
+                        Some("x3") => {
+                            accounts.refresh("codex", "demo", 2, true).unwrap();
+                            log.activation_revision = 2;
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            json!({"attempt":row})
+        }
         ["attempts", _, "start-place"] => json!({"reserved":true}),
         ["attempts", _, "started"] => {
             log.started.push(body["thread_id"].clone());
@@ -130,8 +157,19 @@ impl Fixture {
     }
 
     async fn run_cli(&self, row: Value, expected_starts: usize) -> Result<TurnLog> {
+        self.run_sequence(vec![row], expected_starts, None).await
+    }
+
+    async fn run_sequence(
+        &self,
+        rows: Vec<Value>,
+        expected_starts: usize,
+        accounts: Option<Accounts>,
+    ) -> Result<TurnLog> {
+        let count = rows.len();
         *self.state.lock().unwrap() = TurnLog {
-            claim: Some(row),
+            queue: rows.into(),
+            accounts,
             activation_revision: 1,
             ..Default::default()
         };
@@ -154,9 +192,9 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         let log = std::mem::take(&mut *self.state.lock().unwrap());
-        assert!(log.claim.is_none());
+        assert!(log.queue.is_empty());
         assert_eq!(log.started.len(), expected_starts, "{:?}", log.results);
-        assert_eq!(log.results.len(), 1);
+        assert_eq!(log.results.len(), count);
         Ok(log)
     }
 }
@@ -290,28 +328,6 @@ async fn login_switch_and_subscription_revision_evict_kept_workers() -> Result<(
     }))
     .await?;
     let config = Config::open(&fixture.root.path().join("runner.json"))?;
-    let engine = Engine::new(&config)?;
-    let _flight = flight::start(&engine.store);
-    flight::set_timings(&engine.store, true);
-
-    let run_one = |id: &str, mut row: Value| {
-        let engine = engine.clone();
-        let state = fixture.state.clone();
-        row["id"] = json!(id);
-        row["message"]["id"] = json!(id);
-        async move {
-            state.lock().unwrap().events.clear();
-            state.lock().unwrap().results.clear();
-            let control = watch::Sender::new(Control::Run);
-            let wake = Arc::new(Notify::new());
-            engine.run(row, control, wake, false).await?;
-            let done = state.lock().unwrap().results.pop().unwrap();
-            assert_eq!(done["outcome"], "completed", "{done}");
-            Ok::<_, anyhow::Error>(done["timings"]["warm"].as_bool().unwrap_or(false))
-        }
-    };
-
-    // Part 1: Profile login identity change underneath a kept Claude worker.
     let claude_turn = json!({
         "id":"c1", "job_id":"job-c", "bot":"ops", "lane":"main",
         "lease_seconds":60, "session_epoch":0, "profile":"lab",
@@ -319,29 +335,6 @@ async fn login_switch_and_subscription_revision_evict_kept_workers() -> Result<(
         "message":{"id":"c1","from_actor":"human:test","body":"hello"},
         "config":{"runtime":"claude","model":"fixture","synthetic_case":"plan-resume"}
     });
-    assert!(!run_one("c1", claude_turn.clone()).await?);
-    assert!(run_one("c2", claude_turn.clone()).await?);
-    let now = chrono::Utc::now().timestamp();
-    let first_id = json!({"loggedIn":true,"email":"one@example.test"});
-    assert!(
-        engine
-            .accounts
-            .start_reading("lab", "claude")?
-            .finish(&first_id, &[], now)?
-    );
-    // First identification preserves generation; next turn still reuses warm worker.
-    assert!(run_one("c3", claude_turn.clone()).await?);
-    // Switching to another account bumps generation and evicts the kept Claude.
-    let next_id = json!({"loggedIn":true,"email":"two@example.test"});
-    assert!(
-        engine
-            .accounts
-            .start_reading("lab", "claude")?
-            .finish(&next_id, &[], now)?
-    );
-    assert!(!run_one("c4", claude_turn).await?);
-
-    // Part 2: Subscription revision bump underneath a kept Codex worker.
     let codex_turn = json!({
         "id":"x1", "job_id":"job-x", "bot":"ops", "lane":"main",
         "lease_seconds":60, "session_epoch":0,
@@ -350,13 +343,51 @@ async fn login_switch_and_subscription_revision_evict_kept_workers() -> Result<(
         "message":{"id":"x1","from_actor":"human:test","body":"hello"},
         "config":{"runtime":"codex","model":"gpt-5.5","synthetic_case":"ok"}
     });
-    assert!(!run_one("x1", codex_turn.clone()).await?);
-    assert!(run_one("x2", codex_turn.clone()).await?);
-    engine.accounts.refresh("codex", "demo", 2, true)?;
-    fixture.state.lock().unwrap().activation_revision = 2;
-    assert!(!run_one("x3", codex_turn).await?);
+    let mut claims = Vec::new();
+    let cases = [
+        ("c1", false),
+        ("c2", true),
+        ("c3", true),
+        ("c4", false),
+        ("x1", false),
+        ("x2", true),
+        ("x3", false),
+    ];
+    for (id, _) in cases {
+        let mut row = if id.starts_with('c') {
+            claude_turn.clone()
+        } else {
+            codex_turn.clone()
+        };
+        row["id"] = json!(id);
+        row["message"]["id"] = json!(id);
+        claims.push(row);
+    }
+    let log = fixture
+        .run_sequence(claims, cases.len(), Some(Accounts::open(&config)?))
+        .await?;
+    for ((id, warm), done) in cases.into_iter().zip(log.results) {
+        assert_eq!(done["outcome"], "completed", "{id}: {done}");
+        assert_eq!(done["timings"]["warm"], warm, "{id}: {done}");
+    }
+    Ok(())
+}
 
-    engine.reap(&["c4".into(), "x3".into()]);
+#[tokio::test]
+async fn early_open_failures_retire_workers_and_leave_lane_usable() -> Result<()> {
+    let fixture = Fixture::new(json!({})).await?;
+    let rows = [("early-close", "close-before-thread"), ("early-ok", "ok")]
+        .into_iter()
+        .map(|(id, case)| {
+            claim(
+                id,
+                json!({"runtime":"codex","model":"gpt-5.5","synthetic_case":case}),
+            )
+        })
+        .collect();
+    let log = fixture.run_sequence(rows, 1, None).await?;
+    assert_eq!(log.results[0]["outcome"], "interrupted");
+    assert_eq!(log.results[1]["outcome"], "completed");
     Ok(())
 }
 
