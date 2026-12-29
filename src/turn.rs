@@ -1880,7 +1880,10 @@ impl Engine {
                             || ev["class"] == "permission_error";
                         let limit = ev["limit"] == true;
                         if sign_in_refused || limit {
-                            if index > 0 && !acknowledged && let Some(hold) = &held {
+                            if index > 0
+                                && !acknowledged
+                                && let Some(hold) = &held
+                            {
                                 hold.announce(&stream).await?;
                             }
                             let mut payload = ev.clone();
@@ -1948,7 +1951,9 @@ impl Engine {
                     } else {
                         account.finish(&self.hub, id).await?;
                     }
-                    if index > 0 && let Some(mut saved) = primary_refusal.take() {
+                    if index > 0
+                        && let Some(mut saved) = primary_refusal.take()
+                    {
                         saved.meter = std::mem::take(&mut report.meter);
                         saved.inputs_seen = std::mem::take(&mut report.inputs_seen);
                         saved.undelivered = std::mem::take(&mut report.undelivered);
@@ -1969,7 +1974,9 @@ impl Engine {
                     let refusal_note = worker.adapter.codex_refusal().map(str::to_owned);
                     self.keeper.lock().unwrap().retire(&writer_lane, worker);
                     account.finish(&self.hub, id).await?;
-                    if index > 0 && let Some(mut saved) = primary_refusal.take() {
+                    if index > 0
+                        && let Some(mut saved) = primary_refusal.take()
+                    {
                         saved.meter = std::mem::take(&mut report.meter);
                         saved.inputs_seen = std::mem::take(&mut report.inputs_seen);
                         saved.undelivered = std::mem::take(&mut report.undelivered);
@@ -2290,7 +2297,10 @@ impl Engine {
             held::transition(&stream, &settings, next, true, routes.company).await?;
             first = false;
         }
-        if !had_provider && !acknowledged && let Some(mut saved) = primary_refusal.take() {
+        if !had_provider
+            && !acknowledged
+            && let Some(mut saved) = primary_refusal.take()
+        {
             saved.meter = std::mem::take(&mut report.meter);
             saved.inputs_seen = std::mem::take(&mut report.inputs_seen);
             saved.undelivered = std::mem::take(&mut report.undelivered);

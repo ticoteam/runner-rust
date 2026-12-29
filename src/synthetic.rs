@@ -162,9 +162,7 @@ pub fn child(runtime: &str, case: &str) -> Result<()> {
                     json!({"id":id,"error":{"code":-32600,"message":"invalid value for `sandbox_mode`: `DangerFullAccess` is not in the allowed set [ReadOnly]"}}),
                 )?;
             }
-            ("codex", "thread/start" | "thread/resume" | "thread/fork")
-                if case == "signed-out" =>
-            {
+            ("codex", "thread/start" | "thread/resume" | "thread/fork") if case == "signed-out" => {
                 send(
                     json!({"id":id,"error":{"code":-32000,"message":"401 Unauthorized","codexErrorInfo":"unauthorized"}}),
                 )?;

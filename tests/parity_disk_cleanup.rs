@@ -10,7 +10,7 @@ const GIB: u64 = 1 << 30;
 const DAY: u64 = 86_400;
 const NOW: u64 = 1_750_000_000;
 
-fn reading(mut extra: Value) -> Snapshot {
+fn reading(extra: Value) -> Snapshot {
     let mut base = json!({
         "total_bytes": 100 * GIB,
         "free_bytes": 20 * GIB,
@@ -18,9 +18,10 @@ fn reading(mut extra: Value) -> Snapshot {
         "held": [],
         "assigned": [],
     });
-    for (k, v) in extra.as_object_mut().unwrap().drain() {
-        base[k] = v;
-    }
+    let Value::Object(fields) = extra else {
+        panic!("fixture overrides must be an object");
+    };
+    base.as_object_mut().unwrap().extend(fields);
     Snapshot::from_fixture(&base).unwrap()
 }
 
