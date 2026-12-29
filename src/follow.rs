@@ -541,8 +541,14 @@ impl Policy {
         Ok(true)
     }
 
+    /// Only a local launch decision needs a POST. An updater observed
+    /// running elsewhere can also hold claims without granting a launch.
+    pub(crate) fn launch_pending(&self) -> bool {
+        self.gate.state == Update::Updating
+    }
+
     pub async fn launch(&mut self, hub: &Hub) -> Result<bool> {
-        if self.gate.state != Update::Updating {
+        if !self.launch_pending() {
             return Ok(false);
         }
         let before = if self.sidecar.is_none() {

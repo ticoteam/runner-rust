@@ -695,3 +695,11 @@ The [continuation follow-up](codex_park.md#continuation-checks-after-dd63718) ad
 The inventory attributed all 1,521 outcomes, including the previously failed resume and compaction sequence. Its 1,032 distinct linked checks cover 1,060 of 1,561 declarations in part. There are 498 unverified declarations and three deliberate mail migration omissions. See the [checkout audit](checkout_turn.md#reservation-and-fallback-audit-at-036f49c) for examples of the remaining differences. Keep c10612f as the repeat comparison source. No performance numbers in that series include the changes above.
 
 At 23:26:11 UTC the aggregate goal counter read 18,010,427 tokens and 43,939 seconds since 11:13:52 UTC on 28 December 2026. This snapshot includes the earlier work and excludes the closing review edits. There were no additional workers in this correction. The cache split, model hours and cost remain unknown.
+
+### Checkout drain after a declined update
+
+[aaeabec](https://github.com/ticoteam/runner-rust/actions/runs/52409848208) and [43c3a27](https://github.com/ticoteam/runner-rust/actions/runs/52410453631) failed in `tests/checkout_drain.rs` at the 12-second wait for `jobs/claim` with `task=false, drain=true`. The original error did not distinguish the first offer from the successor. The fixture now identifies the offer in the error.
+
+The [supervisor](../src/supervisor.rs) calculated admission before sending a simulated update request. The launch blocked admission for that iteration. After refusal the update gate deferred, but the select loop still disabled claims using the earlier decision. With the turn already joined and no further notices, the next wake could be the 15-second maintenance tick.
+
+The supervisor now starts a fresh iteration after each actual launch attempt. It rechecks the drain clock, updater holds, queued notices and capacity before claiming. Accepted updates still close the supervisor. A hold observed without a local launch still waits for a wake. The request timeout, polling deadlines and update retry policy are unchanged.

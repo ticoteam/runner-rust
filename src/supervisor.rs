@@ -1007,11 +1007,10 @@ impl Supervisor {
             let allow = !self.closing
                 && !self.restart.blocks_claims()
                 && self.update.allow_claim(busy || self.claims.pending())?;
-            if !self.closing
-                && !self.restart.pending()
-                && self.update.launch(&self.engine.hub).await?
-            {
-                self.closing = true;
+            if !self.closing && !self.restart.pending() && self.update.launch_pending() {
+                self.closing = self.update.launch(&self.engine.hub).await?;
+                // The launch consumed the decision that blocked claims. On
+                // refusal, recheck admission and any new hold before sleeping.
                 continue;
             }
             self.sync_drain(Instant::now());

@@ -67,7 +67,10 @@ impl Hub {
     }
 
     async fn offer(&mut self, id: &str, link: Option<&Value>, renew: bool) -> Result<Instant> {
-        let ask = self.next("jobs/claim").await?;
+        let ask = self
+            .next("jobs/claim")
+            .await
+            .with_context(|| format!("offering {id}"))?;
         // At capacity one the successor can only be offered after the
         // supervisor joined the previous task and removed its lane.
         assert_eq!(ask.body["busy_lanes"], json!([]));
@@ -125,7 +128,8 @@ impl Hub {
             assert_eq!(returned["outcome"], "interrupted");
             assert_eq!(returned["yielded"], true);
 
-            // Refusing the simulated update keeps this supervisor alive.
+            // Refusal must resume admission without a new notice or the
+            // 15-second maintenance tick. Leave the 12-second bound in place.
             // The first attempt must have returned with the lock still held.
             let update = self.next("synthetic/update").await?;
             assert_eq!(update.body["release"], "2.0.0");
